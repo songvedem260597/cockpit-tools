@@ -1,5 +1,3 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap');
-
 /* ============================================
    Cockpit Tools - Design System
    Brand Direction: floating dashboard with soft gradients
@@ -7,8 +5,17 @@
 
 :root {
   /* Typography */
-  --font-sans: 'Inter', 'Segoe UI', sans-serif;
-  --font-mono: 'JetBrains Mono', 'SFMono-Regular', monospace;
+  --font-sans: 'Segoe UI Variable', 'Segoe UI', 'Inter', sans-serif;
+  --font-mono: 'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', monospace;
+  --type-micro: 10px;
+  --type-caption: 11px;
+  --type-control: 12px;
+  --type-body: 13px;
+  --type-label: 14px;
+  --type-section: 16px;
+  --type-title: 20px;
+  --leading-ui: 1.4;
+  --leading-body: 1.55;
 
   /* Brand Colors */
   --primary: #1d4ed8;
@@ -164,11 +171,12 @@
 
 body {
   font-family: var(--font-sans);
+  font-size: var(--type-body);
   background: radial-gradient(circle at 12% 10%, rgba(29, 78, 216, 0.12), transparent 45%),
     radial-gradient(circle at 90% 5%, rgba(14, 165, 165, 0.12), transparent 40%),
     linear-gradient(180deg, #f8f7f4 0%, #eef1f6 100%);
   color: var(--text-primary);
-  line-height: 1.6;
+  line-height: var(--leading-body);
   color-scheme: light;
   -webkit-font-smoothing: antialiased;
 }

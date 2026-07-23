@@ -7,6 +7,7 @@
     "save": "Lưu",
     "saving": "Đang lưu...",
     "delete": "Xóa",
+    "clear": "Xóa nội dung",
     "refresh": "Làm mới",
     "reauthorize": "Ủy quyền lại",
     "loading": "Đang tải...",
@@ -16,18 +17,20 @@
     "disabled": "Đã tắt",
     "close": "Đóng",
     "back": "Quay lại",
-    "open": "Open​",
-    "copy": "Copy​",
+    "open": "Mở",
+    "copy": "Sao chép",
     "copied": "Đã sao chép",
-    "add": "Add​",
-    "enable": "Enable​",
-    "disable": "Disable​",
-    "none": "None​",
+    "add": "Thêm",
+    "enable": "Bật",
+    "disable": "Tắt",
+    "none": "Không có",
+    "unknown": "Không xác định",
     "detail": "Chi tiết",
     "editable": "Có thể chỉnh sửa",
-    "preview": "Preview​",
+    "preview": "Xem trước",
     "shared": {
       "addAccount": "Thêm tài khoản",
+      "close": "Đóng",
       "columns": {
         "actions": "Hành động",
         "plan": "Gói",
@@ -390,6 +393,7 @@
     },
     "columns": {
       "instance": "Phiên bản",
+      "account": "Tài khoản",
       "email": "Tài khoản",
       "quota": "Trạng thái hạn ngạch",
       "actions": "Hành động",
@@ -455,7 +459,7 @@
         "preset516kDesc": "bối cảnh=516000 / nhỏ gọn=460000",
         "preset1mShort": "1 triệu",
         "preset1mDesc": "bối cảnh=1000000 / nhỏ gọn=900000",
-        "presetCustomShort": "Phong tục",
+        "presetCustomShort": "Tùy chỉnh",
         "presetCustomDesc": "Đặt thủ công bối cảnh và giá trị nhỏ gọn",
         "contextWindow": "Cửa sổ ngữ cảnh",
         "contextWindowHint": "Viết model_context_window. Chỉ có thể chỉnh sửa ở chế độ Tùy chỉnh.",
@@ -1804,7 +1808,13 @@
       "oauth": "Ủy quyền OAuth",
       "token": "Nhập JSON",
       "local": "Nhập từ máy",
-      "accessToken": "Token truy cập"
+      "accessToken": "Token truy cập",
+      "targetGroup": "Nhóm đích"
+    },
+    "cli": {
+      "quickLaunch": "Mở nhanh Codex CLI",
+      "selectWorkingDir": "Chọn thư mục làm việc",
+      "launchSuccess": "Đã mở Codex CLI"
     },
     "oauth": {
       "desc": "Nhấn nút bên dưới và hoàn tất ủy quyền OpenAI trong trình duyệt",
@@ -1832,7 +1842,8 @@
       "formatRequired": "Hỗ trợ tokens đầy đủ (id_token + access_token), một refresh_token hoặc mỗi dòng một refresh_token. Khi chỉ có refresh_token, hệ thống sẽ đổi trực tuyến sang thông tin xác thực đầy đủ trước.",
       "formatSingleLabel": "Tokens đầy đủ",
       "formatRefreshOnlyLabel": "Chỉ refresh_token",
-      "formatBatchLabel": "Ví dụ hàng loạt"
+      "formatBatchLabel": "Ví dụ hàng loạt",
+      "importPartial": "Đã nhập {{success}} tài khoản, {{fail}} tài khoản thất bại"
     },
     "agentIdentityRegistration": {
       "noticeTitle": "Lưu ý khi nhập Web Session",
@@ -3263,6 +3274,7 @@
     },
     "apiService": {
       "navTitle": "Dịch vụ API Codex",
+      "customRoutingSelected": "Đã chọn {{count}} tài khoản",
       "title": "Dịch vụ API Codex",
       "openPage": "Mở dịch vụ API",
       "openFullPage": "Xem tất cả tính năng",
@@ -3806,6 +3818,13 @@
     }
   },
   "quickSettings": {
+    "appPath": {
+      "scanEmpty": "Không tìm thấy ứng dụng phù hợp"
+    },
+    "codexWindow": {
+      "orDivider": "hoặc",
+      "primaryWindowMeaning": "Cửa sổ chính của ứng dụng Codex"
+    },
     "antigravity": {
       "title": "Cài đặt Antigravity IDE",
       "appPath": "Đường dẫn ứng dụng"
@@ -5300,7 +5319,8 @@
       "claudeShort": "Claude CLI"
     },
     "prefill": {
-      "claudeDesktopReady": "Đã điền cấu hình APIKEY.FUN. Hãy xác nhận để thêm vào Claude."
+      "claudeDesktopReady": "Đã điền cấu hình APIKEY.FUN. Hãy xác nhận để thêm vào Claude.",
+      "codexReady": "Đã điền cấu hình APIKEY.FUN. Hãy xác nhận để thêm vào Codex."
     },
     "copyKey": "Copy Key​",
     "clearKey": "Clear input​"

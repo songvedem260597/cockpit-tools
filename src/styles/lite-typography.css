@@ -1,0 +1,23 @@
+.cockpit-lite-shell,
+.cockpit-lite-runtime {
+  font-family: var(--font-sans);
+  font-size: var(--type-body, 13px);
+  line-height: var(--leading-body, 1.55);
+  text-rendering: optimizeLegibility;
+  font-synthesis: none;
+}
+
+.cockpit-lite-shell :where(button, input, select, textarea),
+.cockpit-lite-runtime :where(button, input, select, textarea) {
+  font-family: var(--font-sans);
+}
+
+.cockpit-lite-shell :where(code, pre, kbd, samp),
+.cockpit-lite-runtime :where(code, pre, kbd, samp) {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.cockpit-lite-shell :where(h1, h2, h3, p) {
+  text-wrap: pretty;
+}

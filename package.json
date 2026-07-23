@@ -15,6 +15,9 @@
     "tauri:dev": "node scripts/tauri-dev.cjs",
     "pretauri": "npm run typecheck",
     "tauri": "node scripts/tauri.cjs",
+    "lite:web": "vite build --config vite.lite.config.ts",
+    "lite:check": "node scripts/check-lite-translations.cjs",
+    "lite:build": "node scripts/build-lite.cjs",
     "sync-version": "node scripts/sync-version.js"
   },
   "dependencies": {
