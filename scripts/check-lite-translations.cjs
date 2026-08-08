@@ -24,6 +24,8 @@ const files = [
   'src/LiteApp.tsx',
   'src/components/QuickSettingsPopover.tsx',
   'src/pages/CodexAccountsPage.tsx',
+  'src/pages/ClaudeAccountsPage.tsx',
+  'src/pages/ClaudeInstancesPage.tsx',
   'src/components/platform/PlatformOverviewTabsHeader-lite.tsx',
   'src/components/OverviewTabsHeader-lite.tsx',
   'src/components/AntigravityInstalledVersionBadge-lite.tsx',

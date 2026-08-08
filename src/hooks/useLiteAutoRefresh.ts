@@ -1,11 +1,13 @@
 import { useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useAccountStore } from '../stores/useAccountStore';
+import { useClaudeAccountStore } from '../stores/useClaudeAccountStore';
 import { useCodexAccountStore } from '../stores/useCodexAccountStore';
 
 type LiteRefreshConfig = {
   auto_refresh_minutes?: number;
   codex_auto_refresh_minutes?: number;
+  claude_auto_refresh_minutes?: number;
 };
 
 const START_DELAY_MS = 2_500;
@@ -45,6 +47,14 @@ export function useLiteAutoRefresh() {
       }
     };
 
+    const runClaudeRefresh = async () => {
+      try {
+        await useClaudeAccountStore.getState().refreshAllTokens();
+      } catch (error) {
+        console.error('[Lite][AutoRefresh] Claude refresh failed:', error);
+      }
+    };
+
     const configure = async () => {
       clearIntervals();
       try {
@@ -53,11 +63,15 @@ export function useLiteAutoRefresh() {
 
         const antigravityMs = toIntervalMs(config.auto_refresh_minutes);
         const codexMs = toIntervalMs(config.codex_auto_refresh_minutes);
+        const claudeMs = toIntervalMs(config.claude_auto_refresh_minutes);
         if (antigravityMs) {
           intervalIds.push(window.setInterval(runAntigravityRefresh, antigravityMs));
         }
         if (codexMs) {
           intervalIds.push(window.setInterval(runCodexRefresh, codexMs));
+        }
+        if (claudeMs) {
+          intervalIds.push(window.setInterval(runClaudeRefresh, claudeMs));
         }
       } catch (error) {
         console.error('[Lite][AutoRefresh] Failed to load refresh settings:', error);

@@ -7,6 +7,7 @@
     "save": "Lưu",
     "saving": "Đang lưu...",
     "delete": "Xóa",
+    "edit": "Sửa",
     "clear": "Xóa nội dung",
     "refresh": "Làm mới",
     "reauthorize": "Ủy quyền lại",
@@ -64,6 +65,7 @@
       "import": {
         "failedMsg": "Nhập thất bại: {{error}}",
         "label": "Nhập",
+        "file": "Chọn tệp",
         "importing": "Đang nhập tài khoản cục bộ...",
         "pickFile": "Chọn tệp JSON để nhập",
         "orJson": "Hoặc nhập từ tệp JSON",
@@ -487,6 +489,7 @@
       "empty": "Không có hạn ngạch trong bộ nhớ đệm"
     },
     "messages": {
+      "accountMissing": "Tài khoản không tồn tại",
       "created": "Đã tạo phiên bản",
       "emptyCreated": "Đã tạo phiên bản trống. Hãy khởi chạy một lần trước khi liên kết tài khoản.",
       "existingDirCreated": "Đã tạo phiên bản bằng thư mục đã chọn.",
@@ -584,6 +587,7 @@
       "data": "Quản lý dữ liệu"
     },
     "general": {
+      "account": "Tài khoản",
       "appearance": "Giao diện",
       "language": "Ngôn ngữ hiển thị",
       "languageDesc": "Chọn ngôn ngữ hiển thị giao diện",
@@ -1136,8 +1140,10 @@
     "columns": {
       "email": "E-mail",
       "subscription": "Loại đăng ký",
+      "plan": "Gói",
       "quota": "Trạng thái hạn mức",
       "lastUsed": "Sử dụng lần cuối",
+      "createdAt": "Thời gian tạo",
       "actions": "Thao tác"
     },
     "status": {
@@ -5484,6 +5490,7 @@
     },
     "apiKey": {
       "desc": "Lưu Claude CLI API Key như một thông tin xác thực riêng. Khi chuyển hoặc chạy CLI, các giá trị env của nhà cung cấp được ghi vào Claude Code settings.json, không ghi trạng thái đăng nhập Claude.",
+      "label": "API Key",
       "nameLabel": "Tên tài khoản",
       "namePlaceholder": "Tùy chọn, ví dụ APIKEY.FUN",
       "keyLabel": "Khóa API",
@@ -5510,6 +5517,7 @@
     "desktopOAuth": {
       "title": "Đăng nhập Claude",
       "desc": "Đăng nhập Claude trong công cụ này; hỗ trợ Google, Apple, email và free.",
+      "cliUnsupported": "Tài khoản Claude không khởi chạy được Claude Code CLI",
       "start": "Mở đăng nhập",
       "preparingRuntime": "Đang chuẩn bị...",
       "hint": "Lưu cục bộ trước; ghi vào Claude khi chuyển tài khoản.",
@@ -5549,6 +5557,7 @@
     "oauth": {
       "title": "Ủy quyền Claude OAuth",
       "desc": "Mở trang ủy quyền OAuth chính thức của Claude, rồi dán liên kết callback hoặc code để nhập tài khoản.",
+      "switchHint": "Chuyển sang Claude Code trên máy này",
       "start": "Ủy quyền OAuth",
       "proRequiredHint": "OAuth chính thức của Claude thường dùng cho Claude Code. Nếu trang dừng ở nâng cấp hoặc không có quyền, hãy dùng đăng nhập Claude.",
       "openInstruction": "Nhấn nút bên dưới và hoàn tất ủy quyền Claude OAuth trong trình duyệt.",
@@ -5618,6 +5627,8 @@
       "authScheme": "Kiểu auth",
       "importAction": "Nhập Gateway",
       "importSuccess": "Đã nhập tài khoản Claude Gateway: {{name}}",
+      "switchHint": "Áp dụng cấu hình nhà cung cấp rồi mở Claude Desktop",
+      "switchSuccess": "Đã áp dụng cấu hình nhà cung cấp cho Claude Desktop: {{name}}.",
       "baseUrlRequired": "Nhập Gateway Base URL",
       "noQuota": "Tài khoản Gateway không hiển thị hạn mức thuê bao Claude",
       "desc": "Lưu Gateway API Key làm cấu hình Claude 3P. Khi chuyển đổi, cấu hình được ghi vào cấu hình Claude chính thức và mở Claude.",

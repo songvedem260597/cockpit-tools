@@ -64,6 +64,13 @@ function classifyChange(commit: UpstreamCommit): RelevantChange | null {
     areas.add('Codex');
   }
   if (text.includes('antigravity')) areas.add('Antigravity');
+  if (
+    text.includes('claude') ||
+    text.includes('anthropic') ||
+    text.includes('desktop gateway')
+  ) {
+    areas.add('Claude');
+  }
 
   if (areas.size === 0) return null;
   return {
@@ -80,6 +87,7 @@ function hasRelevantSourceFiles(files: UpstreamFile[]): boolean {
     return (
       path.includes('codex') ||
       path.includes('antigravity') ||
+      path.includes('claude') ||
       path.includes('agent_identity') ||
       path.includes('api_service')
     );

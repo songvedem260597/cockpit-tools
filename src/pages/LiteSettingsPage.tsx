@@ -12,8 +12,9 @@ import {
   Settings2,
 } from 'lucide-react';
 import * as codexService from '../services/codexService';
+import { ClaudeIcon } from '../components/icons/ClaudeIcon';
 
-type SettingsSection = 'app' | 'codex' | 'antigravity';
+type SettingsSection = 'app' | 'codex' | 'claude' | 'antigravity';
 
 interface LiteGeneralConfig {
   language: string;
@@ -22,12 +23,14 @@ interface LiteGeneralConfig {
   ui_scale?: number;
   auto_refresh_minutes: number;
   codex_auto_refresh_minutes: number;
+  claude_auto_refresh_minutes: number;
   close_behavior: 'ask' | 'minimize' | 'quit';
   startup_minimized?: boolean;
   app_auto_launch_enabled?: boolean;
   opencode_app_path: string;
   antigravity_app_path: string;
   codex_app_path: string;
+  claude_app_path: string;
   vscode_app_path: string;
   opencode_sync_on_switch: boolean;
   codex_launch_on_switch: boolean;
@@ -46,12 +49,14 @@ const previewConfig: LiteGeneralConfig = {
   ui_scale: 1,
   auto_refresh_minutes: 10,
   codex_auto_refresh_minutes: 10,
+  claude_auto_refresh_minutes: 10,
   close_behavior: 'ask',
   startup_minimized: false,
   app_auto_launch_enabled: false,
   opencode_app_path: '',
   antigravity_app_path: 'C:\\Program Files\\Antigravity\\Antigravity.exe',
   codex_app_path: 'C:\\Program Files\\WindowsApps\\OpenAI.Codex.exe',
+  claude_app_path: '',
   vscode_app_path: '',
   opencode_sync_on_switch: false,
   codex_launch_on_switch: true,
@@ -117,7 +122,9 @@ export function LiteSettingsPage() {
     setNotice('');
   };
 
-  const pickExecutable = async (key: 'codex_app_path' | 'antigravity_app_path') => {
+  const pickExecutable = async (
+    key: 'codex_app_path' | 'antigravity_app_path' | 'claude_app_path',
+  ) => {
     try {
       const selected = await open({
         multiple: false,
@@ -160,12 +167,14 @@ export function LiteSettingsPage() {
           ui_scale: config.ui_scale ?? 1,
           auto_refresh_minutes: Number(config.auto_refresh_minutes) || 10,
           codex_auto_refresh_minutes: Number(config.codex_auto_refresh_minutes) || 10,
+          claude_auto_refresh_minutes: Number(config.claude_auto_refresh_minutes) || 10,
           close_behavior: config.close_behavior || 'ask',
           startup_minimized: Boolean(config.startup_minimized),
           app_auto_launch_enabled: Boolean(config.app_auto_launch_enabled),
           opencode_app_path: config.opencode_app_path || '',
           antigravity_app_path: config.antigravity_app_path || '',
           codex_app_path: config.codex_app_path || '',
+          claude_app_path: config.claude_app_path || '',
           vscode_app_path: config.vscode_app_path || '',
           opencode_sync_on_switch: Boolean(config.opencode_sync_on_switch),
           codex_launch_on_switch: Boolean(config.codex_launch_on_switch),
@@ -185,6 +194,7 @@ export function LiteSettingsPage() {
   const tabs: Array<{ id: SettingsSection; label: string; icon: React.ReactNode }> = [
     { id: 'app', label: 'Ứng dụng', icon: <AppWindow size={17} /> },
     { id: 'codex', label: 'Codex', icon: <Bot size={17} /> },
+    { id: 'claude', label: 'Claude', icon: <ClaudeIcon size={17} /> },
     { id: 'antigravity', label: 'Antigravity', icon: <Boxes size={17} /> },
   ];
 
@@ -292,6 +302,26 @@ export function LiteSettingsPage() {
                 <span><strong>Ngưỡng tự động thu gọn</strong><small>Để trống để dùng mặc định của Codex.</small></span>
                 <input className="lite-settings-number wide" type="number" min="1" value={compactLimit} placeholder="Mặc định" onChange={(event) => setCompactLimit(event.target.value)} />
               </label>
+            </>
+          ) : null}
+
+          {section === 'claude' ? (
+            <>
+              <div className="lite-settings-section-title">
+                <ClaudeIcon size={18} />
+                <div><h2>Cài đặt Claude</h2><p>Đường dẫn Claude Desktop và chu kỳ làm mới hạn mức.</p></div>
+              </div>
+              <label className="lite-settings-row">
+                <span><strong>Tự động làm mới</strong><small>Chu kỳ cập nhật hạn mức Claude, tính bằng phút.</small></span>
+                <input className="lite-settings-number" type="number" min="1" max="1440" value={config.claude_auto_refresh_minutes} onChange={(event) => updateConfig('claude_auto_refresh_minutes', Number(event.target.value))} />
+              </label>
+              <div className="lite-settings-row">
+                <span><strong>Đường dẫn Claude</strong><small>Chọn Claude.exe thật; bản Microsoft Store chỉ dùng được cho tài khoản mặc định.</small></span>
+                <div className="lite-settings-path"><input value={config.claude_app_path} onChange={(event) => updateConfig('claude_app_path', event.target.value)} placeholder="Tự động nhận diện" /><button type="button" onClick={() => void pickExecutable('claude_app_path')}><FolderOpen size={15} />Chọn</button></div>
+              </div>
+              <div className="lite-settings-runtime-note">
+                Claude CLI dùng chung tài khoản với Claude Desktop, chuyển đổi ngay trong tab Claude.
+              </div>
             </>
           ) : null}
 

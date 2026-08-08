@@ -5,6 +5,7 @@ import { Bell, Boxes, Bot, LoaderCircle, Settings } from 'lucide-react';
 import './App.css';
 import './LiteApp.css';
 import './styles/lite-typography.css';
+import { ClaudeIcon } from './components/icons/ClaudeIcon';
 import { syncLiteLanguage } from './i18n-lite';
 import type { Page } from './types/navigation';
 import { useLiteAutoRefresh } from './hooks/useLiteAutoRefresh';
@@ -15,6 +16,9 @@ const AccountsPage = lazy(() =>
 );
 const CodexAccountsPage = lazy(() =>
   import('./pages/CodexAccountsPage').then((module) => ({ default: module.CodexAccountsPage })),
+);
+const ClaudeAccountsPage = lazy(() =>
+  import('./pages/ClaudeAccountsPage').then((module) => ({ default: module.ClaudeAccountsPage })),
 );
 const InstancesPage = lazy(() =>
   import('./pages/InstancesPage').then((module) => ({ default: module.InstancesPage })),
@@ -36,18 +40,24 @@ const LiteUpdateCenter = lazy(() =>
   })),
 );
 
-type LiteSection = 'codex' | 'antigravity' | 'updates' | 'settings';
+type LiteSection = 'codex' | 'claude' | 'antigravity' | 'updates' | 'settings';
 type LiteConfig = { language?: string; theme?: string };
 
 const PLATFORM_STORAGE_KEY = 'cockpit-lite.platform';
 const ANTIGRAVITY_PAGE_STORAGE_KEY = 'cockpit-lite.antigravity-page';
 const ANTIGRAVITY_PAGES: readonly Page[] = ['overview', 'instances', 'wakeup', 'verification'];
 
+const LITE_SECTIONS: readonly LiteSection[] = [
+  'codex',
+  'claude',
+  'antigravity',
+  'updates',
+  'settings',
+];
+
 function loadSection(): LiteSection {
-  const saved = localStorage.getItem(PLATFORM_STORAGE_KEY);
-  return saved === 'antigravity' || saved === 'updates' || saved === 'settings'
-    ? saved
-    : 'codex';
+  const saved = localStorage.getItem(PLATFORM_STORAGE_KEY) as LiteSection | null;
+  return saved && LITE_SECTIONS.includes(saved) ? saved : 'codex';
 }
 
 function loadAntigravityPage(): Page {
@@ -132,6 +142,15 @@ export default function LiteApp() {
         </button>
         <button
           type="button"
+          className={`lite-platform-button${section === 'claude' ? ' active' : ''}`}
+          onClick={() => setSection('claude')}
+          title="Claude"
+        >
+          <ClaudeIcon size={20} className="lite-platform-image-icon" />
+          <span>Claude</span>
+        </button>
+        <button
+          type="button"
           className={`lite-platform-button${section === 'antigravity' ? ' active' : ''}`}
           onClick={() => setSection('antigravity')}
           title="Antigravity"
@@ -165,6 +184,7 @@ export default function LiteApp() {
           {section === 'settings' ? <LiteSettingsPage /> : null}
           {section === 'updates' ? <LiteUpdateCenter /> : null}
           {section === 'codex' ? <CodexAccountsPage /> : null}
+          {section === 'claude' ? <ClaudeAccountsPage subPlatform="desktop" /> : null}
           {section === 'antigravity' && antigravityPage === 'overview' ? (
             <AccountsPage onNavigate={navigateAntigravity} />
           ) : null}
