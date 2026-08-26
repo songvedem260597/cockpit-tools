@@ -41,6 +41,7 @@ import {
 } from '../utils/externalProviderImport';
 import { useDropdownPanelPlacement } from './useDropdownPanelPlacement';
 import { useEscClose } from './useEscClose';
+import { useEnterConfirm } from './useEnterConfirm';
 import {
   ACCOUNTS_OVERVIEW_FILTER_PERSISTENCE_CHANGED_EVENT,
   type AccountsOverviewFilterPersistenceChangedDetail,
@@ -53,6 +54,7 @@ import {
   writeAccountsOverviewFilterField,
 } from '../utils/accountsOverviewFilterPersistence';
 import { normalizeTimestamp } from '../utils/dataExtract';
+import { presentWindowsOperationError } from '../utils/windowsOperationDialog';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -122,6 +124,7 @@ export interface ProviderDataService {
   addWithToken?: (token: string) => Promise<unknown>;
   exportAccounts: (ids: string[]) => Promise<string>;
   injectToVSCode?: (accountId: string) => Promise<unknown>;
+  openWebview?: (accountId: string) => Promise<unknown>;
 }
 
 /** 各平台 store 需要提供的操作 */
@@ -177,6 +180,15 @@ export interface ProviderPageConfig<TAccount extends ProviderAccountBase> {
   /** 首次渲染时使用的搜索内容 */
   initialSearchQuery?: string;
   defaultSortBy?: string;
+  /**
+   * 自定义删除确认的 Enter 行为（例如 Codex 批量删除）。
+   * 未提供时 Enter 调用内置 confirmDelete。
+   */
+  onEnterConfirmDelete?: () => void | Promise<void>;
+  /** 额外的删除确认忙碌态（与 deleting 叠加，为 true 时禁用 Enter） */
+  isDeleteConfirmBusy?: boolean;
+  /** 关闭内置删除确认的 Enter 绑定（页面自行 useEnterConfirm 时使用） */
+  disableEnterConfirmDelete?: boolean;
 }
 
 export interface ProviderAccountBase {
@@ -746,6 +758,10 @@ export interface UseProviderAccountsPageReturn {
   // Inject / Switch
   handleInjectToVSCode: ((accountId: string) => Promise<void>) | null;
 
+  // WebView（网页会话）
+  handleOpenWebview: ((accountId: string) => Promise<void>) | null;
+  webviewing: string | null;
+
   // Flow notice
   isFlowNoticeCollapsed: boolean;
   setIsFlowNoticeCollapsed: Dispatch<SetStateAction<boolean>>;
@@ -1303,6 +1319,39 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
           }
         }
       } catch (e: unknown) {
+        const retrySwitch = async () => {
+          await injectFn(accountId);
+          let resolvedCurrentAccountId: string | null = accountId;
+          if (platformKey === 'grok' && storeFetchCurrentAccountId) {
+            resolvedCurrentAccountId = await storeFetchCurrentAccountId();
+          } else {
+            setCurrentAccountId(accountId);
+          }
+          if (platformId) {
+            await emitCurrentAccountChanged({
+              platformId,
+              accountId: resolvedCurrentAccountId,
+              reason: 'switch',
+            });
+          }
+          setMessage({ text: t('messages.switched', { email: maskAccountText(displayEmail) }) });
+          await Promise.resolve(config.onInjectSuccess?.({
+            accountId,
+            account,
+            displayEmail,
+          }));
+        };
+        if (
+          presentWindowsOperationError({
+            error: e,
+            operation: 'launch_app',
+            retry: retrySwitch,
+            manualContinue: retrySwitch,
+          })
+        ) {
+          setInjecting(null);
+          return;
+        }
         setMessage({
           text: t('messages.switchFailed', {
             error: String(e) || t('common.failed', 'Failed'),
@@ -1322,6 +1371,36 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
     storeFetchCurrentAccountId,
     t,
   ]);
+
+  // ─── WebView（网页会话） ───────────────────────────────────────────────
+  const [webviewing, setWebviewing] = useState<string | null>(null);
+  const handleOpenWebview = useMemo(() => {
+    if (!dataService.openWebview) return null;
+    const openFn = dataService.openWebview;
+    return async (accountId: string) => {
+      setMessage(null);
+      setWebviewing(accountId);
+      const account = accounts.find((item) => item.id === accountId);
+      const displayEmail = account ? config.getDisplayEmail(account) : accountId;
+      try {
+        await openFn(accountId);
+        setMessage({
+          text: t('workbuddy.webview.opened', '已打开网页会话：{{email}}', {
+            email: maskAccountText(displayEmail),
+          }),
+          tone: 'success',
+        });
+      } catch (e: unknown) {
+        setMessage({
+          text: t('workbuddy.webview.openFailed', '打开网页会话失败：{{error}}', {
+            error: String(e) || t('common.failed', 'Failed'),
+          }),
+          tone: 'error',
+        });
+      }
+      setWebviewing(null);
+    };
+  }, [accounts, config, dataService.openWebview, maskAccountText, t]);
 
   // ─── Export ───────────────────────────────────────────────────────────
   const handleExportError = useCallback(
@@ -1472,6 +1551,23 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
   }, [cancelPendingOauthLogin, resetAddModalState]);
 
   useEscClose(showAddModal, closeAddModal);
+  // Delete / tag-delete secondary confirms: Enter = confirm (stack-safe with nested dialogs)
+  const deleteConfirmBusy = deleting || Boolean(config.isDeleteConfirmBusy);
+  useEscClose(Boolean(deleteConfirm) && !deleteConfirmBusy, () => setDeleteConfirm(null));
+  useEnterConfirm(
+    Boolean(deleteConfirm) && !deleteConfirmBusy && !config.disableEnterConfirmDelete,
+    () => {
+      if (config.onEnterConfirmDelete) {
+        void config.onEnterConfirmDelete();
+        return;
+      }
+      void confirmDelete();
+    },
+  );
+  useEscClose(Boolean(tagDeleteConfirm) && !deletingTag, () => setTagDeleteConfirm(null));
+  useEnterConfirm(Boolean(tagDeleteConfirm) && !deletingTag, () => {
+    void confirmDeleteTag();
+  });
 
   const closeExternalImportProgressModal = useCallback(() => {
     setExternalImportProgress((current) => {
@@ -2619,6 +2715,8 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
     handleOpenOauthUrlWithMode,
     handleSubmitOauthCallbackUrl,
     handleInjectToVSCode,
+    handleOpenWebview,
+    webviewing,
     isFlowNoticeCollapsed,
     setIsFlowNoticeCollapsed,
     currentAccountId,

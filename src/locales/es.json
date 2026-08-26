@@ -26,6 +26,49 @@
     "detail": "Detalles",
     "editable": "Editable​",
     "preview": "Vista previa",
+    "advancedSettings": "Configuración avanzada",
+    "windowsOperation": {
+      "title": "Operación de Windows incompleta",
+      "accessDeniedDescription": "Windows rechazó la operación. El destino puede ejecutarse con más privilegios o estar en una ubicación protegida.",
+      "fileInUseDescription": "Otro programa está usando el archivo. Ciérralo e inténtalo de nuevo.",
+      "programNotFoundDescription": "Windows no encontró el programa necesario. Comprueba la instalación o la ruta configurada.",
+      "portDeniedDescription": "Windows bloqueó el acceso al puerto. Puede estar reservado por una directiva o por otro programa.",
+      "genericDescription": "La operación del sistema no terminó. Reinténtala o corrige la causa original y continúa.",
+      "originalReason": "Causa original",
+      "copyError": "Copiar error",
+      "openTarget": "Abrir ubicación",
+      "viewDetails": "Ver detalles",
+      "hideDetails": "Ocultar detalles",
+      "operationLabel": "Operación",
+      "targetLabel": "Destino",
+      "attemptedRecoveries": "Intentos",
+      "manualContinue": "Ya está resuelto",
+      "retry": "Reintentar",
+      "authorizeContinue": "Autorizar y continuar",
+      "authorizationCancelled": "Se canceló la autorización de Windows. La operación no continuó."
+    },
+    "codexFingerprint": {
+      "modeLabel": "Modo de huella del dispositivo",
+      "modeHint": "Solo OAuth; Sesión por defecto. Aísla instalación/sesión por cuenta y reescribe el espacio de trabajo para no agrupar cuentas locales.",
+      "session": "Sesión (recomendado)",
+      "device": "Dispositivo",
+      "full": "Completo",
+      "off": "Desactivado",
+      "batchAction": "Configurar huella",
+      "batchSaved": "Se actualizó el modo de huella del dispositivo para {{count}} cuentas OAuth",
+      "batchFailed": "No se pudo actualizar el modo de huella del dispositivo: {{error}}",
+      "short": "Huella",
+      "settingsTitle": "Configuración de huella de Codex",
+      "accountHint": "Configure la convergencia de identificadores de dispositivo y sesión para {{account}}.",
+      "batchHint": "Configure la convergencia de identificadores de dispositivo y sesión para las {{count}} cuentas OAuth seleccionadas.",
+      "saved": "Se guardó el modo de huella del dispositivo",
+      "saveFailed": "No se pudo guardar el modo de huella del dispositivo: {{error}}"
+    },
+    "sessionSharing": {
+      "title": "Compartir sesiones locales al cambiar",
+      "fullDesc": "Combina las sesiones locales y el estado de restauración entre cuentas de {{platform}} de este dispositivo al cambiar. Los archivos permanecen locales y el contenido no se sube.",
+      "workspaceDesc": "Copia y combina los índices de sesiones del workspace y el estado de restauración entre cuentas de {{platform}} de este dispositivo. No modifica la base cifrada de sesiones Builder/Agent ni sube contenido."
+    },
     "shared": {
       "addAccount": "Agregar cuenta",
       "columns": {
@@ -126,6 +169,13 @@
       },
       "oauth": {
         "failed": "Autorización fallida",
+        "deviceAuth": "Autorización del dispositivo",
+        "deviceCode": "Código del dispositivo",
+        "browserAuth": "Autorización del navegador",
+        "deviceAuthWaiting": "Completa los pasos siguientes y la aplicación continuará automáticamente",
+        "deviceAuthPrerequisite": "Si la autorización mediante código de dispositivo no está activada, actívala primero para Codex en la configuración de seguridad de ChatGPT.",
+        "openSecuritySettings": "Abrir configuración",
+        "deviceAuthFootnote": "La autorización del dispositivo no usa el puerto de callback local 1455.",
         "hint": "Cuando finalice la autorización, esta ventana se actualizará automáticamente",
         "openBrowser": "Abrir en el navegador",
         "normalWindow": "Ventana normal",
@@ -500,6 +550,41 @@
       "codexManagedStoreLaunchUnsafe": "Windows Store no puede transferir de forma fiable el directorio de la instancia, por lo que se bloqueó la apertura de la cuenta predeterminada. Cambia esta instancia al modo de inicio CLI e inténtalo de nuevo. Detalles: {{detail}}",
       "speedUpdated": "Velocidad actualizada"
     },
+    "accountLease": {
+      "title": "Iniciando instancia de Codex",
+      "progress": "Progreso de inicio",
+      "conflictTitle": "La cuenta está en uso",
+      "completedTitle": "Instancia iniciada",
+      "failedTitle": "Error al iniciar la instancia",
+      "conflictAccount": "Cuenta: {{account}}",
+      "conflictDescription": "Esta cuenta se está ejecutando en {{owners}}. Para evitar que las instancias oficiales compitan por el refresh_token, una cuenta OAuth solo puede ejecutarse en una instancia.",
+      "locate": "Localizar instancia",
+      "selectOther": "Elegir otra cuenta",
+      "transfer": "Detener y transferir",
+      "steps": {
+        "checkInstance": "Comprobar instancia destino",
+        "checkAccount": "Comprobar cuenta vinculada",
+        "checkOccupancy": "Comprobar uso de cuenta",
+        "stopPrevious": "Detener instancia anterior",
+        "prepareCredentials": "Preparar credenciales",
+        "writeProfile": "Escribir perfil de instancia",
+        "startClient": "Iniciar cliente Codex"
+      },
+      "detail": {
+        "checkingInstance": "Leyendo la configuración de la instancia...",
+        "checkingAccount": "Comprobando la cuenta OAuth y los tokens...",
+        "noOAuthAccount": "No hay una cuenta OAuth vinculada; no se requiere comprobación",
+        "accountInUse": "Esta cuenta OAuth ya está en uso por una instancia activa",
+        "accountAvailable": "Ninguna otra instancia activa usa esta cuenta",
+        "transferSkipped": "No es necesario transferir el uso de la cuenta",
+        "stoppingOwners": "Deteniendo de forma segura: {{owners}}",
+        "stoppingPrevious": "Deteniendo la instancia anterior y recuperando sus credenciales más recientes...",
+        "preparingCredentials": "Comprobando tokens y actualizando las credenciales completas si es necesario...",
+        "profileReady": "auth.json / llavero de la instancia se actualizó de forma segura",
+        "cliPrepared": "El comando de inicio de CLI está listo",
+        "startingClient": "Iniciando y verificando el proceso del cliente Codex..."
+      }
+    },
     "runningDialog": {
       "title": "La instancia ya está en ejecución",
       "desc": "Esta instancia ya está iniciada. Puede cambiar a la ventana o reiniciarla según la estrategia actual.",
@@ -655,6 +740,8 @@
       "codexAppUiInjectionPoolLabel": "Cuentas",
       "codexAppUiInjectionWeeklyLabel": "Semana",
       "codexAppUiInjectionFiveHourLabel": "5 h",
+      "codexLoginPageGuard": "Protección de inicio de sesión",
+      "codexLoginPageGuardDesc": "Tras reiniciar una instancia administrada de Codex, usa CDP para mantener la página de conversación operativa e impedir que el estado OAuth de la interfaz la cambie por la pantalla de inicio de sesión. Solo bloquea el cambio de página; no repara credenciales OAuth caducadas.",
       "codexWslConfigDir": "Directorio Codex en WSL",
       "codexWslConfigDirDesc": "Introduce el directorio .codex dentro de WSL. Se admiten rutas \\\\wsl.localhost\\.",
       "codexWslConfigDirPlaceholder": "Ejemplo: \\\\wsl.localhost\\Ubuntu-24.04\\home\\user\\.codex",
@@ -669,6 +756,18 @@
       "commonTitle": "General",
       "antigravitySettingsTitle": "Configuración de Antigravity IDE",
       "codexSettingsTitle": "Configuración de Codex",
+      "codexClientPolicyTitle": "Permitir clientes Codex app-server globalmente",
+      "codexClientPolicyDesc": "Al activarlo, las cuentas OAuth limitadas a clientes oficiales también aceptan clientes app-server de terceros.",
+      "codexAccountPolicies": "Políticas de cuentas Codex OAuth",
+      "codexAccountPoliciesDesc": "Solo se aplica a cuentas OpenAI OAuth estándar. Los valores se guardan localmente y se sincronizan con el servicio API local.",
+      "codexNoOauthAccounts": "No hay cuentas OpenAI OAuth configurables",
+      "codexOfficialOnly": "Solo clientes oficiales",
+      "codexAppServer": "Permitir app-server",
+      "codexFingerprintMode": "Convergencia de huella",
+      "codexFingerprintOff": "Desactivado",
+      "codexFingerprintDevice": "Solo dispositivo",
+      "codexFingerprintSession": "Dispositivo + sesión",
+      "codexFingerprintFull": "Convergencia completa",
       "githubCopilotSettingsTitle": "Configuración de GitHub Copilot",
       "ghcpAutoRefresh": "Actualización automática de cuota de GitHub Copilot",
       "ghcpAutoRefreshDesc": "Frecuencia de actualización en segundo plano",
@@ -702,9 +801,9 @@
       "codebuddyAutoRefresh": "Actualización automática de cuota de CodeBuddy",
       "codebuddyAutoRefreshDesc": "Frecuencia de actualización en segundo plano",
       "codebuddyShareSessionsOnSwitch": "Compartir sesiones locales al cambiar",
-    "codebuddyShareSessionsOnSwitchDesc": "Combina las sesiones locales y el estado de restauración entre las cuentas de CodeBuddy de este dispositivo. El contenido solo se lee y escribe localmente y no se sube.",
-    "workbuddyShareSessionsOnSwitch": "Compartir sesiones locales al cambiar",
-    "workbuddyShareSessionsOnSwitchDesc": "Combina las sesiones locales y el estado de restauración entre las cuentas de WorkBuddy de este dispositivo. El contenido solo se lee y escribe localmente y no se sube.",
+      "codebuddyShareSessionsOnSwitchDesc": "Combina las sesiones locales y el estado de restauración entre las cuentas de CodeBuddy de este dispositivo. El contenido solo se lee y escribe localmente y no se sube.",
+      "workbuddyShareSessionsOnSwitch": "Compartir sesiones locales al cambiar",
+      "workbuddyShareSessionsOnSwitchDesc": "Combina las sesiones locales y el estado de restauración entre las cuentas de WorkBuddy de este dispositivo. El contenido solo se lee y escribe localmente y no se sube.",
       "codebuddyAppPath": "Ruta de inicio de CodeBuddy",
       "codebuddyAppPathDesc": "Déjelo vacío para usar la ruta predeterminada",
       "codebuddyAppPathPlaceholder": "Ruta predeterminada",
@@ -727,6 +826,11 @@
       "openclawAuthOverwriteDesc": "Si está desactivado, solo se cambia Codex y OpenClaw mantiene su sesión actual",
       "ghcpOpencodeAuthOverwrite": "Sobrescribir inicio de sesión de OpenCode al cambiar GitHub Copilot",
       "ghcpOpencodeRestart": "Reiniciar OpenCode al cambiar GitHub Copilot",
+      "grokOpencodeAuthOverwrite": "Sobrescribir inicio de sesión de OpenCode al cambiar Grok",
+      "grokOpencodeAuthOverwriteDesc": "Si está desactivado, solo se cambia Grok y OpenCode mantiene su sesión actual",
+      "grokOpencodeRestart": "Reiniciar OpenCode al cambiar Grok",
+      "grokOpencodeRestartDesc": "Tras sobrescribir el inicio de sesión de OpenCode, reinícialo para aplicarlo de inmediato",
+      "grokOpencodeRestartRequiresOverwrite": "Activa primero «Sobrescribir inicio de sesión de OpenCode al cambiar Grok»",
       "ghcpLaunchOnSwitch": "Iniciar GitHub Copilot App al cambiar GitHub Copilot",
       "zedAutoRefresh": "Actualización automática de cuota de Zed",
       "zedAutoRefreshDesc": "Frecuencia de actualización en segundo plano",
@@ -746,7 +850,7 @@
       "antigravityDualSwitchNoRestart": "Cambio dual sin reinicio",
       "antigravityDualSwitchNoRestartDesc": "Al cambiar cuenta, se escriben los datos locales y se ejecuta el cambio fluido de la extensión en un solo flujo, sin reiniciar Antigravity IDE.",
       "appAutoLaunch": "Iniciar Cockpit Tools al iniciar sesión",
-      "appAutoLaunchDesc": "Iniciar la aplicación automáticamente después de iniciar sesión en el sistema",
+      "appAutoLaunchDesc": "Iniciar tras el inicio de sesión. Si PowerShell falla al arrancar Windows, desactívelo.",
       "startupWakeupDisabled": "Desactivado",
       "startupWakeupImmediate": "Despertar inmediatamente",
       "startupWakeupDelayed": "Despertar con retraso",
@@ -851,7 +955,22 @@
       "externalNetwork": "Permitir red externa",
       "externalNetworkDesc": "Desactivado: bloquea WebDAV, uso de OpenRouter, anuncios y comprobaciones de actualización (lo local sigue).",
       "webdavAllowedDomains": "Lista blanca WebDAV",
-      "webdavAllowedDomainsDesc": "Separado por comas; vacío = sin límite"
+      "webdavAllowedDomainsDesc": "Separado por comas; vacío = sin límite",
+      "claudeQuotaDisplayRemaining": "Cuota Claude como % restante",
+      "claudeQuotaDisplayRemainingDesc": "Por defecto: % usado. Activar = % restante. Cambio automático y alertas siguen el uso.",
+      "menuBarQuota": "Cuota en vivo en la barra de menús",
+      "menuBarQuotaDesc": "Al activarlo, muestra la cuota restante de la cuenta actual de la plataforma elegida junto al icono. Las opciones de plataforma van en un diálogo.",
+      "menuBarQuotaEnabledDesc": "Activo · {{platform}} · restante de la cuenta actual de esa plataforma (la más baja)",
+      "menuBarQuotaConfigure": "Configurar",
+      "menuBarQuotaModalTitle": "Cuota de la barra de menús",
+      "menuBarQuotaModalDesc": "Opciones solo de esta función: sigue la cuenta actual. Servicio API de Codex: «API + % restante del pool»; cuenta API Key: «API + saldo restante»; normal: prefijo de correo + % restante (la más baja; rojo/naranja/verde).",
+      "menuBarQuotaPlatform": "Plataforma de la cuenta",
+      "menuBarQuotaPlatformDesc": "Usa la cuenta activa de esa plataforma; se actualiza al refrescar o cambiar",
+      "menuBarAccountPrefix": "Primeros 4 del correo",
+      "menuBarAccountPrefixDesc": "Solo cuentas normales: desactivado oculta el prefijo de correo. El servicio API de Codex / API Key siguen mostrando API",
+      "menuBarQuotaConfirmEnable": "Activar",
+      "codexHideRelayQuota": "Ocultar cuota relay",
+      "codexHideRelayQuotaDesc": "Oculta los paneles de cuota relay / New API en la vista de cuentas Codex."
     },
     "network": {
       "apiTitle": "API de cabina antigravedad",
@@ -947,6 +1066,54 @@
         "retentionUnit": "días",
         "directoryTitle": "Carpeta de copias",
         "directoryDesc": "Las copias siempre se guardan en la carpeta backups del proyecto.",
+        "changeDirectory": "Cambiar carpeta",
+        "migrating": "Migrando...",
+        "migrationConfirm": "¿Mover las copias existentes de {{oldPath}} a {{newPath}}?\n\nCancelar cambiará la carpeta sin mover los archivos antiguos.",
+        "usageTitle": "Espacio de copias",
+        "usageDesc": "Uso local de copias programadas e instantáneas de plataformas.",
+        "usageEmpty": "No se encontraron copias locales.",
+        "cleanupBehavior": "Limpiar copias de comportamiento",
+        "behaviorCleanupConfirm": "¿Limpiar copias antiguas? Se conservará la más reciente por plataforma e instancia y no se borrarán los JSON/ZIP programados.",
+        "sources": {
+          "scheduled": "JSON/ZIP programados",
+          "behavior": "Instantáneas",
+          "claude": "Claude",
+          "codex": "Codex",
+          "workbuddy": "WorkBuddy",
+          "codebuddy": "CodeBuddy",
+          "trae": "Trae",
+          "other": "Otros"
+        },
+        "migrationConfirmTitle": "Cambiar carpeta de copias",
+        "migrationConfirmDesc": "Se analizaron las copias existentes. Migra y libera la carpeta anterior, o cambia solo la ubicación de las próximas copias.",
+        "migrationOldPath": "Carpeta anterior",
+        "migrationNewPath": "Carpeta nueva",
+        "migrationTotalSize": "Datos por migrar",
+        "migrationTotalFiles": "Archivos por migrar",
+        "migrationSafetyNote": "Los archivos se copian a una zona temporal y se verifican antes de cambiar la carpeta y eliminar las copias anteriores.",
+        "switchOnly": "Solo cambiar",
+        "migrateAndSwitch": "Migrar y cambiar",
+        "migrationProgress": {
+          "title": "Migrar carpeta de copias",
+          "filesUnit": "archivos",
+          "currentSource": "Origen actual",
+          "completedSummary": "Se migraron {{count}} archivos ({{size}}) y se activó la carpeta nueva.",
+          "switchOnlyCompleted": "Las próximas copias se guardarán en {{path}}. Las copias existentes no se movieron.",
+          "cleanupPartial": "La carpeta nueva está activa, pero no se pudieron borrar estas carpetas anteriores. Elimínalas manualmente más tarde:",
+          "cancelledDesc": "La migración se canceló. La carpeta original no cambió y se eliminaron los archivos temporales.",
+          "cancelling": "Cancelando...",
+          "cancelAction": "Cancelar migración",
+          "finishing": "Finalizando...",
+          "phases": {
+            "scanning": "Analizando copias...",
+            "copying": "Copiando archivos...",
+            "verifying": "Verificando archivos...",
+            "switching": "Cambiando carpeta...",
+            "cleaning": "Eliminando copias anteriores...",
+            "completed": "Migración completada",
+            "cancelled": "Migración cancelada"
+          }
+        },
         "openFolder": "Abrir carpeta",
         "listTitle": "Lista de copias",
         "listDesc": "Importa una copia directamente o elimina archivos antiguos.",
@@ -973,7 +1140,15 @@
           "cleanupFailed": "No se pudieron limpiar las copias caducadas: {{error}}",
           "openFolderFailed": "No se pudo abrir la carpeta de copias: {{error}}",
           "downloadSuccess": "Copia descargada en {{path}}",
-          "downloadFailed": "Error al descargar la copia: {{error}}"
+          "downloadFailed": "Error al descargar la copia: {{error}}",
+          "migrating": "Migrando la carpeta...",
+          "migrationDone": "Se migraron {{count}} archivos a {{path}}",
+          "directoryChanged": "Carpeta cambiada a {{path}}",
+          "directoryChangeFailed": "No se pudo cambiar la carpeta: {{error}}",
+          "behaviorCleaning": "Limpiando copias antiguas...",
+          "behaviorCleanupDone": "Se limpiaron {{count}} copias y se liberaron {{size}}",
+          "behaviorCleanupFailed": "No se pudieron limpiar las copias: {{error}}",
+          "scanningMigration": "Analizando copias para migrar..."
         },
         "errors": {
           "invalidRetention": "La retención debe estar entre 1 y 365 días"
@@ -1101,7 +1276,7 @@
       "title": "No se encontró la ruta de la aplicación",
       "desc": "No se pudo encontrar la ruta de la aplicación {{app}}. Establécela ahora para continuar.",
       "action": "Establecer ahora",
-      "codexLaunchHint": "Al desactivarlo, el cambio de cuenta y la sobrescritura de inicio de sesión seguirán ejecutándose, pero ya no se iniciará Codex App y este aviso de ruta no volverá a mostrarse.",
+      "codexLaunchHint": "El cambio de cuenta ya se hizo. Configura la ruta para iniciar la app. Si no quieres iniciarla al cambiar, desactiva «Iniciar Codex App al cambiar Codex» en Ajustes.",
       "claudeMultiInstanceRequiresExe": "Las instancias múltiples de Claude requieren la ruta real de Claude.exe. Los destinos de Microsoft Store solo sirven para el perfil de escritorio predeterminado.",
       "scanApps": "Escanear apps",
       "scanRoots": "Rango de escaneo",
@@ -1213,6 +1388,64 @@
       "globalDeleteHint": "Eliminar esta etiqueta globalmente",
       "globalDeleteFailed": "Error al eliminar la etiqueta globalmente",
       "globalRenameHint": "Renombrar esta etiqueta globalmente"
+    },
+    "accountNote": {
+      "title": "Nota de cuenta",
+      "desc": "Agrega contraseña, 2FA, URL de correo, teléfono y otras notas para {{account}}.",
+      "label": "Nota de cuenta",
+      "placeholder": "Notas de entrega, correo de recuperación o detalles de cuenta",
+      "saved": "Nota de cuenta guardada",
+      "saveFailed": "No se pudo guardar la nota de cuenta: {{error}}",
+      "emptyTitle": "Agregar nota de cuenta",
+      "workspaceIdLabel": "ID del espacio de trabajo de ChatGPT",
+      "workspaceIdPlaceholder": "Introduce el UUID del equipo o espacio de trabajo",
+      "workspaceIdHint": "Solo para tokens de acceso personal at-*; el servicio API lo envía como ChatGPT-Account-Id.",
+      "fingerprintModeLabel": "Modo de huella del dispositivo",
+      "fingerprintModeHint": "Solo OAuth; Sesión por defecto. Aísla instalación/sesión por cuenta y reescribe el espacio de trabajo para no agrupar cuentas locales.",
+      "fingerprintModeSession": "Sesión (recomendado)",
+      "fingerprintModeDevice": "Dispositivo",
+      "fingerprintModeFull": "Completo",
+      "fingerprintModeOff": "Desactivado",
+      "twoFactorSecretLabel": "Secreto 2FA",
+      "twoFactorSecretShort": "2FA",
+      "twoFactorSecretPlaceholder": "Secreto Base32 o URI otpauth://",
+      "twoFactorSecretInvalid": "Secreto 2FA no válido. Introduce un secreto Base32 o una URI otpauth://.",
+      "currentOtp": "Código actual",
+      "otpShort": "Código",
+      "otpRemaining": "{{seconds}} s",
+      "passwordLabel": "Contraseña",
+      "passwordShort": "Contraseña",
+      "passwordPlaceholder": "Contraseña de inicio o temporal",
+      "phoneNumberLabel": "Teléfono",
+      "phoneShort": "Teléfono",
+      "phoneNumberPlaceholder": "Número de teléfono vinculado",
+      "mailUrlLabel": "URL de correo",
+      "mailUrlPlaceholder": "Introduce la URL de una página de consulta de correo",
+      "mailPreviewRefresh": "Actualizar correo",
+      "mailPreviewOpen": "Abrir en navegador",
+      "mailPreviewLoading": "Leyendo correo...",
+      "mailPreviewNoCode": "No se encontró un código continuo de 6 dígitos",
+      "mailPreviewFetchFailed": "Error al leer el correo: {{error}}",
+      "mailPreviewUrlRequired": "Introduce la URL de correo",
+      "mailPreviewUrlInvalid": "URL de correo no válida. Introduce una dirección http:// o https:// completa.",
+      "mailPreviewUnsupportedProtocol": "La URL de correo solo admite http o https.",
+      "mailPreviewHttpFailed": "Falló la solicitud de la URL de correo: HTTP {{status}}",
+      "mailPreviewCode": "Código de correo más reciente",
+      "mailPreviewStatusInitial": "Obtenido a las {{time}}",
+      "mailPreviewStatusChanged": "Código nuevo · {{time}}",
+      "mailPreviewStatusUnchanged": "Sin cambios · {{time}}",
+      "mailPreviewTruncated": "Contenido truncado",
+      "mailOpenFailed": "Error al abrir la URL de correo: {{error}}",
+      "otherNoteLabel": "Otras notas",
+      "otherNoteShort": "Nota",
+      "exportSensitiveNotice": "La exportación incluye secretos 2FA, contraseñas, teléfonos o URL de correo. Guárdala solo en una ubicación confiable.",
+      "exportSensitiveIncluded": "Incluir notas sensibles",
+      "exportSensitiveExcluded": "Excluir notas sensibles",
+      "exportSensitiveToggleHint": "Controla si el JSON exportado incluye secretos 2FA, contraseñas, teléfonos y URL de correo.",
+      "show": "Mostrar",
+      "hide": "Ocultar",
+      "short": "Nota",
+      "addShort": "Añadir"
     },
     "groupByTag": "Agrupar por etiqueta",
     "untagged": "Sin etiqueta",
@@ -1729,7 +1962,79 @@
     "other_group": "Otros modelos"
   },
   "codex": {
+    "oauthPolicy": {
+      "globalTitle": "Permitir app-server de terceros",
+      "globalDescription": "Al activarlo se muestra un resumen de las políticas actuales; usa Administrar para configurarlas de forma masiva o individual.",
+      "manage": "Ajustes",
+      "title": "Políticas de cuentas Codex OAuth",
+      "description": "Aplica una política a las cuentas seleccionadas o cambia una cuenta directamente.",
+      "noAccounts": "No hay cuentas Codex OAuth configurables",
+      "selectAll": "Seleccionar todo",
+      "selectedCount": "{{count}} cuentas seleccionadas",
+      "selectAccounts": "Selecciona al menos una cuenta.",
+      "selectBatchPolicy": "Selecciona al menos una política.",
+      "officialOnly": "Solo clientes oficiales",
+      "officialOnlyShort": "Solo oficial",
+      "officialOnlyUnchanged": "Clientes oficiales: sin cambios",
+      "officialOnlyOn": "Clientes oficiales: activar",
+      "officialOnlyOff": "Clientes oficiales: desactivar",
+      "appServer": "Permitir app-server",
+      "appServerShort": "Permitir app-server",
+      "appServerUnchanged": "app-server: sin cambios",
+      "appServerOn": "app-server: activar",
+      "appServerOff": "app-server: desactivar",
+      "fingerprint": "Huella del dispositivo",
+      "fingerprintMode": "Modo de huella",
+      "fingerprintUnchanged": "Huella: sin cambios",
+      "fingerprintOn": "Huella: establecer modo",
+      "fingerprintOff": "Huella: desactivar",
+      "applyBatch": "Aplicar a seleccionadas"
+    },
     "title": "Gestión de cuentas de Codex",
+    "experimentalModelCatalog": {
+      "title": "Modelos visibles",
+      "description": "Administra en un solo lugar los modelos visibles, el nivel de razonamiento, el contexto y el límite de compactación.",
+      "enabledHint": "Usa la lista actual de modelos visibles. Reinicia Codex para aplicarlo.",
+      "models": {
+        "title": "Lista de modelos",
+        "model": "Modelo",
+        "default": "Modelo predeterminado",
+        "add": "Añadir modelo",
+        "remove": "Eliminar modelo",
+        "setDefault": "Establecer como predeterminado",
+        "modelId": "ID del modelo",
+        "displayName": "Nombre visible",
+        "reasoning": "Nivel de razonamiento",
+        "followOfficial": "Seguir el oficial",
+        "operation": "Acciones",
+        "manage": "Gestionar",
+        "inheritHint": "Los modelos oficiales conservan sus capacidades; los personalizados usan una plantilla general. Puedes añadir o eliminar modelos visibles.",
+        "validation": {
+          "required": "Conserva al menos un modelo.",
+          "modelId": "Los ID de modelo solo pueden contener letras, números, puntos, guiones, guiones bajos, barras y dos puntos.",
+          "displayName": "Introduce un nombre visible de 100 caracteres como máximo.",
+          "duplicate": "Los ID de modelo deben ser únicos.",
+          "reasoningEffort": "Opción de razonamiento no válida.",
+          "reserved": "Este ID de modelo coincide con un modelo oficial. Usa otro ID.",
+          "contextPair": "La ventana de contexto y el límite de compactación deben indicarse juntos.",
+          "contextWindow": "La ventana de contexto debe ser un entero mayor que 0.",
+          "autoCompact": "El límite de compactación debe ser un entero mayor que 0.",
+          "autoCompactRange": "El límite de compactación debe ser menor que la ventana de contexto."
+        },
+        "contextConfig": "Contexto y compactación",
+        "contextDefault": "Seguir modelo",
+        "contextDefaultShort": "Predeterminado",
+        "contextCustomShort": "Personalizado",
+        "contextWindow": "Ventana de contexto",
+        "autoCompactLimit": "Límite de compactación"
+      },
+      "unavailable": {
+        "cacheMissing": "No se encontró models_cache.json.",
+        "modelNotCached": "No se pudo leer el catálogo de modelos local.",
+        "catalogConflict": "Ya hay otro model_catalog_json configurado y no se sobrescribirá.",
+        "cacheInvalid": "No se puede leer models_cache.json o su formato no es válido."
+      }
+    },
     "newApi": {
       "quota": {
         "available": "Cuota",
@@ -1783,6 +2088,26 @@
     "refreshFailed": "Error al actualizar la cuota: {{error}}",
     "refreshAllSuccess": "Actualización completada, {{count}} cuenta(s) correctas",
     "refreshAllPartialFailed": "Actualización completada, {{success}} / {{total}} cuentas correctas y algunas fallaron",
+    "launchPreview": {
+      "title": "Vista previa de inicio de Codex",
+      "description": "Configura y revisa primero; el cliente solo cambiará al elegir Cambiar o Iniciar.",
+      "notApplied": "Aún no aplicado",
+      "safeHint": "Abrir esta ventana no actualiza tokens, no cierra el cliente ni escribe credenciales de inicio de sesión.",
+      "modelConfigHint": "La ventana de contexto y el límite de compactación se guardan por modelo en el catálogo administrado por Cockpit.",
+      "enablePerModelHint": "La configuración por modelo requiere Modelos visibles. Aquí solo se modifica el borrador hasta guardar o iniciar.",
+      "enablePerModel": "Activar configuración por modelo",
+      "unsavedConfig": "Hay cambios de modelo sin guardar; se guardarán antes de cambiar o iniciar.",
+      "switchAndStart": "Cambiar e iniciar",
+      "startInstance": "Continuar inicio",
+      "modelConfigEnabled": "Configuración por modelo activada",
+      "modelConfigDisabled": "La configuración por modelo aún no está activada",
+      "manageModelConfig": "Gestionar configuración de modelos",
+      "modelConfigTitle": "Configuración de modelos de Codex",
+      "modelConfigDialogDescription": "Configura modelos visibles, niveles de razonamiento, ventanas de contexto y límites de compactación para cada modelo.",
+      "applyModelConfig": "Aplicar configuración",
+      "defaultModel": "Modelo predeterminado",
+      "repairCompleted": "Visibilidad de sesiones reparada"
+    },
     "switch": "Cambiar",
     "switched": "Cambiado a {{email}}",
     "switchFailed": "Error al cambiar: {{error}}",
@@ -1794,6 +2119,24 @@
       "invalidGrant": "La autorización de inicio de sesión de Codex no es válida y no puede renovarse automáticamente. Inicia sesión de nuevo en la cuenta de Codex.",
       "staleAccount": "Esta cuenta ya no está en el almacén local de cuentas. Se actualizó la lista de cuentas. Vuelve a importar esta cuenta de Codex o inicia sesión de nuevo.",
       "unsupportedCountryRegion": "La región de red actual no permite renovar la autorización de Codex. El servicio de autorización de OpenAI rechazó esta salida de red. Cambia a una región compatible y vuelve a intentarlo."
+    },
+    "switchAuth": {
+      "apiOnlyTitle": "El cliente requiere iniciar sesión",
+      "reauthorizeTitle": "La autorización de Codex caducó",
+      "apiOnlyDescription": "El access_token actual aún puede usarse temporalmente en el servicio API, pero no fue posible renovar las credenciales del cliente, por lo que no se cambió la cuenta en el cliente oficial de Codex/ChatGPT.",
+      "reauthorizeDescription": "No fue posible renovar las credenciales y el access_token ya no está disponible para el servicio API. Vuelve a autorizar la cuenta para continuar.",
+      "idTokenUnavailable": "La identidad del cliente caducó y la renovación automática no devolvió un id_token válido.",
+      "reasonLabel": "Motivo",
+      "accessTokenExpiry": "Acceso temporal a la API hasta {{time}}",
+      "apiServiceAddFailed": "No se pudo añadir la cuenta al servicio API: {{error}}",
+      "switchingAfterReauth": "Autorización actualizada. Continuando el cambio de cuenta...",
+      "switchAfterReauthFailed": "La autorización se actualizó, pero falló el cambio de cuenta: {{error}}",
+      "reauthGenerationMissing": "No se pudo confirmar la versión de las credenciales recién autorizadas. Vuelve a cambiar de cuenta.",
+      "reauthorizedAndSwitched": "Reautorizada y cambiada",
+      "startingInstanceAfterReauth": "Autorización actualizada. Reiniciando la instancia...",
+      "startInstanceAfterReauthFailed": "Autorización actualizada, pero no se pudo iniciar la instancia: {{error}}",
+      "reauthorizedAndStartedInstance": "Reautorizada e instancia iniciada",
+      "apiOnlyBadge": "Falta autorizar"
     },
     "current": "Actual",
     "empty": {
@@ -1835,22 +2178,28 @@
       "formatBatchLabel": "Ejemplo por lotes"
     },
     "agentIdentityRegistration": {
-      "noticeTitle": "Aviso de importación de Web Session",
-      "noticeMessage": "Se detectaron {{count}} cuentas Web Session. Al continuar se registrarán automáticamente como Agent Identity.",
-      "noticeApiOnly": "Estas cuentas son solo para el Servicio API y se añadirán automáticamente a su grupo de cuentas.",
-      "noticeNoSwitch": "No se pueden usar para cambiar cuentas normales de Codex, iniciar directamente el cliente oficial o la CLI ni como cuenta vinculada mediante OAuth.",
-      "noticeCredential": "La aplicación genera y guarda localmente una clave privada de Agent Identity. Protege las copias exportadas como contraseñas.",
-      "noticeConfirm": "Entiendo, continuar",
       "apiOnlyActionError": "Las cuentas Agent Identity solo están disponibles mediante el Servicio API y no se pueden cambiar ni iniciar directamente.",
       "oauthBindingUnsupported": "Las cuentas Agent Identity son exclusivas del Servicio API y no se pueden usar como cuentas vinculadas mediante OAuth."
+    },
+    "webSessionImport": {
+      "noticeTitle": "Aviso importación Web Session",
+      "noticeMessage": "{{count}} Web Session. Sin uso real; solo cuota.",
+      "noticeQuotaOnly": "Solo cuota. Sin cliente/CLI/cambio de cuenta.",
+      "noticeNoApi": "Sin pool API ni enlace OAuth.",
+      "noticeConfirm": "Entendido, continuar",
+      "actionBlocked": "Web Session solo cuota; no cambiar ni iniciar.",
+      "apiIneligible": "Web Session solo cuota; sin API",
+      "oauthBindingUnsupported": "Web Session no sirve para OAuth."
     },
     "exportFormat": {
       "label": "Formato de exportación",
       "cockpitTools": "Cockpit Tools​",
+      "authJson": "auth.json oficial",
       "sub2api": "Formato sub2api",
       "cpa": "Formato cpa",
       "agentIdentityCpaUnsupported": "Las cuentas Agent Identity no se pueden exportar en formato cpa. Usa Cockpit Tools o sub2api.",
       "agentIdentityPrivateKeyNotice": "Esta exportación contiene una clave privada de Agent Identity que permite restaurar la cuenta en otro dispositivo. Protégela como una contraseña.",
+      "buildFailed": "No se puede crear la exportación: las cuentas seleccionadas incluyen un tipo no compatible o credenciales incompletas.",
       "downloadAll": "Descargar todo",
       "cpaCardTitle": "Cuenta {{index}}",
       "savedFolder": "Carpeta guardada",
@@ -1903,6 +2252,7 @@
         "sessionAffinityConfirmTitle": "¿Activar afinidad de sesión?",
         "sessionAffinityDescription": "Al activarla, una misma conversación intentará seguir usando la misma cuenta. Si no está disponible, el enrutamiento podrá cambiarla; tras caducar se elegirá otra cuenta.",
         "chatApiKeyUnsupported": "Chat Completions no compatible",
+        "deepseekUnsupported": "DeepSeek aún no",
         "pendingOauthUnsupported": "Pendiente no se admite",
         "freeNoticeRestricted": "Las cuentas Free están limitadas. Desactiva esto para seleccionarlas.",
         "freeNoticeUnstable": "El proxy de cuentas Free puede ser inestable. Úsalo con cuidado.",
@@ -1954,6 +2304,11 @@
       "summaryMeta": "{{count}} cuentas · {{scope}}",
       "summaryMetaUnconfigured": "Sin configurar · {{scope}}",
       "memberTitle": "Miembros de la colección",
+      "memberPriorityLabel": "Prioridad",
+      "memberPriorityLowest": "Mínima",
+      "memberPriorityNormal": "Estándar",
+      "memberPriorityHighest": "Máxima",
+      "memberPriorityDesc": "Máxima se usa primero; Estándar sigue las reglas actuales; Mínima solo se usa si las demás cuentas no están disponibles.",
       "stats": {
         "requests": "Solicitudes",
         "requestsDetail": "OK {{success}} / Fallo {{failed}} / Canc. {{canceled}} / Origen {{upstreamFailed}} / Incomp. {{incomplete}}",
@@ -1971,7 +2326,8 @@
         "images": "Solicitudes de imagen",
         "imagesDetail": "Generar {{generate}} / Editar {{edit}} / Permiso {{blocked}}",
         "estimatedCost": "Valor estimado",
-        "estimatedCostDetail": "Acumulado desde la instantánea de precio de cada solicitud"
+        "estimatedCostDetail": "Acumulado desde la instantánea de precio de cada solicitud",
+        "successRateLabel": "Tasa de éxito"
       },
       "routingLabel": "Enrutamiento",
       "routingSaveSuccess": "Se actualizó el enrutamiento del servicio API",
@@ -1990,6 +2346,10 @@
       "killPortSuccess": "Puerto limpiado ({{count}} proceso(s) cerrado(s))",
       "killPortSuccessNone": "Puerto comprobado. Ningún proceso externo lo está usando.",
       "killPortSuccessUnknown": "Puerto del servicio API limpiado",
+      "restartAction": "Reiniciar Sidecar",
+      "restartTitle": "Reiniciar servicio API",
+      "restartConfirmMessage": "Solo se reiniciará el Sidecar del servicio API. No se modificarán las cuentas, los tokens, las claves API ni la configuración del grupo de cuentas. Las solicitudes en curso pueden interrumpirse. ¿Continuar?",
+      "restartSuccess": "Sidecar del servicio API reiniciado",
       "refreshStats": "Actualizar estadísticas",
       "refreshStatsSuccess": "Se actualizaron las estadísticas del servicio API",
       "routingStrategy": {
@@ -2159,7 +2519,7 @@
         "recoverSuccess": "Recuperación solicitada para {{count}} cuenta(s)",
         "dialog": {
           "title": "Cuentas con problemas",
-          "description": "Estos estados provienen del programador OAuth de Sidecar. La recuperación borra la espera y reintenta la cuenta.",
+          "description": "Estos estados provienen del programador de Sidecar. La recuperación borra la espera y reintenta la cuenta.",
           "noIssues": "No hay cuentas con problemas",
           "missing": "Cuenta ausente",
           "cooldown": "En espera",
@@ -2188,7 +2548,8 @@
       "testChatSend": "Enviar",
       "testChatInputRequired": "Escribe un mensaje de prueba",
       "testChatModelRequired": "Selecciona un ID de modelo",
-      "testChatEmptyResponse": "Respuesta vacía"
+      "testChatEmptyResponse": "Respuesta vacía",
+      "removeAction": "Quitar de API"
     },
     "local": {
       "desc": "Importa la cuenta actual desde ~/.codex/auth.json",
@@ -2202,9 +2563,17 @@
     "quota": {
       "hourly": "Cuota de 5 horas",
       "weekly": "Cuota semanal",
+      "monthlyCredits": "Saldo",
+      "monthlyCreditsValue": "{{remaining}} / {{total}}",
+      "creditBalance": "{{balance}}",
+      "unlimitedCredits": "∞",
       "additional": "Cuota adicional",
       "reset": "Reinicio",
       "weeklyBlocksHourly": "La cuota semanal es 0, por eso la cuota de 5 horas no está disponible",
+      "windowStats": "Usado {{tokens}} · {{cost}}",
+      "windowStatsHint": "Solicitudes, tokens y coste de cuenta de esta cuenta por el servicio API desde que esta ventana estaba llena",
+      "windowUsed": "Usado {{tokens}} · {{cost}}",
+      "windowReq": "{{count}} sol.",
       "resetCredits": "Reinicios {{count}}",
       "resetCreditsTitle": "Reinicios restantes para la ventana de 5 horas: {{count}}",
       "resetCreditConfirm": "¿Confirmar?",
@@ -2226,11 +2595,22 @@
       "resetCreditNoRecords": "Sin registros de reinicio",
       "resetCreditRecordsLoadFailed": "No se pudieron cargar los registros de reinicio: {{error}}",
       "resetCreditGrantedAt": "Concedido",
-      "resetCreditExpiresAt": "Vence"
+      "resetCreditExpiresAt": "Vence",
+      "windowAccountCostHint": "Coste de cuenta (estimado por precios del modelo)",
+      "windowUserCostHint": "Coste de usuario",
+      "windowWeeks": "Cuota {{count}} sem.",
+      "windowDays": "Cuota {{count}} d",
+      "windowHours": "Cuota {{count}} h",
+      "windowMinutes": "Cuota {{count}} min",
+      "codeReview": "Revisión de código",
+      "codeReviewShort": "Revisión",
+      "monthlyCreditsHint": "Créditos mensuales restantes",
+      "monthlyCreditsInline": "Créditos: {{value}}"
     },
     "quotaError": {
       "badge": "Error de cuota",
       "refreshFailedBadge": "Actualización fallida",
+      "authRefreshDeferred": "El refresh_token no es válido. El access_token actual aún funciona para el servicio API, pero no permite cambiar el cliente oficial. Vuelve a autorizar antes de cambiar.",
       "generic": "No se pudo actualizar la cuota, inténtalo más tarde",
       "deactivatedWorkspace": "El espacio de trabajo está desactivado, cambia de cuenta o vuelve a autorizar",
       "requestFailedManualRetry": "Comprueba la red. No se obtuvo la cuota más reciente. Actualiza para reintentarlo.",
@@ -2605,8 +2985,8 @@
         "modeTitle": "Modo de reparación",
         "modeQuick": "Reparación rápida",
         "modeQuickDesc": "Corrige la state DB oficial y la primera línea de metadatos de la sesión. Ideal tras cambios habituales de cuenta.",
-        "modeDeep": "Reparación profunda",
-        "modeDeepDesc": "Mantiene la reparación completa actual de metadatos para probar cuando la rápida no basta.",
+        "modeDeep": "Reparación completa",
+        "modeDeepDesc": "Migra todos los datos históricos del proveedor y repara catálogos, espacios de trabajo e índices de subagentes. Cierra primero la instancia de destino.",
         "scopeTitle": "Alcance de sesiones",
         "scopeAll": "Todas las sesiones",
         "scopeAllDesc": "Repara {{count}} sesión(es) de la lista actual.",
@@ -2636,7 +3016,11 @@
         "previewAgain": "Volver a previsualizar",
         "preview": "Previsualizar cambios",
         "previewFailedWithError": "Error al previsualizar la reparación de sesiones: {{error}}",
-        "confirmRepair": "Confirmar reparación"
+        "confirmRepair": "Confirmar reparación",
+        "title": "Reparar historial",
+        "description": "Migra las sesiones históricas al proveedor actual de la instancia de destino y repara los archivos de sesión, índices SQLite, catálogo local y estado de espacios de trabajo. Primero se crea una copia local.",
+        "stopInstanceHint": "Cierra por completo la instancia seleccionada de Codex App/ChatGPT antes de la reparación completa. Aún puedes previsualizar los cambios.",
+        "encryptedContentWarning": "Se detectó historial cifrado por otro proveedor o cuenta. Los metadatos se pueden migrar, pero continuar o compactar esas sesiones puede fallar; vuelve al proveedor/cuenta original o inicia una sesión nueva."
       },
       "importModal": {
         "title": "Importar sesiones",
@@ -2724,6 +3108,82 @@
         "all": "Todos"
       },
       "pickInstancePrompt": "La sesión existe en varias instancias. Introduce el ID de instancia:"
+    },
+    "sessionUsage": {
+      "tab": "Uso",
+      "listTab": "Sesiones",
+      "title": "Uso de sesiones",
+      "desc": "Agrega el uso real de tokens desde los registros locales de Codex, sin la cuota oficial ni los logs del servicio API.",
+      "hint": "La cuota oficial es el cupo del plan. Los logs del servicio API solo cubren la pasarela local. Aquí se suman los deltas JSONL por solicitud.",
+      "range": {
+        "label": "Periodo",
+        "7d": "7 días",
+        "30d": "30 días",
+        "month": "Este mes",
+        "all": "Todo"
+      },
+      "instance": {
+        "label": "Instancia",
+        "all": "Todas"
+      },
+      "actions": {
+        "refresh": "Actualizar",
+        "rebuild": "Reescaneo"
+      },
+      "status": {
+        "idle": "Sin escanear",
+        "scanning": "Escaneando registros…",
+        "ready": "{{files}} archivos, {{requests}} solicitudes",
+        "lastSynced": "Última sync {{time}}",
+        "deferred": "{{count}} forks esperando al padre",
+        "errors": "{{count}} archivos fallidos"
+      },
+      "cards": {
+        "input": "Tokens de entrada",
+        "cached": "Tokens en caché",
+        "output": "Tokens de salida",
+        "total": "Tokens totales",
+        "requests": "Solicitudes",
+        "cost": "Coste est."
+      },
+      "tables": {
+        "model": "Por modelo",
+        "instance": "Por instancia",
+        "day": "Por día",
+        "modelName": "Modelo",
+        "instanceName": "Instancia",
+        "dayName": "Fecha",
+        "input": "Tokens entrada",
+        "cached": "Tokens caché",
+        "output": "Tokens salida",
+        "total": "Tokens totales",
+        "requests": "Sol."
+      },
+      "empty": {
+        "title": "Aún no hay uso de sesión",
+        "desc": "Al abrir esta página se escanean en segundo plano los registros locales de Codex y las instancias extra. Si acabas de usarlo, actualiza."
+      },
+      "rebuildConfirm": {
+        "title": "Reescaneo",
+        "message": "Se vaciará la caché de uso de sesiones y se releerán todos los registros. La cuota oficial y los logs del servicio API no cambian. ¿Continuar?"
+      },
+      "errors": {
+        "loadFailed": "Error al leer el uso de sesión: {{error}}",
+        "syncFailed": "Error al escanear el uso de sesión: {{error}}"
+      },
+      "summary": {
+        "title": "30 días",
+        "scanning": "Escaneo…",
+        "updating": "Actualiz…",
+        "detail": "Detalle",
+        "back": "Volver",
+        "input": "Entrada",
+        "cached": "Caché",
+        "output": "Salida",
+        "total": "Suma",
+        "requests": "Sol.",
+        "cost": "Coste"
+      }
     },
     "api": {
       "baseUrl": "URL base",
@@ -2856,14 +3316,35 @@
         }
       }
     },
+    "deepSeek": {
+      "start": {
+        "title": "Iniciar DeepSeek",
+        "hint": "Elige conexión y modelo antes de iniciar. La pasarela y CDP cambian Flash / Pro en la lista oficial de Codex; Directo inicia sin pasarela con el modelo elegido aquí.",
+        "accessMode": "Conexión",
+        "gatewayMode": "Lista pasarela",
+        "gatewayDesc": "La pasarela de instancia solo reescribe el nombre del modelo. En Codex puedes ver y cambiar Flash / Pro.",
+        "directMode": "API oficial",
+        "directDesc": "Sin pasarela, API oficial directa. Codex no puede cambiar; elige aquí en cada inicio.",
+        "chatOnlyHint": "Chat Completions solo usa la pasarela local. Elige el modelo de inicio aquí.",
+        "model": "Modelo",
+        "confirm": "Iniciar",
+        "chooseAtStart": "Al iniciar",
+        "cdpMode": "Inyección CDP",
+        "cdpDesc": "API oficial sin pasarela. CDP toma la lista oficial de modelos de Codex para cambiar Flash / Pro igual que la pasarela."
+      }
+    },
     "modelProviders": {
       "tab": "Proveedores de modelos",
       "desc": "Gestiona los proveedores de modelos y varias claves API en un solo lugar, y luego reutilízalos directamente al añadir cuentas de Codex con clave API.",
       "add": "Añadir proveedor",
+      "managePresets": "Preajustes de modelo",
       "loadFailed": "No se pudieron cargar los proveedores de modelos: {{error}}",
       "emptyTitle": "Aún no hay proveedores de modelos",
       "emptyDesc": "Haz clic en «Añadir proveedor» arriba a la derecha para empezar.",
       "baseUrl": "URL base",
+      "modelCatalog": "Modelos",
+      "modelCatalogEmpty": "Sin catálogo de modelos",
+      "gatewayHint": "Los proveedores de terceros se inician mediante la puerta de enlace local para aislar la instancia y convertir el protocolo. Los proveedores oficiales de OpenAI siguen directos.",
       "website": "Sitio web",
       "apiKeyPage": "Página de clave API",
       "apiKeysCount": "{{count}} claves API",
@@ -2913,8 +3394,19 @@
         "gatewayMode": "Modo de pasarela",
         "directMode": "Modo directo"
       },
+      "wireApi": {
+        "help": "Usa Responses para la mayoría de proveedores. Cambia a Chat Completions solo cuando el proveedor indique explícitamente que solo admite ese protocolo. Si tienes dudas, elige Responses primero.",
+        "helpAria": "Ver ayuda del protocolo",
+        "responses": "Responses nativo",
+        "chatCompletions": "Protocolo Chat Completions",
+        "deepseekResponsesHint": "Inicia DeepSeek para elegir puerta de enlace o conexión directa oficial y luego selecciona Flash o Pro. La puerta de enlace lista los modelos en Codex; la conexión directa omite la puerta de enlace.",
+        "deepseekChatHint": "DeepSeek Chat Completions usa el puente local de la puerta de enlace para rutas antiguas. Elige Responses cuando necesites el comportamiento oficial de las herramientas de Codex."
+      },
       "selectSavedProvider": "Proveedores guardados",
       "selectSavedApiKey": "Claves API guardadas",
+      "selectSavedApiKeyPlaceholder": "Seleccionar clave de API",
+      "selectSavedApiKeyHint": "Este proveedor tiene varias claves de API. Elige una aquí.",
+      "manualApiKeyOption": "Ingresar una nueva clave manualmente",
       "noSavedProviders": "Aún no hay proveedores guardados. Puedes rellenar los campos directamente y se guardará automáticamente.",
       "newProviderName": "Nombre del proveedor (opcional, usado para el guardado automático)",
       "newProviderNamePlaceholder": "Si se deja vacío, se usará el nombre del host automáticamente",
@@ -2969,14 +3461,8 @@
         "contextWindow": "Ventana de contexto",
         "contextWindowHint": "Escribe model_context_window. Editable solo en modo personalizado.",
         "partialDetected": "Actualmente, solo hay un campo administrado configurado: model_context_window={{context}}, model_auto_compact_token_limit={{compact}}. Al guardar se reescribirán ambos campos utilizando el esquema actual.",
-        "notSet": "No establecido"
-      },
-      "managePresets": "Preajustes de modelo",
-      "wireApi": {
-        "responses": "Responses nativo",
-        "chatCompletions": "Protocolo Chat Completions",
-        "help": "Usa Responses para la mayoría de proveedores. Cambia a Chat Completions solo cuando el proveedor indique explícitamente que solo admite ese protocolo. Si tienes dudas, elige Responses primero.",
-        "helpAria": "Ver ayuda del protocolo"
+        "notSet": "No establecido",
+        "modelCatalogDesc": "Los modelos visibles y sus ajustes de contexto se escriben en el catálogo de modelos administrado por Cockpit del Codex activo."
       },
       "testing": "Probando...",
       "testSuccess": "La conexión del proveedor es correcta: {{protocol}}, {{model}}, {{latency}}.",
@@ -3036,7 +3522,12 @@
           "pending": "Pendiente",
           "completed": "Completado"
         },
-        "officialClientOnlyError": "Este proveedor solo acepta solicitudes del cliente oficial de Codex. La prueba de un clic ahora usa el gateway local, pero el upstream aún rechazó esta solicitud de prueba. Toma como referencia el comportamiento al abrir Codex oficial."
+        "officialClientOnlyError": "Este proveedor solo acepta solicitudes del cliente oficial de Codex. La prueba de un clic ahora usa el gateway local, pero el upstream aún rechazó esta solicitud de prueba. Toma como referencia el comportamiento al abrir Codex oficial.",
+        "modelAuto": "Auto (catálogo / detectar)",
+        "modelCustom": "Modelo personalizado…",
+        "modelLabel": "Modelo de prueba",
+        "modelCustomPlaceholder": "ID de modelo, p. ej. gpt-4.1-mini",
+        "modelHint": "Opcional: modelo común. Vacío = auto del catálogo."
       },
       "enableAndStart": "Iniciar",
       "instance": {
@@ -3048,9 +3539,6 @@
         "shortLabel": "Instancia",
         "saveFailed": "No se pudo guardar la vinculación de instancia: {{error}}"
       },
-      "modelCatalog": "Modelos",
-      "modelCatalogEmpty": "Sin catálogo de modelos",
-      "gatewayHint": "Los proveedores de terceros se inician mediante la puerta de enlace local para aislar la instancia y convertir el protocolo. Los proveedores oficiales de OpenAI siguen directos.",
       "vision": {
         "providerDefault": "Este proveedor admite imágenes por defecto",
         "providerDefaultHint": "Si está desactivado, solo los modelos de abajo aceptarán imágenes; los demás serán rechazados por la puerta local.",
@@ -3130,7 +3618,8 @@
       },
       "renameApiKeyPrompt": "Renombrar API key",
       "renameApiKeySuccess": "API key renombrada",
-      "renameApiKeyFailed": "Error al renombrar API key: {{error}}"
+      "renameApiKeyFailed": "Error al renombrar API key: {{error}}",
+      "existingApiKeysSearch": "Buscar API keys…"
     },
     "quickSwitch": {
       "action": "Cambio rápido de proveedor",
@@ -3174,6 +3663,62 @@
       "accessTokenOnlyUsable": "Token utilizable",
       "accessTokenOnlyUsableDetail": "El endpoint de suscripción está limitado, pero la cuota y el uso de Codex funcionan normalmente"
     },
+    "switchProgress": {
+      "completed": "Cambio completado",
+      "needsAttention": "Requiere atención",
+      "skipOfficialCheck": "Omitir comprobación oficial",
+      "skipOfficialCheckTitle": "Omitir la comprobación oficial en línea y continuar",
+      "skipOfficialCheckDescription": "El access_token no se considera caducado localmente, pero no se completó la comprobación oficial de la cuenta. Si el estado de la cuenta es desconocido, puede aparecer la página de inicio de sesión al continuar.",
+      "skipOfficialCheckConfirm": "Continuar de todos modos",
+      "steps": {
+        "credentials": "Leer credenciales de la cuenta",
+        "accessToken": "Comprobar access_token",
+        "idToken": "Comprobar id_token",
+        "stopRuntime": "Detener la sesión anterior",
+        "refreshTokens": "Actualizar credenciales",
+        "writeCredentials": "Escribir credenciales del cliente",
+        "syncSettings": "Sincronizar ajustes",
+        "startClient": "Iniciar cliente Codex"
+      },
+      "status": {
+        "pending": "En espera",
+        "running": "En curso",
+        "completed": "Completado",
+        "warning": "Requiere actualización",
+        "skipped": "Omitido",
+        "error": "Falló"
+      },
+      "detail": {
+        "missing": "No se encontró la credencial",
+        "opaqueToken": "Token opaco; el servicio verifica su caducidad",
+        "expiryUnknown": "No se conoce la caducidad",
+        "expiresAt": "Válido hasta {{time}} ({{relative}})",
+        "readingCredentials": "Leyendo la cuenta local y los datos de Token...",
+        "nonOAuthAccount": "No es una cuenta OAuth; no requiere Token de acceso",
+        "credentialsFound": "Cargado: {{tokens}}",
+        "notApplicable": "Esta comprobación no se aplica a la cuenta",
+        "refreshNeeded": "Caducado o dentro del margen de seguridad; requiere actualización",
+        "tokenValid": "Válido; no requiere actualización",
+        "officialCheckPassed": "Comprobación oficial de la cuenta superada",
+        "officialCheckSkipped": "Comprobación oficial en línea omitida",
+        "stoppingRuntime": "Deteniendo ChatGPT/Codex y app-server de forma segura...",
+        "runtimeStopped": "La sesión anterior se detuvo de forma segura",
+        "waiting": "Esperando el paso anterior",
+        "refreshingTokens": "Obteniendo un nuevo access_token y guardando las credenciales rotadas del servicio...",
+        "refreshSkipped": "El access_token es válido; no se usó refresh_token",
+        "refreshFailed": "No se pudo actualizar automáticamente el access_token",
+        "refreshResultReused": "Se usan los Token recientes escritos por otro renovador",
+        "refreshCompleted": "El access_token y las credenciales rotadas se guardaron de forma segura",
+        "credentialsWritten": "auth.json / keychain actualizado según las reglas oficiales",
+        "writingCredentials": "Escribiendo los datos de acceso de la cuenta...",
+        "settingsSynced": "La vinculación, velocidad y ajustes están sincronizados",
+        "syncingSettings": "Sincronizando la vinculación y los ajustes...",
+        "launchDisabled": "El inicio automático está desactivado; inicia el cliente manualmente",
+        "clientStartWarning": "Las credenciales cambiaron, pero el cliente no se inició; inténtalo después",
+        "clientStarted": "Cliente Codex iniciado",
+        "startingClient": "Iniciando el cliente Codex..."
+      }
+    },
     "apiSwitchNotice": {
       "title": "Sesiones de Codex ocultas",
       "message": "Codex cambió de {{from}} a {{to}}. Por el comportamiento oficial, las sesiones existentes pueden no aparecer automáticamente después de este tipo de cambio. La visibilidad de sesiones se está reparando automáticamente; también puedes repararla luego desde Gestión de sesiones.",
@@ -3192,6 +3737,9 @@
       "title": "Nota de cuenta",
       "label": "Nota de cuenta",
       "desc": "Agrega contraseña, 2FA, URL de correo, teléfono y otras notas para {{account}}.",
+      "workspaceIdLabel": "ID del espacio de trabajo de ChatGPT",
+      "workspaceIdPlaceholder": "Introduce el UUID del equipo o espacio de trabajo",
+      "workspaceIdHint": "Solo para tokens de acceso personal at-*; el servicio API lo envía como ChatGPT-Account-Id.",
       "twoFactorSecretLabel": "Secreto 2FA",
       "twoFactorSecretShort": "2FA",
       "twoFactorSecretPlaceholder": "Secreto Base32 o URI otpauth://",
@@ -3373,6 +3921,13 @@
         "accountPrioritySaved": "Cuenta prioritaria fijada",
         "accountPriorityCleared": "Cuenta prioritaria quitada",
         "usageRange": "Período de uso de la clave API",
+        "tokenLimit": "Límite total de tokens",
+        "tokenLimitPlaceholder": "Ejemplo: 10m",
+        "tokenLimitHint": "Déjalo vacío para no establecer un límite. Los tokens de entrada y salida se suman entre todos los modelos.",
+        "tokenLimitInvalid": "Introduce un límite de tokens válido, por ejemplo 10m o 10000000",
+        "tokenLimitUsage": "Límite de tokens",
+        "tokenLimitCurrentUsage": "Usados: {{used}} tokens",
+        "tokenLimitUnlimited": "Sin límite",
         "unsaved": "Sin guardar",
         "resetPolicy": "Descartar cambios",
         "modelPrefix": "Prefijo de modelo",
@@ -3382,7 +3937,9 @@
         "excludedModels": "Modelos excluidos",
         "excludedModelsPlaceholder": "Un modelo o patrón por línea",
         "savePolicy": "Guardar política",
-        "policySaved": "Política de modelos del Key guardada"
+        "policySaved": "Política de modelos del Key guardada",
+        "lastUsed": "Último uso",
+        "routingAccounts": "Cuentas de enrutado"
       },
       "routing": {
         "optionsTitle": "Opciones de ruta",
@@ -3419,7 +3976,14 @@
         "loading": "Cargando registros",
         "gatewayModeUnknown": "Modo desconocido",
         "requestIdShort": "Solicitud ID {{id}}",
-        "httpStatus": "Estado HTTP {{status}}"
+        "httpStatus": "Estado HTTP {{status}}",
+        "allInstances": "Todas las instancias",
+        "instanceFilter": "Instancia",
+        "instanceUnknown": "Instancia -",
+        "reasoningEffort": "Razonamiento",
+        "reasoningEffortValue": "Raz. {{effort}}",
+        "serviceTier": "Nivel de servicio",
+        "serviceTierValue": "Nivel {{tier}}"
       },
       "timeouts": {
         "entryLabel": "Avanzado",
@@ -3480,6 +4044,24 @@
         "clearSelection": "Borrar selección",
         "saveSuccess": "Bloqueos de modelo guardados",
         "cardCount": "{{count}} bloqueados"
+      },
+      "usage": {
+        "title": "Estadísticas de uso",
+        "lastRecorded": "Último registro"
+      },
+      "accountModelMappings": {
+        "action": "Mapa de modelos",
+        "title": "Asignación de modelos de cuenta",
+        "desc": "Solo reescribe el nombre del modelo cuando se selecciona esta cuenta. La izquierda es la solicitud del cliente; la derecha es el modelo real enviado al proveedor.",
+        "clientModel": "Solicitud",
+        "upstreamModel": "Enviar",
+        "addRow": "Añadir fila",
+        "fillDeepSeek": "Rellenar DeepSeek",
+        "empty": "No hay cuentas con clave de API en este grupo que puedan asignarse",
+        "incomplete": "Completa el modelo de solicitud y el modelo enviado",
+        "duplicate": "Los modelos de solicitud deben ser únicos",
+        "saveSuccess": "Asignaciones de modelos de cuenta guardadas",
+        "cardCount": "{{count}} asignados"
       }
     },
     "apiKey": {
@@ -3676,7 +4258,11 @@
       "autoSyncBadge": "Automático"
     },
     "exportAuthFailed": "Exportar fallos",
-    "exportAuthFailedTitle": "Exportar todas las cuentas con fallo de auth"
+    "exportAuthFailedTitle": "Exportar todas las cuentas con fallo de auth",
+    "accounts": {
+      "showRelayQuota": "Mostrar cuota relay",
+      "hideRelayQuota": "Ocultar cuota relay"
+    }
   },
   "githubCopilot": {
     "title": "Gestión de cuentas de GitHub Copilot",
@@ -4878,7 +5464,19 @@
       "queryFailed": "Consulta fallida",
       "retry": "Reintentar",
       "inactive": "No disponible",
-      "inactiveHint": "El check-in no está activo en esta cuenta"
+      "inactiveHint": "El check-in no está activo en esta cuenta",
+      "autoCheckinSettings": "Configuración de registro automático",
+      "autoCheckinLabel": "Registro automático",
+      "autoCheckinOff": "Registro automático desactivado",
+      "autoCheckinEnabledHint": "Registro automático activado: registro aleatorio entre {{start}} y {{end}}",
+      "autoCheckinDisabledHint": "Registro automático desactivado",
+      "enableAutoCheckin": "Habilitar registro automático",
+      "enableAutoCheckinDesc": "Realiza un registro diario aleatorio dentro del rango de tiempo especificado",
+      "randomTimeRange": "Rango de tiempo de registro aleatorio",
+      "startTime": "Hora de inicio",
+      "endTime": "Hora de finalización",
+      "timeRangeHint": "Selecciona diariamente una hora aleatoria dentro de este rango para completar el registro.",
+      "timeRangeError": "La hora de inicio no puede ser posterior a la hora de finalización"
     }
   },
   "zcode": {
@@ -5131,7 +5729,13 @@
     "saveAccountName": "Guardar nombre de cuenta",
     "cancelEditAccountName": "Cancelar edición",
     "accountNameRequired": "El nombre de la cuenta es obligatorio.",
-    "copySecret": "Copiar secreto"
+    "copySecret": "Copiar secreto",
+    "migrationBatchProgress": "Escaneo {{current}}/{{total}}",
+    "migrationBatchIncomplete": "Incompleto; guardar parcial o continuar.",
+    "continueMigrationScan": "Continuar escaneo",
+    "savePartialMigrationBatch": "Guardar parcial",
+    "saveCompleteMigrationBatch": "Guardar completo",
+    "clearMigrationBatch": "Vaciar lote"
   },
   "logViewer": {
     "fileLabel": "Archivo de registro",
@@ -5334,9 +5938,20 @@
       "localDesc": "Importa desde ~/.grok/auth.json o elige un auth.json oficial / JSON de exportación completa de esta app.",
       "localClient": "Importar desde Grok CLI local",
       "apiKeyTab": "Clave API",
-      "apiKeyDesc": "Pega una API key de xAI (XAI_API_KEY / xai-… oficial). Se inyecta como variable de entorno al iniciar el CLI; no sobrescribe el inicio de sesión OAuth oficial.",
+      "apiKeyDesc": "Pega una API key de xAI (XAI_API_KEY / xai-… oficial). Se inyecta mediante un GROK_HOME específico de la cuenta al iniciar el CLI, sin sobrescribir el inicio de sesión OAuth oficial.",
       "apiKeyPlaceholder": "pegar xai-…",
-      "apiKeyAction": "Añadir API Key"
+      "apiKeyAction": "Añadir API Key",
+      "apiMode": "Tipo de API",
+      "apiModeOfficial": "xAI oficial",
+      "apiModeCustom": "Terceros",
+      "customApiDesc": "Configura una Base URL compatible con OpenAI, el ID del modelo y la API key. Al iniciar se escribe un config.toml específico de la cuenta y la clave solo se inyecta en ese proceso CLI.",
+      "customApiKeyPlaceholder": "Pega la API key de terceros",
+      "apiBaseUrl": "URL base",
+      "apiBaseUrlPlaceholder": "Ej.: https://api.example.com/v1",
+      "apiModel": "ID del modelo",
+      "apiModelPlaceholder": "Por ejemplo, grok-4.1-fast",
+      "apiFieldRequired": "Introduce {{field}}",
+      "apiBaseUrlInvalid": "Introduce una URL http:// o https:// completa sin credenciales, parámetros de consulta ni fragmentos"
     },
     "instances": {
       "unsupported": "Las instancias múltiples de Grok CLI solo están disponibles en macOS, Windows y Linux.",
@@ -5573,7 +6188,13 @@
       "saveFailed": "No se pudo guardar la nota: {{error}}",
       "emptyTitle": "Agregar nota de cuenta",
       "short": "Nota",
-      "addShort": "Nota"
+      "addShort": "Nota",
+      "fingerprintModeLabel": "Modo de huella del dispositivo",
+      "fingerprintModeHint": "Solo OAuth; Sesión por defecto. Aísla instalación/sesión por cuenta y reescribe el espacio de trabajo para no agrupar cuentas locales.",
+      "fingerprintModeSession": "Sesión (recomendado)",
+      "fingerprintModeDevice": "Dispositivo",
+      "fingerprintModeFull": "Completo",
+      "fingerprintModeOff": "Desactivado"
     },
     "account": {
       "signedInWith": "Sesión con {{provider}}",

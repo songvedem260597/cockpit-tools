@@ -129,6 +129,7 @@ interface CodexLocalAccessModalProps {
     accountIds: string[];
     restrictFreeAccounts: boolean;
     backupAccountIds: string[];
+    preferredAccountIds: string[];
     sessionAffinity: boolean;
     sessionAffinityTtlMs: number;
   }) => Promise<unknown> | unknown;
@@ -149,6 +150,7 @@ interface CodexLocalAccessModalProps {
   ) => Promise<unknown> | unknown;
   onUpdateDebugLogs: (debugLogs: boolean) => Promise<unknown> | unknown;
   onRotateApiKey: () => Promise<unknown> | unknown;
+  onRestartSidecar?: () => Promise<unknown> | unknown;
   onKillPort: () => Promise<unknown> | unknown;
   onToggleEnabled: () => Promise<unknown> | unknown;
   onRecoverAccounts: (accountIds: string[]) => Promise<void>;
@@ -162,6 +164,7 @@ interface CodexLocalAccessModalProps {
   testing: boolean;
   starting: boolean;
   portCleanupBusy: boolean;
+  sidecarRestarting?: boolean;
 }
 
 type CopyableField = "apiPortUrl" | "baseUrl" | "apiKey" | "modelId";
@@ -180,6 +183,7 @@ interface CustomRoutingDraftRule {
   priority: number;
   weight: number;
   isBackup: boolean;
+  isPreferred?: boolean;
 }
 
 interface TestChatMessage {
@@ -1535,10 +1539,14 @@ export function CodexLocalAccessModal({
           false;
         return isBackup;
       });
+      const preferredAccountIds = filtered.filter((accountId) =>
+        customRoutingRuleByAccountId.get(accountId)?.isPreferred ?? false,
+      );
       await onSaveAccounts({
         accountIds: filtered,
         restrictFreeAccounts,
         backupAccountIds,
+        preferredAccountIds,
         sessionAffinity,
         sessionAffinityTtlMs: parsedSessionAffinityTtlSeconds * 1000,
       });
@@ -1755,12 +1763,14 @@ export function CodexLocalAccessModal({
             priority: CUSTOM_ROUTING_PRIORITY_MIN,
             weight: CUSTOM_ROUTING_WEIGHT_MIN,
             isBackup: false,
+            isPreferred: false,
           };
         return {
           accountId,
           priority: normalizeCustomRoutingPriority(rule.priority),
           weight: normalizeCustomRoutingWeight(rule.weight),
           isBackup: rule.isBackup,
+          isPreferred: customRoutingRuleByAccountId.get(accountId)?.isPreferred ?? false,
         };
       });
       await onUpdateCustomRouting(rules);

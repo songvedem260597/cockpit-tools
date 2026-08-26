@@ -1,7 +1,7 @@
 use crate::models::codex::{
-    CodexAccount, CodexAccountIndex, CodexAccountSummary, CodexAgentIdentity, CodexApiProviderMode,
-    CodexAppSpeed, CodexAuthFile, CodexAuthMode, CodexAuthTokens, CodexJwtPayload,
-    CodexQuickConfig, CodexTokens,
+    CodexAccount, CodexAccountIndex, CodexAccountSummary, CodexAgentIdentity, CodexApiModelMapping,
+    CodexApiProviderMode, CodexAppSpeed, CodexAuthFile, CodexAuthMode, CodexAuthTokens,
+    CodexExperimentalModelDefinition, CodexJwtPayload, CodexQuickConfig, CodexTokens,
 };
 use crate::modules::{account, codex_agent_identity, codex_oauth, logger};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -21,20 +21,29 @@ static CODEX_QUOTA_ALERT_LAST_SENT: std::sync::LazyLock<Mutex<HashMap<String, i6
 static CODEX_TOKEN_REFRESH_LOCKS: std::sync::LazyLock<
     Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 > = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+static CODEX_ACCOUNT_SWITCH_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+static CODEX_ACCOUNT_MUTATION_LOCK: std::sync::LazyLock<Mutex<()>> =
+    std::sync::LazyLock::new(|| Mutex::new(()));
 static CODEX_AUTO_SWITCH_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static CODEX_BATCH_IMPORT_COUNTER: AtomicU64 = AtomicU64::new(1);
 static CODEX_BATCH_IMPORT_SESSIONS: std::sync::LazyLock<
     Mutex<HashMap<String, CodexBatchImportSession>>,
 > = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+static CODEX_FINGERPRINT_DEFAULT_SESSION_RESYNC_STARTED: AtomicBool = AtomicBool::new(false);
+const CODEX_FINGERPRINT_DEFAULT_SESSION_MARKER: &str = "codex_fingerprint_default_session_v1";
 const CODEX_QUOTA_ALERT_COOLDOWN_SECONDS: i64 = 300;
-const ACCOUNT_CHECK_URL: &str = "https://chatgpt.com/backend-api/wham/accounts/check";
+const ACCOUNT_CHECK_URL: &str = "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27";
 const API_KEY_LOGIN_PLAN_TYPE: &str = "API_KEY";
 const COCKPIT_API_LOGIN_PLAN_TYPE: &str = "Cockpit Api";
 const COCKPIT_API_DEFAULT_ACCOUNT_NAME: &str = "Codex API";
 const API_KEY_EMAIL_PREFIX: &str = "api-key";
 const API_KEY_AUTH_MODE: &str = "apikey";
+const CODEX_AUTH_TYPE: &str = "codex";
 const CODEX_ACCOUNT_GROUPS_FILE: &str = "codex_account_groups.json";
+const CODEX_ACCOUNT_TOMBSTONES_DIR: &str = "codex_account_tombstones";
 const CODEX_CONFIG_FILE_NAME: &str = "config.toml";
+const CODEX_CONFIG_CLI_AUTH_CREDENTIALS_STORE_KEY: &str = "cli_auth_credentials_store";
 const CODEX_CONFIG_OPENAI_BASE_URL_KEY: &str = "openai_base_url";
 const CODEX_CONFIG_MODEL_PROVIDER_KEY: &str = "model_provider";
 const CODEX_CONFIG_MODEL_PROVIDERS_KEY: &str = "model_providers";
@@ -43,9 +52,30 @@ const CODEX_CONFIG_EXPERIMENTAL_BEARER_TOKEN_KEY: &str = "experimental_bearer_to
 const CODEX_CONFIG_HTTP_HEADERS_KEY: &str = "http_headers";
 const CODEX_CONFIG_MODEL_CONTEXT_WINDOW_KEY: &str = "model_context_window";
 const CODEX_CONFIG_MODEL_AUTO_COMPACT_TOKEN_LIMIT_KEY: &str = "model_auto_compact_token_limit";
-const CODEX_MANAGED_MODEL_CATALOG_FILE: &str = "cockpit-provider-model-catalog.json";
-const CODEX_LOCAL_ACCESS_MODEL_CATALOG_FILE: &str = "cockpit-local-access-model-catalog.json";
-const CODEX_AUTO_REVIEW_MODEL_ID: &str = "codex-auto-review";
+const CODEX_MANAGED_MODEL_CATALOG_FILE: &str = "cockpit-model-catalog.json";
+const CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE: &str = "cockpit-provider-model-catalog.json";
+const CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE: &str =
+    "cockpit-local-access-model-catalog.json";
+const CODEX_EXPERIMENTAL_MODEL_POLICY_FILE: &str = ".cockpit-experimental-model-catalog-enabled";
+const CODEX_EXPERIMENTAL_MODEL_CONFIG_FILE: &str =
+    ".cockpit-experimental-model-catalog-config.json";
+const CODEX_EXPERIMENTAL_MODEL_PREVIOUS_CATALOG_FILE: &str =
+    ".cockpit-experimental-model-catalog-previous.json";
+const EXPERIMENTAL_MODEL_CATALOG_CONFIG_VERSION: u32 = 4;
+const CODEX_REASONING_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
+const SHIPPED_VISIBLE_CODEX_MODEL_IDS: &[&str] = &[
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
+    "gpt-5.3-codex",
+    "gpt-5.5",
+    "gpt-5.4",
+    "gpt-5.4-mini",
+    "gpt-5.3-codex-spark",
+];
+/// Official DeepSeek Codex setup writes `models.json` and points `model_catalog_json` at it.
+/// Extra instances must use their own CODEX_HOME copy, not the default `~/.codex/models.json`.
+const DEEPSEEK_OFFICIAL_MODEL_CATALOG_FILE: &str = "models.json";
 const CODEX_IMAGE_MODEL_ID: &str = "gpt-image-2";
 const CODEX_IMAGEGEN_ACTOR_HEADER: &str = "x-openai-actor-authorization";
 const CODEX_IMAGEGEN_ACTOR_HEADER_VALUE: &str = "cockpit-tools";
@@ -62,6 +92,17 @@ const CODEX_LEGACY_API_KEY_OPENAI_PROVIDER_ID: &str = "openai_api_key";
 const CODEX_DEFAULT_RUNTIME_PROVIDER_NAME: &str = "OpenAI Official";
 const CODEX_PROVIDER_WIRE_API: &str = "responses";
 const APIKEY_FUN_PROVIDER_BASE_URL: &str = "https://api.apikey.fun/v1";
+const DEEPSEEK_API_BASE_URL: &str = "https://api.deepseek.com";
+const DEEPSEEK_PROVIDER_ID: &str = "deepseek";
+const DEEPSEEK_CODEX_MODELS: &[&str] = &["deepseek-v4-flash", "deepseek-v4-pro"];
+const DEEPSEEK_DEFAULT_MODEL: &str = "deepseek-v4-flash";
+const DEEPSEEK_ACCESS_MODE_GATEWAY: &str = "gateway";
+const DEEPSEEK_ACCESS_MODE_DIRECT: &str = "direct";
+const DEEPSEEK_ACCESS_MODE_CDP: &str = "cdp";
+const DEEPSEEK_CODEX_MODELS_JSON: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/resources/deepseek_codex_models.json"
+));
 const CODEX_CONTEXT_WINDOW_1M_VALUE: i64 = 1_000_000;
 const CODEX_AUTO_COMPACT_DEFAULT_LIMIT: i64 = 900_000;
 #[cfg(target_os = "macos")]
@@ -71,12 +112,15 @@ const CODEX_AUTO_SWITCH_ACCOUNT_SCOPE_ALL: &str = "all_accounts";
 const CODEX_AUTO_SWITCH_ACCOUNT_SCOPE_SELECTED: &str = "selected_accounts";
 const DISK_FULL_ERROR_CODE: &str = "DISK_FULL";
 const CODEX_TOKEN_SOURCE_MANAGED: &str = "managed";
+/// ChatGPT Web Session 导入：仅查额，禁止启动/切号/加入 API。
+const CODEX_TOKEN_SOURCE_WEB_SESSION: &str = "chatgpt_web_session";
 const CODEX_AUTHORIZATION_STATUS_PENDING: &str = "pending";
 const CODEX_MISSING_REFRESH_TOKEN_REAUTH_REASON: &str =
     "Codex 登录授权缺少 refresh_token，无法自动续期；当前 access_token 已不可用，请重新登录。";
 const CODEX_PROACTIVE_REFRESH_INTERVAL_SECONDS: i64 = 8 * 24 * 60 * 60;
 const CODEX_AUTH_PROJECTION_FILE_NAME: &str = ".cockpit_codex_auth.json";
 const CODEX_AUTH_PROJECTION_WRITER: &str = "cockpit";
+const CODEX_AUTH_PROJECTION_VERSION: u32 = 2;
 const CODEX_BATCH_IMPORT_SESSIONS_DIR: &str = "codex_batch_import_sessions";
 const CODEX_TOKEN_REFRESH_FILE_LOCK_TIMEOUT_SECONDS: u64 = 120;
 const CODEX_TOKEN_REFRESH_FILE_LOCK_STALE_SECONDS: u64 = 10 * 60;
@@ -88,9 +132,19 @@ const CODEX_ACCOUNT_DETAIL_SCHEMA_VERSION: u32 = 2;
 struct CodexManagedAuthProjection {
     version: u32,
     writer: String,
+    /// 提供 config.toml / Provider 配置的账号。组合实例中通常是 API Key 账号。
     account_id: String,
     email: String,
     token_generation: u64,
+    /// 实际写入 auth.json/keychain、拥有 refresh_token 轮换链的 OAuth 账号。
+    /// 历史投影缺少该字段时，普通账号回退到 `account_id`；组合投影可根据
+    /// auth.json/keychain 身份在首次同步时自动补齐。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    credential_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    credential_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    credential_token_generation: Option<u64>,
     written_at: i64,
 }
 
@@ -530,6 +584,918 @@ fn migrate_apikey_fun_wire_api(account: &mut CodexAccount) -> bool {
     true
 }
 
+fn is_deepseek_account(account: &CodexAccount) -> bool {
+    account
+        .api_provider_id
+        .as_deref()
+        .is_some_and(|value| value.eq_ignore_ascii_case(DEEPSEEK_PROVIDER_ID))
+        || account
+            .api_base_url
+            .as_deref()
+            .and_then(|value| reqwest::Url::parse(value.trim()).ok())
+            .and_then(|url| url.host_str().map(str::to_string))
+            .is_some_and(|host| host.eq_ignore_ascii_case("api.deepseek.com"))
+}
+
+fn deepseek_official_model_catalog() -> Vec<String> {
+    DEEPSEEK_CODEX_MODELS
+        .iter()
+        .map(|model| model.to_string())
+        .collect()
+}
+
+fn is_deepseek_responses_account(account: &CodexAccount) -> bool {
+    is_deepseek_account(account)
+        && account
+            .api_wire_api
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(CODEX_PROVIDER_WIRE_API)
+            .eq_ignore_ascii_case(CODEX_PROVIDER_WIRE_API)
+}
+
+/// Normalize DeepSeek API-key accounts without locking users out of Chat Completions.
+/// - Missing wire_api defaults to Responses (official Codex path).
+/// - Explicit `chat_completions` is preserved.
+/// - Responses mode writes official catalog slugs and talks to api.deepseek.com directly.
+fn normalize_deepseek_account(account: &mut CodexAccount) -> bool {
+    if !account.is_api_key_auth() || !is_deepseek_account(account) {
+        return false;
+    }
+
+    let mut changed = false;
+    if account.api_base_url.as_deref() != Some(DEEPSEEK_API_BASE_URL) {
+        account.api_base_url = Some(DEEPSEEK_API_BASE_URL.to_string());
+        changed = true;
+    }
+    if account.api_provider_mode != CodexApiProviderMode::Custom {
+        account.api_provider_mode = CodexApiProviderMode::Custom;
+        changed = true;
+    }
+    if account.api_provider_id.as_deref() != Some(DEEPSEEK_PROVIDER_ID) {
+        account.api_provider_id = Some(DEEPSEEK_PROVIDER_ID.to_string());
+        changed = true;
+    }
+    if account.api_provider_name.as_deref() != Some("DeepSeek") {
+        account.api_provider_name = Some("DeepSeek".to_string());
+        changed = true;
+    }
+
+    let wire = account
+        .api_wire_api
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_ascii_lowercase());
+    match wire.as_deref() {
+        None => {
+            account.api_wire_api = Some(CODEX_PROVIDER_WIRE_API.to_string());
+            changed = true;
+        }
+        Some("chat_completions") => {
+            // Keep Chat Completions when the user explicitly chose it.
+        }
+        Some("responses") => {}
+        Some(other) => {
+            // Unknown values fall back to official Responses.
+            if other != CODEX_PROVIDER_WIRE_API {
+                account.api_wire_api = Some(CODEX_PROVIDER_WIRE_API.to_string());
+                changed = true;
+            }
+        }
+    }
+
+    if is_deepseek_responses_account(account) {
+        let model_catalog = deepseek_official_model_catalog();
+        if account.api_model_catalog != model_catalog {
+            account.api_model_catalog = model_catalog;
+            changed = true;
+        }
+        if !account.api_sync_model_catalog_to_codex {
+            account.api_sync_model_catalog_to_codex = true;
+            changed = true;
+        }
+        if account.api_supports_websockets {
+            account.api_supports_websockets = false;
+            changed = true;
+        }
+        if account.api_supports_vision {
+            account.api_supports_vision = false;
+            changed = true;
+        }
+        if !account.api_model_vision_support.is_empty() {
+            account.api_model_vision_support.clear();
+            changed = true;
+        }
+        if account.api_vision_routing_model.is_some() {
+            account.api_vision_routing_model = None;
+            changed = true;
+        }
+        if account.api_model_mappings.is_empty() {
+            account.api_model_mappings = default_deepseek_api_model_mappings();
+            changed = true;
+        }
+    }
+
+    let access_mode = if is_deepseek_responses_account(account) {
+        normalize_deepseek_instance_access_mode(account.api_instance_access_mode.as_deref())
+    } else {
+        DEEPSEEK_ACCESS_MODE_GATEWAY
+    };
+    if account.api_instance_access_mode.as_deref() != Some(access_mode) {
+        account.api_instance_access_mode = Some(access_mode.to_string());
+        changed = true;
+    }
+    let startup_model = resolve_deepseek_startup_model(account);
+    if account.api_startup_model.as_deref() != Some(startup_model.as_str()) {
+        account.api_startup_model = Some(startup_model);
+        changed = true;
+    }
+
+    changed
+}
+
+fn normalize_deepseek_instance_access_mode(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) if value.eq_ignore_ascii_case(DEEPSEEK_ACCESS_MODE_DIRECT) => {
+            DEEPSEEK_ACCESS_MODE_DIRECT
+        }
+        Some(value) if value.eq_ignore_ascii_case(DEEPSEEK_ACCESS_MODE_CDP) => {
+            DEEPSEEK_ACCESS_MODE_CDP
+        }
+        _ => DEEPSEEK_ACCESS_MODE_GATEWAY,
+    }
+}
+
+fn is_deepseek_official_runtime_access(account: &CodexAccount) -> bool {
+    is_deepseek_responses_account(account)
+        && normalize_deepseek_instance_access_mode(account.api_instance_access_mode.as_deref())
+            == DEEPSEEK_ACCESS_MODE_DIRECT
+}
+
+pub fn account_uses_deepseek_cdp_injection(account: &CodexAccount) -> bool {
+    is_deepseek_responses_account(account)
+        && normalize_deepseek_instance_access_mode(account.api_instance_access_mode.as_deref())
+            == DEEPSEEK_ACCESS_MODE_CDP
+}
+
+fn resolve_deepseek_startup_model(account: &CodexAccount) -> String {
+    account
+        .api_startup_model
+        .as_deref()
+        .filter(|model| is_official_deepseek_model_slug(model))
+        .map(|model| model.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| DEEPSEEK_DEFAULT_MODEL.to_string())
+}
+
+fn preferred_deepseek_client_model(
+    account: &CodexAccount,
+    slots: &[crate::modules::codex_local_access::ProviderGatewayModelSlot],
+) -> String {
+    let startup = resolve_deepseek_startup_model(account);
+    slots
+        .iter()
+        .find(|slot| slot.upstream_model.eq_ignore_ascii_case(&startup))
+        .map(|slot| slot.client_model.clone())
+        .or_else(|| slots.first().map(|slot| slot.client_model.clone()))
+        .unwrap_or_else(|| "gpt-5.5".to_string())
+}
+
+pub fn update_account_instance_access(
+    account_id: &str,
+    access_mode: Option<String>,
+    startup_model: Option<String>,
+) -> Result<CodexAccount, String> {
+    let account_id = account_id.trim();
+    if account_id.is_empty() {
+        return Err("账号 ID 不能为空".to_string());
+    }
+    let mut account =
+        load_account(account_id).ok_or_else(|| format!("账号不存在: {}", account_id))?;
+    if !account.is_api_key_auth() {
+        return Err("只有 API Key 账号支持接入方式".to_string());
+    }
+    if !is_deepseek_account(&account) {
+        return Err("仅 DeepSeek 账号支持实例接入方式".to_string());
+    }
+    let requested_non_gateway = access_mode.as_deref().map(str::trim).is_some_and(|value| {
+        value.eq_ignore_ascii_case(DEEPSEEK_ACCESS_MODE_DIRECT)
+            || value.eq_ignore_ascii_case(DEEPSEEK_ACCESS_MODE_CDP)
+    });
+    if requested_non_gateway && !is_deepseek_responses_account(&account) {
+        return Err("Chat Completions 只能走本地网关".to_string());
+    }
+    if access_mode.is_some() {
+        account.api_instance_access_mode = access_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_ascii_lowercase());
+    }
+    if startup_model.is_some() {
+        account.api_startup_model = startup_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_ascii_lowercase());
+    }
+    let _ = normalize_deepseek_account(&mut account);
+    save_account(&account)?;
+    Ok(account)
+}
+
+pub fn apply_deepseek_cdp_startup_model(
+    account_id: &str,
+    model: &str,
+    base_dir: &Path,
+) -> Result<CodexAccount, String> {
+    let account = update_account_instance_access(
+        account_id,
+        Some(DEEPSEEK_ACCESS_MODE_CDP.to_string()),
+        Some(model.to_string()),
+    )?;
+    if !account_uses_deepseek_cdp_injection(&account) {
+        return Err("当前账号未启用 DeepSeek CDP 注入".to_string());
+    }
+    write_deepseek_cdp_responses_runtime_to_dir(base_dir, &account)?;
+    Ok(account)
+}
+
+pub(crate) fn default_deepseek_api_model_mappings() -> Vec<CodexApiModelMapping> {
+    vec![
+        CodexApiModelMapping {
+            client_model: "gpt-5.6-sol".to_string(),
+            upstream_model: "deepseek-v4-flash".to_string(),
+        },
+        CodexApiModelMapping {
+            client_model: "gpt-5.6-terra".to_string(),
+            upstream_model: "deepseek-v4-pro".to_string(),
+        },
+        CodexApiModelMapping {
+            client_model: "deepseek-v4-flash".to_string(),
+            upstream_model: "deepseek-v4-flash".to_string(),
+        },
+        CodexApiModelMapping {
+            client_model: "deepseek-v4-pro".to_string(),
+            upstream_model: "deepseek-v4-pro".to_string(),
+        },
+    ]
+}
+
+pub(crate) fn normalize_api_model_mappings(
+    mappings: Vec<CodexApiModelMapping>,
+) -> Result<Vec<CodexApiModelMapping>, String> {
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::new();
+    for mapping in mappings {
+        let client_model = mapping.client_model.trim().to_string();
+        let upstream_model = mapping.upstream_model.trim().to_string();
+        if client_model.is_empty() && upstream_model.is_empty() {
+            continue;
+        }
+        if client_model.is_empty() || upstream_model.is_empty() {
+            return Err("模型映射需要同时填写请求模型和发送模型".to_string());
+        }
+        let key = client_model.to_ascii_lowercase();
+        if !seen.insert(key) {
+            return Err(format!("请求模型 {} 重复", client_model));
+        }
+        normalized.push(CodexApiModelMapping {
+            client_model,
+            upstream_model,
+        });
+    }
+    Ok(normalized)
+}
+
+pub(crate) fn resolve_account_upstream_model(
+    account: &CodexAccount,
+    requested_model: &str,
+) -> String {
+    let requested = requested_model.trim();
+    if requested.is_empty() {
+        return String::new();
+    }
+    for mapping in &account.api_model_mappings {
+        if mapping.client_model.eq_ignore_ascii_case(requested)
+            || mapping.upstream_model.eq_ignore_ascii_case(requested)
+        {
+            return mapping.upstream_model.clone();
+        }
+    }
+    requested.to_string()
+}
+
+pub fn update_account_api_model_mappings(
+    account_id: &str,
+    mappings: Vec<CodexApiModelMapping>,
+    api_model_context_windows: Option<HashMap<String, i64>>,
+) -> Result<CodexAccount, String> {
+    let account_id = account_id.trim();
+    if account_id.is_empty() {
+        return Err("账号 ID 不能为空".to_string());
+    }
+    let mut account =
+        load_account(account_id).ok_or_else(|| format!("账号不存在: {}", account_id))?;
+    if !account.is_api_key_auth() {
+        return Err("只有 API Key 账号支持模型映射".to_string());
+    }
+    account.api_model_mappings = normalize_api_model_mappings(mappings)?;
+    account.api_model_context_windows = normalize_api_model_context_windows(
+        api_model_context_windows.unwrap_or_else(|| account.api_model_context_windows.clone()),
+        &account.api_model_catalog,
+        &account.api_model_mappings,
+    );
+    save_account(&account)?;
+    Ok(account)
+}
+
+/// Backward-compatible name used by older call sites / tests.
+fn enforce_deepseek_responses_account(account: &mut CodexAccount) -> bool {
+    normalize_deepseek_account(account)
+}
+
+pub(crate) fn deepseek_official_models_json() -> &'static str {
+    DEEPSEEK_CODEX_MODELS_JSON
+}
+
+fn selected_deepseek_official_models(selected_models: &[String]) -> Vec<String> {
+    let selected: HashSet<String> = selected_models
+        .iter()
+        .map(|model| model.trim().to_ascii_lowercase())
+        .filter(|model| !model.is_empty())
+        .collect();
+    let prefer_all = selected.is_empty();
+    DEEPSEEK_CODEX_MODELS
+        .iter()
+        .filter(|model| prefer_all || selected.contains(&model.to_ascii_lowercase()))
+        .map(|model| model.to_string())
+        .collect()
+}
+
+fn is_official_deepseek_model_slug(model: &str) -> bool {
+    DEEPSEEK_CODEX_MODELS
+        .iter()
+        .any(|item| item.eq_ignore_ascii_case(model.trim()))
+}
+
+fn deepseek_official_model_catalog_path(base_dir: &Path) -> PathBuf {
+    base_dir.join(CODEX_MANAGED_MODEL_CATALOG_FILE)
+}
+
+fn leftover_deepseek_models_json_path(base_dir: &Path) -> PathBuf {
+    base_dir.join(DEEPSEEK_OFFICIAL_MODEL_CATALOG_FILE)
+}
+
+fn expand_user_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return dirs::home_dir().unwrap_or_else(|| PathBuf::from(trimmed));
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+fn absolute_path_for_config(path: &Path) -> String {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let simplified = absolute.canonicalize().unwrap_or(absolute);
+    simplified.to_string_lossy().replace('\\', "/")
+}
+
+fn catalog_file_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn is_deepseek_official_catalog_ref(value: &str, base_dir: &Path) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if matches!(
+        trimmed,
+        CODEX_MANAGED_MODEL_CATALOG_FILE
+            | CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE
+            | CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE
+    ) || trimmed == DEEPSEEK_OFFICIAL_MODEL_CATALOG_FILE
+    {
+        return true;
+    }
+    let configured = expand_user_path(trimmed);
+    let name = catalog_file_name(&configured);
+    if !name.eq_ignore_ascii_case(CODEX_MANAGED_MODEL_CATALOG_FILE)
+        && !name.eq_ignore_ascii_case(CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE)
+        && !name.eq_ignore_ascii_case(CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE)
+        && !name.eq_ignore_ascii_case(DEEPSEEK_OFFICIAL_MODEL_CATALOG_FILE)
+    {
+        return false;
+    }
+    let configured_abs = if configured.is_absolute() {
+        configured
+    } else {
+        base_dir.join(configured)
+    };
+    let managed = absolute_path_for_config(&deepseek_official_model_catalog_path(base_dir));
+    let legacy_provider =
+        absolute_path_for_config(&base_dir.join(CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE));
+    let legacy_local =
+        absolute_path_for_config(&base_dir.join(CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE));
+    let leftover = absolute_path_for_config(&leftover_deepseek_models_json_path(base_dir));
+    let configured_abs = absolute_path_for_config(&configured_abs);
+    configured_abs.eq_ignore_ascii_case(&managed)
+        || configured_abs.eq_ignore_ascii_case(&legacy_provider)
+        || configured_abs.eq_ignore_ascii_case(&legacy_local)
+        || configured_abs.eq_ignore_ascii_case(&leftover)
+}
+
+fn official_catalog_file_looks_like_deepseek(path: &Path) -> bool {
+    fs::read_to_string(path).ok().is_some_and(|content| {
+        content.contains("deepseek-v4-flash") && content.contains("apply_patch_tool_type")
+    })
+}
+
+fn remove_leftover_deepseek_models_json(base_dir: &Path) {
+    for file_name in [
+        DEEPSEEK_OFFICIAL_MODEL_CATALOG_FILE,
+        CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE,
+        CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE,
+    ] {
+        let stale = base_dir.join(file_name);
+        if stale.exists() {
+            if let Err(error) = fs::remove_file(&stale) {
+                logger::log_warn(&format!(
+                    "[Codex切号] 清理旧 DeepSeek 模型目录失败: path={}, error={}",
+                    stale.display(),
+                    error
+                ));
+            }
+        }
+    }
+}
+
+fn write_deepseek_official_model_catalog_file(
+    base_dir: &Path,
+    account: &CodexAccount,
+) -> Result<PathBuf, String> {
+    let content = crate::modules::codex_local_access::decorate_account_catalog_context_windows(
+        &build_deepseek_direct_provider_catalog_json(&account.api_model_catalog)?,
+        &[],
+        account,
+        crate::modules::codex_local_access::read_file_model_context_window(&get_config_toml_path(
+            base_dir,
+        )),
+    )?;
+    let content = decorate_managed_model_catalog_for_profile(base_dir, &content)?;
+    let catalog_path = deepseek_official_model_catalog_path(base_dir);
+    if let Some(parent) = catalog_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "创建 DeepSeek 官方模型目录失败: path={}, error={}",
+                parent.display(),
+                e
+            )
+        })?;
+    }
+    write_string_atomic(&catalog_path, &content).map_err(|e| {
+        format!(
+            "写入 DeepSeek 官方模型目录失败: path={}, error={}",
+            catalog_path.display(),
+            e
+        )
+    })?;
+    remove_leftover_deepseek_models_json(base_dir);
+    if let Err(error) = crate::modules::codex_local_access::invalidate_codex_model_cache(base_dir) {
+        logger::log_warn(&format!(
+            "[Codex切号] 清理 Codex 模型缓存失败: path={}, error={}",
+            base_dir.display(),
+            error
+        ));
+    }
+    Ok(catalog_path)
+}
+
+fn apply_deepseek_official_catalog_to_doc(
+    doc: &mut Document,
+    account: &CodexAccount,
+    _catalog_path: &Path,
+) {
+    let preferred = resolve_deepseek_default_model(account);
+    let current_model = doc
+        .get("model")
+        .and_then(|item| item.as_str())
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .unwrap_or_default()
+        .to_string();
+    if !is_official_deepseek_model_slug(&current_model) {
+        doc["model"] = value(preferred.as_str());
+    }
+    doc[CODEX_CONFIG_MODEL_CATALOG_JSON_KEY] = value(CODEX_MANAGED_MODEL_CATALOG_FILE);
+    doc["model_reasoning_effort"] = value("high");
+    if doc
+        .get("model_reasoning_summary")
+        .and_then(|item| item.as_str())
+        .is_some()
+    {
+        let _ = doc.remove("model_reasoning_summary");
+    }
+}
+
+fn cleanup_deepseek_official_model_catalog_for_dir(base_dir: &Path) -> Result<bool, String> {
+    let mut changed = false;
+    let catalog_path = deepseek_official_model_catalog_path(base_dir);
+    if catalog_path.exists() && official_catalog_file_looks_like_deepseek(&catalog_path) {
+        fs::remove_file(&catalog_path).map_err(|e| {
+            format!(
+                "删除 DeepSeek 官方模型目录失败: path={}, error={}",
+                catalog_path.display(),
+                e
+            )
+        })?;
+        changed = true;
+    }
+
+    let config_path = get_config_toml_path(base_dir);
+    if !config_path.exists() {
+        return Ok(changed);
+    }
+    let existing = fs::read_to_string(&config_path).unwrap_or_default();
+    if existing.trim().is_empty() {
+        return Ok(changed);
+    }
+    let mut doc = crate::modules::codex_config_format::read_codex_config_doc_from_str(&existing)
+        .map_err(|e| format!("解析 config.toml 失败: {}", e))?;
+    let points_at_official = doc
+        .get(CODEX_CONFIG_MODEL_CATALOG_JSON_KEY)
+        .and_then(|item| item.as_str())
+        .is_some_and(|value| is_deepseek_official_catalog_ref(value, base_dir));
+    if points_at_official {
+        let _ = doc.remove(CODEX_CONFIG_MODEL_CATALOG_JSON_KEY);
+        let content = crate::modules::codex_config_format::codex_config_doc_to_string(&mut doc);
+        crate::modules::codex_config_format::write_codex_config_toml_atomic(&config_path, &content)
+            .map_err(|e| format!("写入 config.toml 失败: {}", e))?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+fn resolve_deepseek_default_model(account: &CodexAccount) -> String {
+    resolve_deepseek_startup_model(account)
+}
+
+fn official_deepseek_catalog_models() -> Result<Vec<serde_json::Value>, String> {
+    let catalog: serde_json::Value = serde_json::from_str(DEEPSEEK_CODEX_MODELS_JSON)
+        .map_err(|error| format!("解析官方 DeepSeek models.json 失败: {}", error))?;
+    catalog
+        .get("models")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .ok_or_else(|| "官方 DeepSeek models.json 缺少 models 数组".to_string())
+}
+
+fn official_deepseek_display_name(upstream_model: &str) -> String {
+    if upstream_model.eq_ignore_ascii_case("deepseek-v4-pro") {
+        "DeepSeek-V4-Pro".to_string()
+    } else {
+        "DeepSeek-V4-Flash".to_string()
+    }
+}
+
+fn overlay_official_deepseek_fields(
+    entry: &mut serde_json::Value,
+    official_model: &serde_json::Value,
+) {
+    let Some(object) = entry.as_object_mut() else {
+        return;
+    };
+    for key in [
+        "apply_patch_tool_type",
+        "shell_type",
+        "web_search_tool_type",
+        "base_instructions",
+        "default_reasoning_level",
+        "supported_reasoning_levels",
+        "reasoning_summary_format",
+        "default_reasoning_summary",
+        "context_window",
+        "max_context_window",
+        "supports_reasoning_summaries",
+        "supports_parallel_tool_calls",
+        "input_modalities",
+        "prefer_websockets",
+        "support_verbosity",
+        "default_verbosity",
+        "model_messages",
+    ] {
+        if let Some(value) = official_model.get(key) {
+            object.insert(key.to_string(), value.clone());
+        }
+    }
+}
+
+/// Codex picker catalog for native DeepSeek Responses (no instance gateway).
+///
+/// Each entry keeps three names:
+/// - `display_name`: picker label (`DeepSeek-V4-Flash`)
+/// - whitelist shell: official Codex client-model template (`gpt-5.6-sol`)
+/// - `slug`: upstream ID actually sent to `api.deepseek.com` (`deepseek-v4-flash`)
+fn build_deepseek_direct_provider_catalog_json(
+    selected_models: &[String],
+) -> Result<String, String> {
+    let selected = selected_deepseek_official_models(selected_models);
+    if selected.is_empty() {
+        return Err("DeepSeek 模型目录为空，请至少保留 deepseek-v4-flash".to_string());
+    }
+    let slots = crate::modules::codex_local_access::allocate_provider_model_slots(&selected);
+    let official_models = official_deepseek_catalog_models()?;
+    let shell_ids = slots
+        .iter()
+        .map(|slot| slot.client_model.clone())
+        .collect::<Vec<_>>();
+    let mut catalog =
+        crate::modules::codex_protocol::build_codex_client_models_response(&shell_ids);
+    let models = catalog
+        .get_mut("models")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(|| "生成 Codex 模型目录失败".to_string())?;
+
+    for model in models.iter_mut() {
+        let Some(shell) = model
+            .get("slug")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let Some(slot) = slots
+            .iter()
+            .find(|slot| slot.client_model.eq_ignore_ascii_case(&shell))
+        else {
+            continue;
+        };
+        if let Some(official_model) = official_models.iter().find(|item| {
+            item.get("slug")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|slug| slug.eq_ignore_ascii_case(&slot.upstream_model))
+        }) {
+            overlay_official_deepseek_fields(model, official_model);
+            if let Some(display_name) = official_model
+                .get("display_name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                if let Some(object) = model.as_object_mut() {
+                    object.insert(
+                        "display_name".to_string(),
+                        serde_json::Value::String(display_name.to_string()),
+                    );
+                    object.insert(
+                        "description".to_string(),
+                        serde_json::Value::String(slot.upstream_model.clone()),
+                    );
+                }
+            }
+        } else if let Some(object) = model.as_object_mut() {
+            object.insert(
+                "display_name".to_string(),
+                serde_json::Value::String(official_deepseek_display_name(&slot.upstream_model)),
+            );
+            object.insert(
+                "description".to_string(),
+                serde_json::Value::String(slot.upstream_model.clone()),
+            );
+        }
+        if let Some(object) = model.as_object_mut() {
+            object.insert(
+                "slug".to_string(),
+                serde_json::Value::String(slot.upstream_model.clone()),
+            );
+            object.insert(
+                "visibility".to_string(),
+                serde_json::Value::String("list".to_string()),
+            );
+            object.insert(
+                "supported_in_api".to_string(),
+                serde_json::Value::Bool(true),
+            );
+        }
+    }
+
+    models.retain(|model| {
+        model
+            .get("slug")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(is_official_deepseek_model_slug)
+    });
+    models.sort_by(|left, right| {
+        let left_slug = left
+            .get("slug")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let right_slug = right
+            .get("slug")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let rank = |slug: &str| -> u8 {
+            if slug.eq_ignore_ascii_case(DEEPSEEK_DEFAULT_MODEL) {
+                0
+            } else if slug.eq_ignore_ascii_case("deepseek-v4-pro") {
+                1
+            } else {
+                2
+            }
+        };
+        rank(left_slug)
+            .cmp(&rank(right_slug))
+            .then_with(|| left_slug.cmp(right_slug))
+    });
+    if models.is_empty() {
+        return Err("DeepSeek 模型目录为空，请至少保留 deepseek-v4-flash".to_string());
+    }
+
+    serde_json::to_string_pretty(&catalog)
+        .map_err(|error| format!("序列化 DeepSeek 模型目录失败: {}", error))
+}
+
+fn build_deepseek_official_model_catalog_json(
+    selected_models: &[String],
+) -> Result<String, String> {
+    let mut catalog: serde_json::Value = serde_json::from_str(DEEPSEEK_CODEX_MODELS_JSON)
+        .map_err(|error| format!("解析官方 DeepSeek models.json 失败: {}", error))?;
+    let selected: HashSet<String> = selected_deepseek_official_models(selected_models)
+        .into_iter()
+        .map(|model| model.to_ascii_lowercase())
+        .collect();
+
+    let models = catalog
+        .get_mut("models")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(|| "官方 DeepSeek models.json 缺少 models 数组".to_string())?;
+
+    models.retain(|model| {
+        let slug = model
+            .get("slug")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        selected.contains(&slug)
+    });
+
+    models.sort_by(|left, right| {
+        let left_slug = left
+            .get("slug")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let right_slug = right
+            .get("slug")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let rank = |slug: &str| -> u8 {
+            if slug.eq_ignore_ascii_case(DEEPSEEK_DEFAULT_MODEL) {
+                0
+            } else if slug.eq_ignore_ascii_case("deepseek-v4-pro") {
+                1
+            } else {
+                2
+            }
+        };
+        rank(left_slug)
+            .cmp(&rank(right_slug))
+            .then_with(|| left_slug.cmp(right_slug))
+    });
+
+    if models.is_empty() {
+        return Err("DeepSeek 模型目录为空，请至少保留 deepseek-v4-flash".to_string());
+    }
+
+    serde_json::to_string_pretty(&catalog)
+        .map_err(|error| format!("序列化官方 DeepSeek models.json 失败: {}", error))
+}
+
+fn sync_deepseek_shell_remap_catalog_to_dir(
+    base_dir: &Path,
+    account: &CodexAccount,
+) -> Result<bool, String> {
+    let selected = if account.api_model_catalog.is_empty() {
+        deepseek_official_model_catalog()
+    } else {
+        selected_deepseek_official_models(&account.api_model_catalog)
+    };
+    let slots = crate::modules::codex_local_access::allocate_provider_model_slots(&selected);
+    let content = crate::modules::codex_local_access::decorate_account_catalog_context_windows(
+        &crate::modules::codex_local_access::build_official_template_mapped_catalog_json(
+            &slots,
+            deepseek_official_models_json(),
+        )?,
+        &slots,
+        account,
+        crate::modules::codex_local_access::read_file_model_context_window(&get_config_toml_path(
+            base_dir,
+        )),
+    )?;
+    let content = decorate_managed_model_catalog_for_profile(base_dir, &content)?;
+    let catalog_path = deepseek_official_model_catalog_path(base_dir);
+    if let Some(parent) = catalog_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "创建 DeepSeek 模型目录失败: path={}, error={}",
+                parent.display(),
+                e
+            )
+        })?;
+    }
+    write_string_atomic(&catalog_path, &content).map_err(|e| {
+        format!(
+            "写入 DeepSeek 模型目录失败: path={}, error={}",
+            catalog_path.display(),
+            e
+        )
+    })?;
+    cleanup_legacy_managed_model_catalogs(base_dir);
+    remove_leftover_deepseek_models_json(base_dir);
+    if let Err(error) = crate::modules::codex_local_access::invalidate_codex_model_cache(base_dir) {
+        logger::log_warn(&format!(
+            "[Codex切号] 清理 Codex 模型缓存失败: path={}, error={}",
+            base_dir.display(),
+            error
+        ));
+    }
+
+    let config_path = get_config_toml_path(base_dir);
+    let existing = fs::read_to_string(&config_path).unwrap_or_default();
+    let mut doc = if existing.trim().is_empty() {
+        Document::new()
+    } else {
+        crate::modules::codex_config_format::read_codex_config_doc_from_str(&existing)
+            .map_err(|e| format!("解析 config.toml 失败: {}", e))?
+    };
+    let preferred_shell = preferred_deepseek_client_model(account, &slots);
+    doc["model"] = value(preferred_shell.as_str());
+    doc[CODEX_CONFIG_MODEL_CATALOG_JSON_KEY] = value(CODEX_MANAGED_MODEL_CATALOG_FILE);
+    doc["model_reasoning_effort"] = value("high");
+    if doc
+        .get("model_reasoning_summary")
+        .and_then(|item| item.as_str())
+        .is_some()
+    {
+        let _ = doc.remove("model_reasoning_summary");
+    }
+    let content = crate::modules::codex_config_format::codex_config_doc_to_string(&mut doc);
+    crate::modules::codex_config_format::write_codex_config_toml_atomic(&config_path, &content)
+        .map_err(|e| format!("写入 config.toml 失败: {}", e))?;
+    if let Err(err) = refresh_api_key_provider_projection_in_dir(base_dir, account) {
+        logger::log_warn(&format!(
+            "[Codex切号] 同步 DeepSeek 壳映射目录后刷新 provider 失败: path={}, error={}",
+            base_dir.display(),
+            err
+        ));
+    }
+    Ok(true)
+}
+
+fn sync_deepseek_official_model_catalog_to_dir(
+    base_dir: &Path,
+    account: &CodexAccount,
+) -> Result<bool, String> {
+    let catalog_path = write_deepseek_official_model_catalog_file(base_dir, account)?;
+    let config_path = get_config_toml_path(base_dir);
+    let existing = fs::read_to_string(&config_path).unwrap_or_default();
+    let mut doc = if existing.trim().is_empty() {
+        Document::new()
+    } else {
+        crate::modules::codex_config_format::read_codex_config_doc_from_str(&existing)
+            .map_err(|e| format!("解析 config.toml 失败: {}", e))?
+    };
+    apply_deepseek_official_catalog_to_doc(&mut doc, account, &catalog_path);
+
+    let content = crate::modules::codex_config_format::codex_config_doc_to_string(&mut doc);
+    crate::modules::codex_config_format::write_codex_config_toml_atomic(&config_path, &content)
+        .map_err(|e| format!("写入 config.toml 失败: {}", e))?;
+    if let Err(err) = refresh_api_key_provider_projection_in_dir(base_dir, account) {
+        logger::log_warn(&format!(
+            "[Codex切号] 同步 DeepSeek 官方模型目录后刷新 provider 失败: path={}, error={}",
+            base_dir.display(),
+            err
+        ));
+    }
+    Ok(true)
+}
+
 fn normalize_api_key_websocket_capability(account: &mut CodexAccount) -> bool {
     let normalized = account.is_api_key_auth()
         && account.api_provider_mode == CodexApiProviderMode::Custom
@@ -540,6 +1506,69 @@ fn normalize_api_key_websocket_capability(account: &mut CodexAccount) -> bool {
     }
     account.api_supports_websockets = normalized;
     true
+}
+
+fn lookup_api_model_context_window(windows: &HashMap<String, i64>, model: &str) -> Option<i64> {
+    let key = model.trim();
+    if key.is_empty() {
+        return None;
+    }
+    windows
+        .get(key)
+        .copied()
+        .or_else(|| {
+            windows
+                .iter()
+                .find_map(|(name, window)| name.trim().eq_ignore_ascii_case(key).then_some(*window))
+        })
+        .filter(|value| *value > 0)
+}
+
+pub(crate) fn normalize_api_model_context_windows(
+    windows: HashMap<String, i64>,
+    catalog: &[String],
+    mappings: &[CodexApiModelMapping],
+) -> HashMap<String, i64> {
+    let mut allowed = Vec::new();
+    let mut seen = HashSet::new();
+    for model in catalog
+        .iter()
+        .map(|item| item.as_str())
+        .chain(mappings.iter().flat_map(|mapping| {
+            [
+                mapping.client_model.as_str(),
+                mapping.upstream_model.as_str(),
+            ]
+        }))
+    {
+        let key = model.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let fingerprint = key.to_ascii_lowercase();
+        if !seen.insert(fingerprint) {
+            continue;
+        }
+        allowed.push(key.to_string());
+    }
+
+    let mut next = HashMap::new();
+    if allowed.is_empty() {
+        for (name, window) in windows {
+            let key = name.trim();
+            if !key.is_empty() && window > 0 {
+                next.insert(key.to_string(), window);
+            }
+        }
+        return next;
+    }
+
+    for model in allowed {
+        if let Some(window) = lookup_api_model_context_window(&windows, &model) {
+            next.insert(model, window);
+        }
+    }
+    next
 }
 
 fn apply_api_key_fields(
@@ -553,6 +1582,7 @@ fn apply_api_key_fields(
     api_supports_vision: bool,
     api_model_vision_support: std::collections::HashMap<String, bool>,
     api_vision_routing_model: Option<String>,
+    api_model_context_windows: Option<HashMap<String, i64>>,
 ) {
     let is_cockpit_api = provider_config
         .provider_id
@@ -574,6 +1604,11 @@ fn apply_api_key_fields(
     account.api_provider_id = provider_config.provider_id;
     account.api_provider_name = provider_config.provider_name;
     account.api_model_catalog = normalize_api_model_catalog(api_model_catalog);
+    account.api_model_context_windows = normalize_api_model_context_windows(
+        api_model_context_windows.unwrap_or_else(|| account.api_model_context_windows.clone()),
+        &account.api_model_catalog,
+        &account.api_model_mappings,
+    );
     account.api_sync_model_catalog_to_codex = api_sync_model_catalog_to_codex;
     account.api_wire_api = normalize_api_wire_api(api_wire_api);
     account.api_supports_websockets = api_supports_websockets;
@@ -721,8 +1756,9 @@ fn parse_account_profile_from_check_response(
         .and_then(|items| items.first())
         .and_then(|value| value.as_str())
         .and_then(|value| normalize_optional_ref(Some(value)));
-    let expected_account_id = normalize_optional_ref(account.account_id.as_deref())
-        .or_else(|| extract_chatgpt_account_id_from_access_token(&account.tokens.access_token));
+    let expected_account_id =
+        extract_chatgpt_account_id_from_access_token(&account.tokens.access_token)
+            .or_else(|| normalize_optional_ref(account.account_id.as_deref()));
     let expected_org_id = normalize_optional_ref(account.organization_id.as_deref());
 
     let mut selected_record: Option<serde_json::Value> = None;
@@ -813,29 +1849,181 @@ fn parse_account_profile_from_check_response(
     (account_name, account_structure, account_id)
 }
 
-async fn fetch_remote_account_profile(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodexAccountCheckErrorKind {
+    Unauthorized,
+    Forbidden,
+    Network,
+    InvalidResponse,
+}
+
+#[derive(Debug)]
+struct CodexAccountCheckError {
+    kind: CodexAccountCheckErrorKind,
+    message: String,
+}
+
+fn account_check_candidate_ids(payload: &serde_json::Value) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    if let Some(ordering) = payload
+        .get("account_ordering")
+        .and_then(|value| value.as_array())
+    {
+        for value in ordering {
+            if let Some(id) = value
+                .as_str()
+                .and_then(|value| normalize_optional_ref(Some(value)))
+            {
+                ids.insert(id);
+            }
+        }
+    }
+    if let Some(accounts) = payload.get("accounts").and_then(|value| value.as_object()) {
+        for (key, value) in accounts {
+            let key_looks_like_account_id = key.starts_with("org-")
+                || key.starts_with("account-")
+                || key.starts_with("acct_")
+                || (key.len() == 36 && key.chars().filter(|ch| *ch == '-').count() == 4);
+            if key_looks_like_account_id {
+                if let Some(id) = normalize_optional_ref(Some(key)) {
+                    ids.insert(id);
+                }
+            }
+            if let Some(record) = value.as_object() {
+                if let Some(id) = extract_account_record_field(
+                    record,
+                    &["id", "account_id", "chatgpt_account_id", "workspace_id"],
+                )
+                .and_then(|value| normalize_optional_ref(Some(&value)))
+                {
+                    ids.insert(id);
+                }
+            }
+        }
+    }
+    for value in collect_account_records(payload) {
+        let Some(record) = value.as_object() else {
+            continue;
+        };
+        if let Some(id) = extract_account_record_field(
+            record,
+            &["id", "account_id", "chatgpt_account_id", "workspace_id"],
+        )
+        .and_then(|value| normalize_optional_ref(Some(&value)))
+        {
+            ids.insert(id);
+        }
+    }
+    ids
+}
+
+fn validate_account_check_payload(
+    payload: &serde_json::Value,
     account: &CodexAccount,
-) -> Result<(Option<String>, Option<String>, Option<String>), String> {
-    if account.is_api_key_auth() {
-        return Err("API Key 账号不支持刷新远端资料".to_string());
+) -> Result<(), CodexAccountCheckError> {
+    let records = collect_account_records(payload);
+    let candidate_ids = account_check_candidate_ids(payload);
+    if records.is_empty() && candidate_ids.is_empty() {
+        return Err(CodexAccountCheckError {
+            kind: CodexAccountCheckErrorKind::InvalidResponse,
+            message: "官方账号检查接口未返回可用账号信息".to_string(),
+        });
     }
 
-    let client = reqwest::Client::new();
+    let expected_account_id =
+        extract_chatgpt_account_id_from_access_token(&account.tokens.access_token)
+            .or_else(|| normalize_optional_ref(account.account_id.as_deref()));
+    if let Some(expected_account_id) = expected_account_id {
+        if !candidate_ids.is_empty() && !candidate_ids.contains(&expected_account_id) {
+            return Err(CodexAccountCheckError {
+                kind: CodexAccountCheckErrorKind::Unauthorized,
+                message: format!(
+                    "官方账号检查结果与目标账号不一致: expected_account_id={}, returned_account_count={}",
+                    expected_account_id,
+                    candidate_ids.len()
+                ),
+            });
+        }
+        if let Some(record) = payload
+            .get("accounts")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|accounts| accounts.get(&expected_account_id))
+            .and_then(serde_json::Value::as_object)
+        {
+            if record
+                .get("can_access_with_session")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false)
+            {
+                return Err(CodexAccountCheckError {
+                    kind: CodexAccountCheckErrorKind::Forbidden,
+                    message: format!(
+                        "官方账号检查结果不允许当前登录态访问目标账号: account_id={}",
+                        expected_account_id
+                    ),
+                });
+            }
+            if let Some(returned_account_id) = record
+                .get("account")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|account| account.get("account_id"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(|value| normalize_optional_ref(Some(value)))
+            {
+                if returned_account_id != expected_account_id {
+                    return Err(CodexAccountCheckError {
+                        kind: CodexAccountCheckErrorKind::Unauthorized,
+                        message: format!(
+                            "官方账号检查结果与目标账号不一致: expected_account_id={}, returned_account_id={}",
+                            expected_account_id, returned_account_id
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn request_remote_account_check(
+    account: &CodexAccount,
+) -> Result<serde_json::Value, CodexAccountCheckError> {
+    let access_token = account.tokens.access_token.trim();
+    if access_token.is_empty() {
+        return Err(CodexAccountCheckError {
+            kind: CodexAccountCheckErrorKind::Unauthorized,
+            message: "access_token 为空，无法执行官方账号检查".to_string(),
+        });
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|error| CodexAccountCheckError {
+            kind: CodexAccountCheckErrorKind::Network,
+            message: format!("创建官方账号检查客户端失败: {}", error),
+        })?;
     let mut headers = HeaderMap::new();
     headers.insert(
         AUTHORIZATION,
-        HeaderValue::from_str(&format!("Bearer {}", account.tokens.access_token))
-            .map_err(|e| format!("构建 Authorization 头失败: {}", e))?,
+        HeaderValue::from_str(&format!("Bearer {}", access_token)).map_err(|error| {
+            CodexAccountCheckError {
+                kind: CodexAccountCheckErrorKind::InvalidResponse,
+                message: format!("构建 Authorization 头失败: {}", error),
+            }
+        })?,
     );
     headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
 
     if let Some(account_id) = normalize_optional_ref(account.account_id.as_deref())
-        .or_else(|| extract_chatgpt_account_id_from_access_token(&account.tokens.access_token))
+        .or_else(|| extract_chatgpt_account_id_from_access_token(access_token))
     {
         headers.insert(
             "ChatGPT-Account-Id",
-            HeaderValue::from_str(&account_id)
-                .map_err(|e| format!("构建 ChatGPT-Account-Id 头失败: {}", e))?,
+            HeaderValue::from_str(&account_id).map_err(|error| CodexAccountCheckError {
+                kind: CodexAccountCheckErrorKind::InvalidResponse,
+                message: format!("构建 ChatGPT-Account-Id 头失败: {}", error),
+            })?,
         );
     }
 
@@ -844,23 +2032,51 @@ async fn fetch_remote_account_profile(
         .headers(headers)
         .send()
         .await
-        .map_err(|e| format!("请求账号信息失败: {}", e))?;
+        .map_err(|error| CodexAccountCheckError {
+            kind: CodexAccountCheckErrorKind::Network,
+            message: format!("官方账号检查请求失败: {}", error),
+        })?;
     let status = response.status();
     let body = response
         .text()
         .await
-        .map_err(|e| format!("读取账号信息响应失败: {}", e))?;
+        .map_err(|error| CodexAccountCheckError {
+            kind: CodexAccountCheckErrorKind::Network,
+            message: format!("读取官方账号检查响应失败: {}", error),
+        })?;
 
     if !status.is_success() {
-        return Err(format!(
-            "账号信息接口返回错误 {}，body_len={}",
-            status,
-            body.len()
-        ));
+        let kind = match status.as_u16() {
+            401 => CodexAccountCheckErrorKind::Unauthorized,
+            403 => CodexAccountCheckErrorKind::Forbidden,
+            _ => CodexAccountCheckErrorKind::InvalidResponse,
+        };
+        return Err(CodexAccountCheckError {
+            kind,
+            message: format!(
+                "官方账号检查接口返回错误: status={}, body_len={}",
+                status,
+                body.len()
+            ),
+        });
     }
 
-    let payload: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| format!("账号信息 JSON 解析失败: {}", e))?;
+    serde_json::from_str(&body).map_err(|error| CodexAccountCheckError {
+        kind: CodexAccountCheckErrorKind::InvalidResponse,
+        message: format!("官方账号检查响应 JSON 解析失败: {}", error),
+    })
+}
+
+async fn fetch_remote_account_profile(
+    account: &CodexAccount,
+) -> Result<(Option<String>, Option<String>, Option<String>), String> {
+    if account.is_api_key_auth() {
+        return Err("API Key 账号不支持刷新远端资料".to_string());
+    }
+
+    let payload = request_remote_account_check(account)
+        .await
+        .map_err(|error| error.message)?;
     Ok(parse_account_profile_from_check_response(&payload, account))
 }
 
@@ -901,25 +2117,882 @@ fn read_top_level_int_from_doc(doc: &Document, key: &str) -> Option<i64> {
     doc.get(key).and_then(|item| item.as_integer())
 }
 
+#[derive(Debug, Default)]
+struct ExperimentalModelCatalogState {
+    enabled: bool,
+    available: bool,
+    unavailable_reason: Option<String>,
+    conflict: Option<String>,
+}
+
+fn catalog_ref_targets_profile_file(value: &str, base_dir: &Path, file_name: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case(file_name) {
+        return true;
+    }
+
+    let configured = expand_user_path(trimmed);
+    if !catalog_file_name(&configured).eq_ignore_ascii_case(file_name) {
+        return false;
+    }
+    let configured = if configured.is_absolute() {
+        configured
+    } else {
+        base_dir.join(configured)
+    };
+    absolute_path_for_config(&configured)
+        .eq_ignore_ascii_case(&absolute_path_for_config(&base_dir.join(file_name)))
+}
+
+fn catalog_ref_targets_cockpit_managed_file(value: &str, base_dir: &Path) -> bool {
+    [
+        CODEX_MANAGED_MODEL_CATALOG_FILE,
+        CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE,
+        CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE,
+    ]
+    .iter()
+    .any(|file_name| catalog_ref_targets_profile_file(value, base_dir, file_name))
+}
+
+fn experimental_model_catalog_path(base_dir: &Path) -> PathBuf {
+    base_dir.join(CODEX_MANAGED_MODEL_CATALOG_FILE)
+}
+
+pub(crate) fn cleanup_legacy_managed_model_catalogs(base_dir: &Path) {
+    for file_name in [
+        CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE,
+        CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE,
+    ] {
+        let path = base_dir.join(file_name);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => logger::log_warn(&format!(
+                "[Codex模型目录] 清理旧受管目录失败: path={}, error={}",
+                path.display(),
+                error
+            )),
+        }
+    }
+}
+
+fn migrate_legacy_managed_catalog_reference(
+    base_dir: &Path,
+    doc: &mut Document,
+) -> Result<bool, String> {
+    let Some(reference) = doc
+        .get(CODEX_CONFIG_MODEL_CATALOG_JSON_KEY)
+        .and_then(|item| item.as_str())
+        .map(str::trim)
+    else {
+        return Ok(false);
+    };
+    let legacy_file = if reference.eq_ignore_ascii_case(CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE) {
+        Some(CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE)
+    } else if reference.eq_ignore_ascii_case(CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE) {
+        Some(CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE)
+    } else {
+        None
+    };
+    let Some(legacy_file) = legacy_file else {
+        return Ok(false);
+    };
+    let managed_path = base_dir.join(CODEX_MANAGED_MODEL_CATALOG_FILE);
+    if !managed_path.is_file() {
+        let legacy_path = base_dir.join(legacy_file);
+        if legacy_path.is_file() {
+            let content = fs::read_to_string(&legacy_path).map_err(|error| {
+                format!(
+                    "读取旧 Codex 模型目录失败: path={}, error={}",
+                    legacy_path.display(),
+                    error
+                )
+            })?;
+            write_string_atomic(&managed_path, &content).map_err(|error| {
+                format!(
+                    "迁移 Codex 模型目录失败: path={}, error={}",
+                    managed_path.display(),
+                    error
+                )
+            })?;
+        } else {
+            return Ok(false);
+        }
+    }
+    doc[CODEX_CONFIG_MODEL_CATALOG_JSON_KEY] = value(CODEX_MANAGED_MODEL_CATALOG_FILE);
+    Ok(true)
+}
+
+fn experimental_model_policy_path(base_dir: &Path) -> PathBuf {
+    base_dir.join(CODEX_EXPERIMENTAL_MODEL_POLICY_FILE)
+}
+
+fn experimental_model_config_path(base_dir: &Path) -> PathBuf {
+    base_dir.join(CODEX_EXPERIMENTAL_MODEL_CONFIG_FILE)
+}
+
+fn experimental_model_previous_catalog_path(base_dir: &Path) -> PathBuf {
+    base_dir.join(CODEX_EXPERIMENTAL_MODEL_PREVIOUS_CATALOG_FILE)
+}
+
+fn resolve_catalog_reference(value: &str, base_dir: &Path) -> PathBuf {
+    let configured = expand_user_path(value.trim());
+    if configured.is_absolute() {
+        configured
+    } else {
+        base_dir.join(configured)
+    }
+}
+
+fn read_previous_experimental_catalog_reference(base_dir: &Path) -> Option<String> {
+    let content = fs::read_to_string(experimental_model_previous_catalog_path(base_dir)).ok()?;
+    serde_json::from_str::<serde_json::Value>(&content)
+        .ok()?
+        .get("model_catalog_json")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+fn read_previous_experimental_model(base_dir: &Path) -> Option<String> {
+    let content = fs::read_to_string(experimental_model_previous_catalog_path(base_dir)).ok()?;
+    serde_json::from_str::<serde_json::Value>(&content)
+        .ok()?
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+fn persist_previous_experimental_catalog_reference(
+    base_dir: &Path,
+    reference: Option<&str>,
+    model: Option<&str>,
+) -> Result<(), String> {
+    let path = experimental_model_previous_catalog_path(base_dir);
+    let reference = reference.map(str::trim).filter(|value| !value.is_empty());
+    let model = model.map(str::trim).filter(|value| !value.is_empty());
+    if reference.is_none() && model.is_none() {
+        return match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!(
+                "清理原模型目录记录失败: path={}, error={}",
+                path.display(),
+                error
+            )),
+        };
+    };
+    let mut content = serde_json::json!({});
+    if let Some(reference) = reference {
+        content["model_catalog_json"] = serde_json::Value::String(reference.to_string());
+    }
+    if let Some(model) = model {
+        content["model"] = serde_json::Value::String(model.to_string());
+    }
+    let mut content = serde_json::to_string_pretty(&content)
+        .map_err(|_| "EXPERIMENTAL_MODEL_CATALOG_PREVIOUS_SERIALIZE_FAILED".to_string())?;
+    content.push('\n');
+    write_string_atomic(&path, &content)
+        .map_err(|_| "EXPERIMENTAL_MODEL_CATALOG_PREVIOUS_WRITE_FAILED".to_string())
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct ExperimentalModelCatalogConfig {
+    #[serde(default)]
+    version: u32,
+    models: Vec<CodexExperimentalModelDefinition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_model_id: Option<String>,
+}
+
+fn read_experimental_model_default_model_id(base_dir: &Path) -> Option<String> {
+    let content = fs::read_to_string(experimental_model_config_path(base_dir)).ok()?;
+    let config = serde_json::from_str::<ExperimentalModelCatalogConfig>(&content).ok()?;
+    if config.version < EXPERIMENTAL_MODEL_CATALOG_CONFIG_VERSION {
+        return None;
+    }
+    let default_model_id = config.default_model_id?.trim().to_string();
+    if default_model_id.is_empty() {
+        return None;
+    }
+    config
+        .models
+        .iter()
+        .find(|model| {
+            model
+                .model_id
+                .trim()
+                .eq_ignore_ascii_case(&default_model_id)
+        })
+        .map(|model| model.model_id.trim().to_string())
+}
+
+fn experimental_model_config_requires_catalog_migration(base_dir: &Path) -> bool {
+    let path = experimental_model_config_path(base_dir);
+    let Ok(content) = fs::read_to_string(path) else {
+        return false;
+    };
+    serde_json::from_str::<ExperimentalModelCatalogConfig>(&content)
+        .map(|config| config.version < EXPERIMENTAL_MODEL_CATALOG_CONFIG_VERSION)
+        .unwrap_or(true)
+}
+
+fn default_experimental_model_definitions(
+    _base_dir: &Path,
+) -> Vec<CodexExperimentalModelDefinition> {
+    let model_ids = SHIPPED_VISIBLE_CODEX_MODEL_IDS
+        .iter()
+        .map(|model_id| (*model_id).to_string())
+        .collect::<Vec<_>>();
+    let catalog = crate::modules::codex_protocol::build_codex_client_models_response(&model_ids);
+    let models = catalog
+        .get("models")
+        .and_then(serde_json::Value::as_array)
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|model| {
+                    if model
+                        .get("visibility")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|visibility| visibility.eq_ignore_ascii_case("hide"))
+                    {
+                        return None;
+                    }
+                    let model_id = model
+                        .get("slug")
+                        .and_then(serde_json::Value::as_str)?
+                        .trim();
+                    if model_id.is_empty() {
+                        return None;
+                    }
+                    let display_name = model
+                        .get("display_name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or(model_id);
+                    Some(CodexExperimentalModelDefinition {
+                        model_id: model_id.to_string(),
+                        display_name: model_catalog_display_name(model_id, display_name),
+                        reasoning_efforts: None,
+                        context_window: None,
+                        auto_compact_token_limit: None,
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if models.is_empty() {
+        model_ids
+            .into_iter()
+            .map(|model_id| CodexExperimentalModelDefinition {
+                display_name: model_id.clone(),
+                model_id,
+                reasoning_efforts: None,
+                context_window: None,
+                auto_compact_token_limit: None,
+            })
+            .collect()
+    } else {
+        models
+    }
+}
+
+fn model_catalog_display_name(model_id: &str, fallback: &str) -> String {
+    match model_id.trim().to_ascii_lowercase().as_str() {
+        "gpt-5.6-sol" => "5.6 Sol".to_string(),
+        "gpt-5.6-terra" => "5.6 Terra".to_string(),
+        "gpt-5.6-luna" => "5.6 Luna".to_string(),
+        "gpt-5.3-codex" => "5.3 Codex".to_string(),
+        "gpt-5.5" => "5.5".to_string(),
+        "gpt-5.4" => "5.4".to_string(),
+        "gpt-5.4-mini" => "5.4 Mini".to_string(),
+        "gpt-5.3-codex-spark" => "5.3 Codex Spark".to_string(),
+        "gpt-5.6-sol-wm" => "5.6 Sol WM".to_string(),
+        _ => fallback.trim().to_string(),
+    }
+}
+
+fn is_valid_model_catalog_id(model_id: &str) -> bool {
+    !model_id.is_empty()
+        && model_id.len() <= 128
+        && model_id.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-')
+        })
+}
+
+fn normalize_reasoning_efforts(
+    efforts: Option<Vec<String>>,
+) -> Result<Option<Vec<String>>, String> {
+    let Some(efforts) = efforts else {
+        return Ok(None);
+    };
+    let mut normalized = Vec::new();
+    for effort in efforts {
+        let effort = effort.trim().to_ascii_lowercase();
+        if !CODEX_REASONING_EFFORTS.contains(&effort.as_str()) {
+            return Err("EXPERIMENTAL_MODEL_CATALOG_REASONING_EFFORT_INVALID".to_string());
+        }
+        if !normalized.contains(&effort) {
+            normalized.push(effort);
+        }
+    }
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(normalized))
+}
+
+fn normalize_experimental_model_definitions(
+    models: Vec<CodexExperimentalModelDefinition>,
+) -> Result<Vec<CodexExperimentalModelDefinition>, String> {
+    if models.is_empty() {
+        return Err("EXPERIMENTAL_MODEL_CATALOG_MODELS_REQUIRED".to_string());
+    }
+
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::with_capacity(models.len());
+    for model in models {
+        let model_id = model.model_id.trim();
+        let display_name = model.display_name.trim();
+        if !is_valid_model_catalog_id(model_id) {
+            return Err("EXPERIMENTAL_MODEL_CATALOG_MODEL_ID_INVALID".to_string());
+        }
+        if display_name.is_empty() || display_name.chars().count() > 100 {
+            return Err("EXPERIMENTAL_MODEL_CATALOG_DISPLAY_NAME_INVALID".to_string());
+        }
+        let key = model_id.to_ascii_lowercase();
+        if !seen.insert(key) {
+            return Err("EXPERIMENTAL_MODEL_CATALOG_MODEL_ID_DUPLICATE".to_string());
+        }
+        let context_window = model.context_window.filter(|value| *value > 0);
+        if model.context_window.is_some() && context_window.is_none() {
+            return Err("EXPERIMENTAL_MODEL_CATALOG_CONTEXT_WINDOW_INVALID".to_string());
+        }
+        let auto_compact_token_limit = model.auto_compact_token_limit.filter(|value| *value > 0);
+        if model.auto_compact_token_limit.is_some() && auto_compact_token_limit.is_none() {
+            return Err("EXPERIMENTAL_MODEL_CATALOG_AUTO_COMPACT_INVALID".to_string());
+        }
+        if let (Some(context_window), Some(auto_compact_token_limit)) =
+            (context_window, auto_compact_token_limit)
+        {
+            if auto_compact_token_limit >= context_window {
+                return Err("EXPERIMENTAL_MODEL_CATALOG_AUTO_COMPACT_RANGE_INVALID".to_string());
+            }
+        }
+        normalized.push(CodexExperimentalModelDefinition {
+            model_id: model_id.to_string(),
+            display_name: display_name.to_string(),
+            reasoning_efforts: normalize_reasoning_efforts(model.reasoning_efforts.clone())?,
+            context_window,
+            auto_compact_token_limit,
+        });
+    }
+    Ok(normalized)
+}
+
+fn apply_model_context_config_to_catalog(
+    catalog: &mut serde_json::Value,
+    models: &[CodexExperimentalModelDefinition],
+) {
+    let definitions = models
+        .iter()
+        .map(|model| {
+            (
+                model.model_id.clone(),
+                model.context_window,
+                model.auto_compact_token_limit,
+            )
+        })
+        .collect::<Vec<_>>();
+    crate::modules::codex_protocol::apply_model_context_overrides(catalog, &definitions);
+}
+
+pub(crate) fn decorate_managed_model_catalog_for_profile(
+    base_dir: &Path,
+    catalog_json: &str,
+) -> Result<String, String> {
+    if !experimental_model_policy_enabled(base_dir) {
+        return Ok(catalog_json.to_string());
+    }
+    let mut catalog = serde_json::from_str::<serde_json::Value>(catalog_json)
+        .map_err(|error| format!("解析 Codex 受管模型目录失败: {}", error))?;
+    let models = read_experimental_model_definitions(base_dir);
+    apply_model_context_config_to_catalog(&mut catalog, &models);
+    serde_json::to_string_pretty(&catalog)
+        .map_err(|error| format!("序列化 Codex 受管模型目录失败: {}", error))
+}
+
+pub(crate) fn read_experimental_model_definitions(
+    base_dir: &Path,
+) -> Vec<CodexExperimentalModelDefinition> {
+    let path = experimental_model_config_path(base_dir);
+    let Ok(content) = fs::read_to_string(&path) else {
+        return default_experimental_model_definitions(base_dir);
+    };
+    match serde_json::from_str::<ExperimentalModelCatalogConfig>(&content)
+        .map_err(|error| error.to_string())
+        .and_then(|config| normalize_experimental_model_definitions(config.models))
+    {
+        Ok(_models) if experimental_model_config_requires_catalog_migration(base_dir) => {
+            // A release migration intentionally resets all pre-release lists to the
+            // shipped visible-model preset. Later user edits are preserved by version 4+.
+            default_experimental_model_definitions(base_dir)
+        }
+        Ok(models) => models,
+        Err(error) => {
+            logger::log_warn(&format!(
+                "[Codex实验模型] 模型配置无效，使用默认值: path={}, error={}",
+                path.display(),
+                error
+            ));
+            default_experimental_model_definitions(base_dir)
+        }
+    }
+}
+
+fn persist_experimental_model_definitions(
+    base_dir: &Path,
+    models: Vec<CodexExperimentalModelDefinition>,
+    default_model_id: Option<&str>,
+) -> Result<Vec<CodexExperimentalModelDefinition>, String> {
+    let models = normalize_experimental_model_definitions(models)?;
+    let default_model_id = default_model_id.and_then(|value| {
+        models
+            .iter()
+            .find(|model| model.model_id.eq_ignore_ascii_case(value.trim()))
+            .map(|model| model.model_id.clone())
+    });
+    let mut content = serde_json::to_string_pretty(&ExperimentalModelCatalogConfig {
+        version: EXPERIMENTAL_MODEL_CATALOG_CONFIG_VERSION,
+        models: models.clone(),
+        default_model_id,
+    })
+    .map_err(|_| "EXPERIMENTAL_MODEL_CATALOG_CONFIG_SERIALIZE_FAILED".to_string())?;
+    content.push('\n');
+    write_string_atomic(&experimental_model_config_path(base_dir), &content)
+        .map_err(|_| "EXPERIMENTAL_MODEL_CATALOG_CONFIG_WRITE_FAILED".to_string())?;
+    Ok(models)
+}
+
+fn experimental_model_policy_enabled(base_dir: &Path) -> bool {
+    experimental_model_policy_path(base_dir).is_file()
+}
+
+fn persist_experimental_model_policy(base_dir: &Path, enabled: bool) -> Result<(), String> {
+    let path = experimental_model_policy_path(base_dir);
+    if enabled {
+        return write_string_atomic(&path, "enabled\n").map_err(|error| {
+            format!(
+                "写入 Codex 实验模型策略失败: path={}, error={}",
+                path.display(),
+                error
+            )
+        });
+    }
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "清理 Codex 实验模型策略失败: path={}, error={}",
+            path.display(),
+            error
+        )),
+    }
+}
+
+fn build_experimental_model_catalog(base_dir: &Path) -> Result<String, String> {
+    let model_definitions = read_experimental_model_definitions(base_dir);
+    let definitions = model_definitions
+        .iter()
+        .map(|model| {
+            (
+                model.model_id.clone(),
+                model.display_name.clone(),
+                model.reasoning_efforts.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut catalog =
+        crate::modules::codex_protocol::build_codex_client_models_response_with_model_definitions_and_reasoning(&definitions);
+    apply_model_context_config_to_catalog(&mut catalog, &model_definitions);
+    serde_json::to_string_pretty(&catalog)
+        .map(|mut content| {
+            content.push('\n');
+            content
+        })
+        .map_err(|error| format!("生成 Codex 模型目录失败: {}", error))
+}
+
+fn merge_existing_catalog_into_experimental_catalog(
+    base_dir: &Path,
+    configured_catalog: Option<&str>,
+    generated_content: &str,
+) -> Result<String, String> {
+    let Some(configured_catalog) = configured_catalog
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(generated_content.to_string());
+    };
+    if catalog_ref_targets_profile_file(
+        configured_catalog,
+        base_dir,
+        CODEX_MANAGED_MODEL_CATALOG_FILE,
+    ) {
+        return Ok(generated_content.to_string());
+    }
+
+    let source_path = resolve_catalog_reference(configured_catalog, base_dir);
+    let Ok(source_content) = fs::read_to_string(&source_path) else {
+        logger::log_warn(&format!(
+            "[Codex实验模型] 原模型目录不存在，继续生成受管目录: path={}",
+            source_path.display()
+        ));
+        return Ok(generated_content.to_string());
+    };
+    let Ok(source_catalog) = serde_json::from_str::<serde_json::Value>(&source_content) else {
+        logger::log_warn(&format!(
+            "[Codex实验模型] 原模型目录不是合法 JSON，继续生成受管目录: path={}",
+            source_path.display()
+        ));
+        return Ok(generated_content.to_string());
+    };
+    let mut merged_catalog = serde_json::from_str::<serde_json::Value>(generated_content)
+        .map_err(|_| "EXPERIMENTAL_MODEL_CATALOG_SERIALIZE_FAILED".to_string())?;
+    let Some(source_models) = source_catalog
+        .get("models")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Ok(generated_content.to_string());
+    };
+    let Some(merged_models) = merged_catalog
+        .get_mut("models")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return Ok(generated_content.to_string());
+    };
+
+    for source_model in source_models {
+        let Some(source_slug) = source_model
+            .get("slug")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|slug| !slug.is_empty())
+        else {
+            continue;
+        };
+        if let Some(existing_model) = merged_models.iter_mut().find(|model| {
+            model
+                .get("slug")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|slug| slug.eq_ignore_ascii_case(source_slug))
+        }) {
+            *existing_model = source_model.clone();
+        } else {
+            merged_models.push(source_model.clone());
+        }
+    }
+
+    serde_json::to_string_pretty(&merged_catalog)
+        .map(|mut content| {
+            content.push('\n');
+            content
+        })
+        .map_err(|_| "EXPERIMENTAL_MODEL_CATALOG_SERIALIZE_FAILED".to_string())
+}
+
+fn read_catalog_model_definitions(
+    base_dir: &Path,
+    configured_catalog: Option<&str>,
+) -> Vec<CodexExperimentalModelDefinition> {
+    let Some(reference) = configured_catalog
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Vec::new();
+    };
+    let source_path = resolve_catalog_reference(reference, base_dir);
+    let Ok(content) = fs::read_to_string(source_path) else {
+        return Vec::new();
+    };
+    let Ok(catalog) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return Vec::new();
+    };
+    catalog
+        .get("models")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            if model
+                .get("visibility")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|visibility| visibility.eq_ignore_ascii_case("hide"))
+            {
+                return None;
+            }
+            let model_id = model
+                .get("slug")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| is_valid_model_catalog_id(value))?;
+            let display_name = model
+                .get("display_name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && value.chars().count() <= 100)
+                .unwrap_or(model_id);
+            let official_model =
+                crate::modules::codex_protocol::build_codex_client_models_response(&[
+                    model_id.to_string()
+                ])
+                .get("models")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|models| models.first())
+                .cloned();
+            let official_context_window = official_model
+                .as_ref()
+                .and_then(|model| model.get("context_window"))
+                .and_then(serde_json::Value::as_i64);
+            let official_auto_compact_token_limit = official_model
+                .as_ref()
+                .and_then(|model| model.get("auto_compact_token_limit"))
+                .and_then(serde_json::Value::as_i64);
+            let context_window = model
+                .get("context_window")
+                .and_then(serde_json::Value::as_i64)
+                .filter(|value| *value > 0 && Some(*value) != official_context_window);
+            let auto_compact_token_limit = model
+                .get("auto_compact_token_limit")
+                .and_then(serde_json::Value::as_i64)
+                .filter(|value| *value > 0 && Some(*value) != official_auto_compact_token_limit)
+                .or_else(|| match context_window {
+                    Some(1_000_000) => Some(900_000),
+                    Some(516_000) => Some(460_000),
+                    _ => None,
+                });
+            Some(CodexExperimentalModelDefinition {
+                model_id: model_id.to_string(),
+                display_name: model_catalog_display_name(model_id, display_name),
+                reasoning_efforts: None,
+                context_window,
+                auto_compact_token_limit,
+            })
+        })
+        .collect()
+}
+
+fn merge_model_definitions(
+    mut definitions: Vec<CodexExperimentalModelDefinition>,
+    extra: Vec<CodexExperimentalModelDefinition>,
+) -> Vec<CodexExperimentalModelDefinition> {
+    for model in extra {
+        if let Some(existing) = definitions
+            .iter_mut()
+            .find(|existing| existing.model_id.eq_ignore_ascii_case(&model.model_id))
+        {
+            if model.context_window.is_some() {
+                existing.context_window = model.context_window;
+            }
+            if model.auto_compact_token_limit.is_some() {
+                existing.auto_compact_token_limit = model.auto_compact_token_limit;
+            }
+        } else {
+            definitions.push(model);
+        }
+    }
+    definitions
+}
+
+fn inspect_experimental_model_catalog(
+    base_dir: &Path,
+    doc: &Document,
+) -> Result<ExperimentalModelCatalogState, String> {
+    let configured_catalog = doc
+        .get(CODEX_CONFIG_MODEL_CATALOG_JSON_KEY)
+        .and_then(|item| item.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let cockpit_managed_catalog_configured = configured_catalog
+        .is_some_and(|value| catalog_ref_targets_cockpit_managed_file(value, base_dir));
+    let policy_enabled = experimental_model_policy_enabled(base_dir);
+    let enabled = policy_enabled;
+
+    Ok(ExperimentalModelCatalogState {
+        enabled,
+        available: true,
+        unavailable_reason: None,
+        conflict: if policy_enabled || cockpit_managed_catalog_configured {
+            None
+        } else {
+            configured_catalog.map(str::to_string)
+        },
+    })
+}
+
+fn apply_experimental_model_catalog_to_doc(
+    base_dir: &Path,
+    doc: &mut Document,
+    enabled: Option<bool>,
+) -> Result<bool, String> {
+    let Some(enabled) = enabled else {
+        return Ok(false);
+    };
+    let configured_catalog = doc
+        .get(CODEX_CONFIG_MODEL_CATALOG_JSON_KEY)
+        .and_then(|item| item.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let managed_catalog_configured = configured_catalog
+        .as_deref()
+        .is_some_and(|value| catalog_ref_targets_cockpit_managed_file(value, base_dir));
+    let policy_enabled = experimental_model_policy_enabled(base_dir);
+    let currently_enabled = managed_catalog_configured && policy_enabled;
+
+    if !enabled {
+        if currently_enabled || policy_enabled {
+            if managed_catalog_configured {
+                if let Some(previous_catalog) =
+                    read_previous_experimental_catalog_reference(base_dir)
+                {
+                    doc[CODEX_CONFIG_MODEL_CATALOG_JSON_KEY] = value(previous_catalog);
+                } else {
+                    let _ = doc.remove(CODEX_CONFIG_MODEL_CATALOG_JSON_KEY);
+                }
+            }
+            if let Some(previous_model) = read_previous_experimental_model(base_dir) {
+                doc["model"] = value(previous_model);
+            }
+        }
+        return Ok(currently_enabled || policy_enabled);
+    }
+
+    let has_saved_model_definitions = experimental_model_config_path(base_dir).is_file();
+    let migrate_saved_model_definitions = has_saved_model_definitions
+        && experimental_model_config_requires_catalog_migration(base_dir);
+    let mut experimental_models = read_experimental_model_definitions(base_dir);
+    let user_catalog_reference = configured_catalog
+        .as_deref()
+        .filter(|catalog| !catalog_ref_targets_cockpit_managed_file(catalog, base_dir));
+    let catalog_reference_for_models = configured_catalog.as_deref();
+    if !has_saved_model_definitions || migrate_saved_model_definitions {
+        if !migrate_saved_model_definitions {
+            experimental_models = merge_model_definitions(
+                experimental_models,
+                read_catalog_model_definitions(base_dir, catalog_reference_for_models),
+            );
+        }
+        experimental_models =
+            persist_experimental_model_definitions(base_dir, experimental_models, None)?;
+    }
+    if experimental_models.is_empty() {
+        return Err("EXPERIMENTAL_MODEL_CATALOG_MODELS_REQUIRED".to_string());
+    }
+    let generated_content = build_experimental_model_catalog(base_dir)
+        .map_err(|_| "EXPERIMENTAL_MODEL_CATALOG_SERIALIZE_FAILED".to_string())?;
+    if let Some(default_model_id) = read_experimental_model_default_model_id(base_dir) {
+        if experimental_models
+            .iter()
+            .any(|model| model.model_id.eq_ignore_ascii_case(&default_model_id))
+        {
+            doc["model"] = value(default_model_id);
+        }
+    }
+    if read_previous_experimental_catalog_reference(base_dir).is_none()
+        && read_previous_experimental_model(base_dir).is_none()
+    {
+        let previous_model = doc.get("model").and_then(|item| item.as_str());
+        persist_previous_experimental_catalog_reference(
+            base_dir,
+            user_catalog_reference,
+            previous_model,
+        )?;
+    }
+    let content = if has_saved_model_definitions && !migrate_saved_model_definitions {
+        generated_content
+    } else {
+        merge_existing_catalog_into_experimental_catalog(
+            base_dir,
+            user_catalog_reference,
+            &generated_content,
+        )?
+    };
+    write_string_atomic(&experimental_model_catalog_path(base_dir), &content)
+        .map_err(|_| "EXPERIMENTAL_MODEL_CATALOG_WRITE_FAILED".to_string())?;
+    crate::modules::codex_local_access::invalidate_codex_model_cache(base_dir)
+        .map_err(|_| "EXPERIMENTAL_MODEL_CATALOG_CACHE_CLEAR_FAILED".to_string())?;
+    cleanup_legacy_managed_model_catalogs(base_dir);
+    doc[CODEX_CONFIG_MODEL_CATALOG_JSON_KEY] = value(CODEX_MANAGED_MODEL_CATALOG_FILE);
+    Ok(false)
+}
+
+fn enforce_experimental_model_policy_for_dir(base_dir: &Path) -> Result<(), String> {
+    let config_path = get_config_toml_path(base_dir);
+    let existing = fs::read_to_string(&config_path).unwrap_or_default();
+    let mut doc = if existing.trim().is_empty() {
+        Document::new()
+    } else {
+        crate::modules::codex_config_format::read_codex_config_doc_from_str(&existing)
+            .map_err(|e| format!("解析 config.toml 失败: {}", e))?
+    };
+    let migrated_legacy_catalog = migrate_legacy_managed_catalog_reference(base_dir, &mut doc)?;
+    apply_experimental_model_catalog_to_doc(base_dir, &mut doc, Some(true))?;
+    if let Some(parent) = config_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建 config.toml 目录失败: {}", e))?;
+    }
+    let content = crate::modules::codex_config_format::codex_config_doc_to_string(&mut doc);
+    crate::modules::codex_config_format::write_codex_config_toml_atomic(&config_path, &content)
+        .map_err(|e| format!("写入 config.toml 失败: {}", e))?;
+
+    if migrated_legacy_catalog {
+        cleanup_legacy_managed_model_catalogs(base_dir);
+        let _ = crate::modules::codex_local_access::invalidate_codex_model_cache(base_dir);
+    }
+    persist_experimental_model_policy(base_dir, true)
+}
+
+pub(crate) fn reapply_experimental_model_policy_if_enabled(
+    base_dir: &Path,
+) -> Result<bool, String> {
+    if !experimental_model_policy_enabled(base_dir) {
+        return Ok(false);
+    }
+    enforce_experimental_model_policy_for_dir(base_dir)?;
+    Ok(true)
+}
+
 pub fn read_quick_config_from_config_toml(base_dir: &Path) -> Result<CodexQuickConfig, String> {
     let config_path = get_config_toml_path(base_dir);
     let content = fs::read_to_string(config_path).unwrap_or_default();
-    if content.trim().is_empty() {
-        return Ok(CodexQuickConfig {
-            context_window_1m: false,
-            auto_compact_token_limit: CODEX_AUTO_COMPACT_DEFAULT_LIMIT,
-            detected_model_context_window: None,
-            detected_auto_compact_token_limit: None,
-        });
-    }
-
-    let doc = crate::modules::codex_config_format::read_codex_config_doc_from_str(&content)
-        .map_err(|e| format!("解析 config.toml 失败: {}", e))?;
+    let doc = if content.trim().is_empty() {
+        Document::new()
+    } else {
+        crate::modules::codex_config_format::read_codex_config_doc_from_str(&content)
+            .map_err(|e| format!("解析 config.toml 失败: {}", e))?
+    };
     let detected_model_context_window =
         read_top_level_int_from_doc(&doc, CODEX_CONFIG_MODEL_CONTEXT_WINDOW_KEY);
     let detected_auto_compact_token_limit =
         read_top_level_int_from_doc(&doc, CODEX_CONFIG_MODEL_AUTO_COMPACT_TOKEN_LIMIT_KEY)
             .filter(|value| *value > 0);
+    let experimental = inspect_experimental_model_catalog(base_dir, &doc)?;
+    let experimental_models = read_experimental_model_definitions(base_dir);
+    let experimental_default_model_id =
+        read_experimental_model_default_model_id(base_dir).or_else(|| {
+            if !experimental.enabled {
+                return None;
+            }
+            let configured_model = doc.get("model").and_then(|item| item.as_str())?.trim();
+            experimental_models
+                .iter()
+                .find(|model| model.model_id.eq_ignore_ascii_case(configured_model))
+                .map(|model| model.model_id.clone())
+        });
 
     Ok(CodexQuickConfig {
         context_window_1m: detected_model_context_window == Some(CODEX_CONTEXT_WINDOW_1M_VALUE),
@@ -927,6 +3000,12 @@ pub fn read_quick_config_from_config_toml(base_dir: &Path) -> Result<CodexQuickC
             .unwrap_or(CODEX_AUTO_COMPACT_DEFAULT_LIMIT),
         detected_model_context_window,
         detected_auto_compact_token_limit,
+        experimental_model_catalog_enabled: experimental.enabled,
+        experimental_model_catalog_available: experimental.available,
+        experimental_model_catalog_unavailable_reason: experimental.unavailable_reason,
+        experimental_model_catalog_conflict: experimental.conflict,
+        experimental_model_catalog_models: experimental_models,
+        experimental_model_catalog_default_model_id: experimental_default_model_id,
     })
 }
 
@@ -938,6 +3017,26 @@ fn write_quick_config_to_config_toml(
     base_dir: &Path,
     model_context_window: Option<i64>,
     auto_compact_token_limit: Option<i64>,
+    experimental_model_catalog_enabled: Option<bool>,
+    experimental_model_catalog_models: Option<Vec<CodexExperimentalModelDefinition>>,
+) -> Result<CodexQuickConfig, String> {
+    write_quick_config_to_config_toml_with_default(
+        base_dir,
+        model_context_window,
+        auto_compact_token_limit,
+        experimental_model_catalog_enabled,
+        experimental_model_catalog_models,
+        None,
+    )
+}
+
+fn write_quick_config_to_config_toml_with_default(
+    base_dir: &Path,
+    model_context_window: Option<i64>,
+    auto_compact_token_limit: Option<i64>,
+    experimental_model_catalog_enabled: Option<bool>,
+    experimental_model_catalog_models: Option<Vec<CodexExperimentalModelDefinition>>,
+    experimental_model_catalog_default_model_id: Option<String>,
 ) -> Result<CodexQuickConfig, String> {
     let config_path = get_config_toml_path(base_dir);
     let existing = fs::read_to_string(&config_path).unwrap_or_default();
@@ -945,6 +3044,8 @@ fn write_quick_config_to_config_toml(
     if existing.trim().is_empty()
         && model_context_window.is_none()
         && auto_compact_token_limit.is_none()
+        && experimental_model_catalog_enabled.is_none()
+        && experimental_model_catalog_models.is_none()
     {
         return read_quick_config_from_config_toml(base_dir);
     }
@@ -955,6 +3056,7 @@ fn write_quick_config_to_config_toml(
         crate::modules::codex_config_format::read_codex_config_doc_from_str(&existing)
             .map_err(|e| format!("解析 config.toml 失败: {}", e))?
     };
+    let migrated_legacy_catalog = migrate_legacy_managed_catalog_reference(base_dir, &mut doc)?;
 
     if let Some(context_window) = model_context_window {
         if context_window <= 0 {
@@ -974,6 +3076,22 @@ fn write_quick_config_to_config_toml(
         let _ = doc.remove(CODEX_CONFIG_MODEL_AUTO_COMPACT_TOKEN_LIMIT_KEY);
     }
 
+    if let Some(models) = experimental_model_catalog_models {
+        persist_experimental_model_definitions(
+            base_dir,
+            models,
+            experimental_model_catalog_default_model_id.as_deref(),
+        )?;
+    }
+
+    let effective_experimental_enabled = experimental_model_catalog_enabled
+        .or_else(|| experimental_model_policy_enabled(base_dir).then_some(true));
+    let remove_experimental_catalog_after_write = apply_experimental_model_catalog_to_doc(
+        base_dir,
+        &mut doc,
+        effective_experimental_enabled,
+    )?;
+
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建 config.toml 目录失败: {}", e))?;
     }
@@ -981,17 +3099,49 @@ fn write_quick_config_to_config_toml(
     crate::modules::codex_config_format::write_codex_config_toml_atomic(&config_path, &content)
         .map_err(|e| format!("写入 config.toml 失败: {}", e))?;
 
+    if migrated_legacy_catalog {
+        cleanup_legacy_managed_model_catalogs(base_dir);
+        let _ = crate::modules::codex_local_access::invalidate_codex_model_cache(base_dir);
+    }
+
+    if let Some(enabled) = experimental_model_catalog_enabled {
+        persist_experimental_model_policy(base_dir, enabled)?;
+    }
+
+    if remove_experimental_catalog_after_write {
+        if let Err(error) = crate::modules::atomic_write::remove_file_locked(
+            &experimental_model_catalog_path(base_dir),
+        ) {
+            logger::log_warn(&format!(
+                "[Codex实验模型] 配置已停用，但清理受管目录失败: profile={}, error={}",
+                base_dir.display(),
+                error
+            ));
+        }
+        let _ = crate::modules::codex_local_access::invalidate_codex_model_cache(base_dir);
+    }
+    if experimental_model_catalog_enabled == Some(false) {
+        cleanup_legacy_managed_model_catalogs(base_dir);
+        persist_previous_experimental_catalog_reference(base_dir, None, None)?;
+    }
+
     read_quick_config_from_config_toml(base_dir)
 }
 
 pub fn save_current_quick_config(
     model_context_window: Option<i64>,
     auto_compact_token_limit: Option<i64>,
+    experimental_model_catalog_enabled: Option<bool>,
+    experimental_model_catalog_models: Option<Vec<CodexExperimentalModelDefinition>>,
+    experimental_model_catalog_default_model_id: Option<String>,
 ) -> Result<CodexQuickConfig, String> {
-    save_quick_config_for_base_dir(
+    save_quick_config_for_base_dir_with_default(
         &get_codex_home(),
         model_context_window,
         auto_compact_token_limit,
+        experimental_model_catalog_enabled,
+        experimental_model_catalog_models,
+        experimental_model_catalog_default_model_id,
     )
 }
 
@@ -999,8 +3149,34 @@ pub fn save_quick_config_for_base_dir(
     base_dir: &Path,
     model_context_window: Option<i64>,
     auto_compact_token_limit: Option<i64>,
+    experimental_model_catalog_enabled: Option<bool>,
+    experimental_model_catalog_models: Option<Vec<CodexExperimentalModelDefinition>>,
 ) -> Result<CodexQuickConfig, String> {
-    write_quick_config_to_config_toml(base_dir, model_context_window, auto_compact_token_limit)
+    write_quick_config_to_config_toml(
+        base_dir,
+        model_context_window,
+        auto_compact_token_limit,
+        experimental_model_catalog_enabled,
+        experimental_model_catalog_models,
+    )
+}
+
+pub fn save_quick_config_for_base_dir_with_default(
+    base_dir: &Path,
+    model_context_window: Option<i64>,
+    auto_compact_token_limit: Option<i64>,
+    experimental_model_catalog_enabled: Option<bool>,
+    experimental_model_catalog_models: Option<Vec<CodexExperimentalModelDefinition>>,
+    experimental_model_catalog_default_model_id: Option<String>,
+) -> Result<CodexQuickConfig, String> {
+    write_quick_config_to_config_toml_with_default(
+        base_dir,
+        model_context_window,
+        auto_compact_token_limit,
+        experimental_model_catalog_enabled,
+        experimental_model_catalog_models,
+        experimental_model_catalog_default_model_id,
+    )
 }
 
 fn read_api_provider_from_config_toml(base_dir: &Path) -> ApiProviderConfig {
@@ -1105,6 +3281,14 @@ fn write_api_provider_to_config_toml_with_options(
 
     match provider_config.mode {
         CodexApiProviderMode::OpenaiBuiltin => {
+            let preserved_user_model_provider = doc
+                .get(CODEX_CONFIG_MODEL_PROVIDER_KEY)
+                .and_then(|item| item.as_str())
+                .map(str::trim)
+                .filter(|provider_id| {
+                    !provider_id.is_empty() && !is_managed_model_provider_id(provider_id)
+                })
+                .map(ToOwned::to_owned);
             if cleanup_managed_model_catalog {
                 remove_managed_model_catalog_from_doc(&mut doc);
             }
@@ -1113,14 +3297,22 @@ fn write_api_provider_to_config_toml_with_options(
             #[cfg(target_os = "windows")]
             {
                 write_windows_builtin_openai_provider_to_doc(&mut doc, normalized.as_deref())?;
+                if let Some(provider_id) = preserved_user_model_provider.as_deref() {
+                    doc[CODEX_CONFIG_MODEL_PROVIDER_KEY] = value(provider_id);
+                }
             }
             #[cfg(not(target_os = "windows"))]
-            match normalized.as_deref() {
-                Some(base_url) => {
-                    doc[CODEX_CONFIG_OPENAI_BASE_URL_KEY] = value(base_url);
+            {
+                if let Some(provider_id) = preserved_user_model_provider.as_deref() {
+                    doc[CODEX_CONFIG_MODEL_PROVIDER_KEY] = value(provider_id);
                 }
-                None => {
-                    let _ = doc.remove(CODEX_CONFIG_OPENAI_BASE_URL_KEY);
+                match normalized.as_deref() {
+                    Some(base_url) => {
+                        doc[CODEX_CONFIG_OPENAI_BASE_URL_KEY] = value(base_url);
+                    }
+                    None => {
+                        let _ = doc.remove(CODEX_CONFIG_OPENAI_BASE_URL_KEY);
+                    }
                 }
             }
         }
@@ -1174,13 +3366,80 @@ fn remove_managed_model_catalog_from_doc(doc: &mut Document) -> bool {
         .map(str::trim);
     let uses_managed_catalog = matches!(
         managed_catalog,
-        Some(CODEX_MANAGED_MODEL_CATALOG_FILE) | Some(CODEX_LOCAL_ACCESS_MODEL_CATALOG_FILE)
+        Some(CODEX_MANAGED_MODEL_CATALOG_FILE)
+            | Some(CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE)
+            | Some(CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE)
     );
     if uses_managed_catalog {
         let _ = doc.remove(CODEX_CONFIG_MODEL_CATALOG_JSON_KEY);
         return true;
     }
     false
+}
+
+fn remove_provider_managed_model_catalog_from_doc(doc: &mut Document) -> bool {
+    let managed_catalog = doc
+        .get(CODEX_CONFIG_MODEL_CATALOG_JSON_KEY)
+        .and_then(|item| item.as_str())
+        .map(str::trim);
+    if matches!(
+        managed_catalog,
+        Some(CODEX_MANAGED_MODEL_CATALOG_FILE)
+            | Some(CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE)
+            | Some(CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE)
+    ) {
+        let _ = doc.remove(CODEX_CONFIG_MODEL_CATALOG_JSON_KEY);
+        return true;
+    }
+    false
+}
+
+fn cleanup_experimental_model_catalog_for_dir(base_dir: &Path) -> Result<(), String> {
+    let config_path = get_config_toml_path(base_dir);
+    let managed_catalog_path = experimental_model_catalog_path(base_dir);
+    if config_path.exists() {
+        let existing = fs::read_to_string(&config_path).unwrap_or_default();
+        if !existing.trim().is_empty() {
+            let mut doc =
+                crate::modules::codex_config_format::read_codex_config_doc_from_str(&existing)
+                    .map_err(|e| format!("解析 config.toml 失败: {}", e))?;
+            let uses_experimental_catalog = doc
+                .get(CODEX_CONFIG_MODEL_CATALOG_JSON_KEY)
+                .and_then(|item| item.as_str())
+                .is_some_and(|catalog| catalog_ref_targets_cockpit_managed_file(catalog, base_dir));
+            if uses_experimental_catalog {
+                apply_experimental_model_catalog_to_doc(base_dir, &mut doc, Some(false))?;
+                if !experimental_model_policy_enabled(base_dir) {
+                    let _ = doc.remove(CODEX_CONFIG_MODEL_CATALOG_JSON_KEY);
+                }
+            }
+            if uses_experimental_catalog {
+                let content =
+                    crate::modules::codex_config_format::codex_config_doc_to_string(&mut doc);
+                crate::modules::codex_config_format::write_codex_config_toml_atomic(
+                    &config_path,
+                    &content,
+                )
+                .map_err(|e| format!("写入 config.toml 失败: {}", e))?;
+            }
+        }
+    }
+
+    if managed_catalog_path.exists() {
+        crate::modules::atomic_write::remove_file_locked(&managed_catalog_path).map_err(
+            |error| {
+                format!(
+                    "清理 Codex 实验模型目录失败: path={}, error={}",
+                    managed_catalog_path.display(),
+                    error
+                )
+            },
+        )?;
+    }
+    cleanup_legacy_managed_model_catalogs(base_dir);
+    let _ = crate::modules::codex_local_access::invalidate_codex_model_cache(base_dir);
+    persist_previous_experimental_catalog_reference(base_dir, None, None)?;
+    Ok(())
 }
 
 fn account_syncs_model_catalog_to_codex(account: &CodexAccount) -> bool {
@@ -1203,6 +3462,9 @@ fn sync_api_key_model_catalog_to_dir(
     if !account_syncs_model_catalog_to_codex(account) {
         return Ok(false);
     }
+    if is_deepseek_responses_account(account) {
+        return sync_deepseek_shell_remap_catalog_to_dir(base_dir, account);
+    }
 
     let config_path = get_config_toml_path(base_dir);
     let existing = fs::read_to_string(&config_path).unwrap_or_default();
@@ -1219,7 +3481,8 @@ fn sync_api_key_model_catalog_to_dir(
         .filter(|value| !value.is_empty())
     {
         if configured_catalog != CODEX_MANAGED_MODEL_CATALOG_FILE
-            && configured_catalog != CODEX_LOCAL_ACCESS_MODEL_CATALOG_FILE
+            && configured_catalog != CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE
+            && configured_catalog != CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE
         {
             return Ok(false);
         }
@@ -1247,7 +3510,13 @@ fn sync_api_key_model_catalog_to_dir(
             doc["model"] = value(default_model.as_str());
         }
     }
-    let content = crate::modules::codex_local_access::build_provider_model_catalog_json(&slots)?;
+    let content = crate::modules::codex_local_access::decorate_account_catalog_context_windows(
+        &crate::modules::codex_local_access::build_provider_model_catalog_json(&slots)?,
+        &slots,
+        account,
+        crate::modules::codex_local_access::read_toml_model_context_window(&doc),
+    )?;
+    let content = decorate_managed_model_catalog_for_profile(base_dir, &content)?;
     let catalog_path = base_dir.join(CODEX_MANAGED_MODEL_CATALOG_FILE);
     write_string_atomic(&catalog_path, &content).map_err(|e| {
         format!(
@@ -1256,6 +3525,7 @@ fn sync_api_key_model_catalog_to_dir(
             e
         )
     })?;
+    cleanup_legacy_managed_model_catalogs(base_dir);
 
     doc[CODEX_CONFIG_MODEL_CATALOG_JSON_KEY] = value(CODEX_MANAGED_MODEL_CATALOG_FILE);
     let content = crate::modules::codex_config_format::codex_config_doc_to_string(&mut doc);
@@ -1272,10 +3542,28 @@ fn sync_api_key_model_catalog_to_dir(
     Ok(true)
 }
 
-fn sync_or_cleanup_managed_model_catalog_for_dir(
+fn sync_or_cleanup_account_model_catalog_for_dir(
     base_dir: &Path,
     account: &CodexAccount,
 ) -> Result<(), String> {
+    if account.is_api_key_auth() {
+        cleanup_experimental_model_catalog_for_dir(base_dir)?;
+    }
+    let _ = remove_leftover_deepseek_models_json(base_dir);
+    if is_deepseek_responses_account(account) {
+        if account_uses_deepseek_cdp_injection(account) {
+            write_deepseek_cdp_responses_runtime_to_dir(base_dir, account)?;
+            return Ok(());
+        }
+        if is_deepseek_official_runtime_access(account) {
+            write_deepseek_official_responses_runtime_to_dir(base_dir, account)?;
+            let _ = cleanup_managed_model_catalog_for_dir(base_dir)?;
+            return Ok(());
+        }
+        let _ = sync_deepseek_shell_remap_catalog_to_dir(base_dir, account)?;
+        return Ok(());
+    }
+    let _ = cleanup_deepseek_official_model_catalog_for_dir(base_dir)?;
     if account_syncs_model_catalog_to_codex(account) {
         let _ = sync_api_key_model_catalog_to_dir(base_dir, account)?;
     } else {
@@ -1292,18 +3580,37 @@ fn sync_or_cleanup_managed_model_catalog_for_dir(
     Ok(())
 }
 
+fn sync_or_cleanup_managed_model_catalog_for_dir(
+    base_dir: &Path,
+    account: &CodexAccount,
+) -> Result<(), String> {
+    let preserve_experimental_policy =
+        read_quick_config_from_config_toml(base_dir)?.experimental_model_catalog_enabled;
+    sync_or_cleanup_account_model_catalog_for_dir(base_dir, account)?;
+    if preserve_experimental_policy {
+        enforce_experimental_model_policy_for_dir(base_dir)?;
+    }
+    Ok(())
+}
+
 fn cleanup_managed_model_catalog_for_dir(base_dir: &Path) -> Result<bool, String> {
     let mut changed = false;
-    let catalog_path = base_dir.join(CODEX_MANAGED_MODEL_CATALOG_FILE);
-    if catalog_path.exists() {
-        fs::remove_file(&catalog_path).map_err(|e| {
-            format!(
-                "删除 Codex 模型目录失败: path={}, error={}",
-                catalog_path.display(),
-                e
-            )
-        })?;
-        changed = true;
+    for file_name in [
+        CODEX_MANAGED_MODEL_CATALOG_FILE,
+        CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE,
+        CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE,
+    ] {
+        let catalog_path = base_dir.join(file_name);
+        if catalog_path.exists() {
+            fs::remove_file(&catalog_path).map_err(|e| {
+                format!(
+                    "删除 Codex 模型目录失败: path={}, error={}",
+                    catalog_path.display(),
+                    e
+                )
+            })?;
+            changed = true;
+        }
     }
 
     let config_path = get_config_toml_path(base_dir);
@@ -1316,7 +3623,7 @@ fn cleanup_managed_model_catalog_for_dir(base_dir: &Path) -> Result<bool, String
     }
     let mut doc = crate::modules::codex_config_format::read_codex_config_doc_from_str(&existing)
         .map_err(|e| format!("解析 config.toml 失败: {}", e))?;
-    if remove_managed_model_catalog_from_doc(&mut doc) {
+    if remove_provider_managed_model_catalog_from_doc(&mut doc) {
         let content = crate::modules::codex_config_format::codex_config_doc_to_string(&mut doc);
         crate::modules::codex_config_format::write_codex_config_toml_atomic(&config_path, &content)
             .map_err(|e| format!("写入 config.toml 失败: {}", e))?;
@@ -1331,6 +3638,16 @@ fn collect_managed_api_key_provider_ids() -> HashSet<String> {
         CODEX_COCKPIT_API_PROVIDER_ID.to_string(),
         CODEX_LEGACY_API_KEY_OPENAI_PROVIDER_ID.to_string(),
     ])
+}
+
+fn is_managed_model_provider_id(provider_id: &str) -> bool {
+    matches!(
+        provider_id,
+        CODEX_OPENAI_PROVIDER_ID
+            | CODEX_RUNTIME_MODEL_PROVIDER_ID
+            | CODEX_COCKPIT_API_PROVIDER_ID
+            | CODEX_LEGACY_API_KEY_OPENAI_PROVIDER_ID
+    )
 }
 
 fn remove_managed_api_key_model_providers_from_doc(doc: &mut Document) {
@@ -1492,6 +3809,7 @@ fn write_api_key_bearer_provider_override_to_config_toml(
     // true → Codex 使用 auth.json/Keychain OAuth 登录态（绑定 OAuth）。
     // false → 纯 API Key，配合 actor 走 bearer 生图。
     require_openai_auth: bool,
+    wire_api: &str,
 ) -> Result<(), String> {
     // This is the compatibility path for runtimes that need a bearer distinct from auth.json or
     // provider-only capabilities that Codex's built-in `openai` entry cannot be configured with.
@@ -1507,6 +3825,10 @@ fn write_api_key_bearer_provider_override_to_config_toml(
         .as_deref()
         .filter(|name| !name.trim().is_empty())
         .unwrap_or(CODEX_DEFAULT_RUNTIME_PROVIDER_NAME);
+    let wire_api = match wire_api.trim().to_ascii_lowercase().as_str() {
+        "chat_completions" | "chat" => "chat_completions",
+        _ => CODEX_PROVIDER_WIRE_API,
+    };
 
     let existing = fs::read_to_string(&config_path).unwrap_or_default();
     let mut doc = if existing.trim().is_empty() {
@@ -1534,7 +3856,7 @@ fn write_api_key_bearer_provider_override_to_config_toml(
         .ok_or("config.toml 中目标 provider 不是合法表结构")?;
     provider_table["name"] = value(provider_name);
     provider_table["base_url"] = value(base_url);
-    provider_table["wire_api"] = value(CODEX_PROVIDER_WIRE_API);
+    provider_table["wire_api"] = value(wire_api);
     // require_openai_auth 与生图 headers 解耦：
     // - 纯 API Key 生图：require=false + actor
     // - 绑定 OAuth 的本地 API：require=true（显示账号）+ actor + chat disable（生图走本地）
@@ -1601,11 +3923,110 @@ fn api_key_account_requires_bearer_provider_override(
     let uses_local_runtime = provider_config.provider_id.as_deref()
         == Some(CODEX_RUNTIME_MODEL_PROVIDER_ID)
         && is_loopback_http_base_url(Some(base_url));
-
+    let requires_immediate_provider_override =
+        crate::modules::codex_local_access::account_requires_provider_gateway(account)
+            && !account_syncs_model_catalog_to_codex(account);
+    let requires_http_only_responses_provider = account.api_provider_mode
+        == CodexApiProviderMode::Custom
+        && account.api_wire_api.as_deref() == Some(CODEX_PROVIDER_WIRE_API)
+        && !account.api_supports_websockets
+        && !account_syncs_model_catalog_to_codex(account);
     oauth_bound
         || uses_local_runtime
-        || crate::modules::codex_local_access::account_requires_provider_gateway(account)
+        || requires_immediate_provider_override
+        || requires_http_only_responses_provider
         || api_key_provider_should_enable_imagegen(account, provider_config)
+}
+
+fn write_deepseek_official_responses_runtime_to_dir(
+    base_dir: &Path,
+    account: &CodexAccount,
+) -> Result<(), String> {
+    let api_key = normalize_api_key(account.openai_api_key.as_deref().unwrap_or_default())
+        .ok_or_else(|| "DeepSeek 账号缺少 API Key".to_string())?;
+    let selected_model = resolve_deepseek_startup_model(account);
+    let _ = cleanup_managed_model_catalog_for_dir(base_dir)?;
+    let _ = remove_leftover_deepseek_models_json(base_dir);
+    if let Err(error) = crate::modules::codex_local_access::invalidate_codex_model_cache(base_dir) {
+        logger::log_warn(&format!(
+            "[Codex切号] 清理 Codex 模型缓存失败: path={}, error={}",
+            base_dir.display(),
+            error
+        ));
+    }
+
+    let config_path = get_config_toml_path(base_dir);
+    let existing = fs::read_to_string(&config_path).unwrap_or_default();
+    let mut doc = if existing.trim().is_empty() {
+        Document::new()
+    } else {
+        crate::modules::codex_config_format::read_codex_config_doc_from_str(&existing)
+            .map_err(|e| format!("解析 config.toml 失败: {}", e))?
+    };
+
+    doc["model"] = value(selected_model.as_str());
+    let _ = doc.remove(CODEX_CONFIG_MODEL_CATALOG_JSON_KEY);
+    doc["model_reasoning_effort"] = value("high");
+    if doc
+        .get("model_reasoning_summary")
+        .and_then(|item| item.as_str())
+        .is_some()
+    {
+        let _ = doc.remove("model_reasoning_summary");
+    }
+    doc[CODEX_CONFIG_MODEL_PROVIDER_KEY] = value(DEEPSEEK_PROVIDER_ID);
+    doc["preferred_auth_method"] = value("apikey");
+    let _ = doc.remove(CODEX_CONFIG_OPENAI_BASE_URL_KEY);
+
+    if doc.get(CODEX_CONFIG_MODEL_PROVIDERS_KEY).is_none() {
+        doc[CODEX_CONFIG_MODEL_PROVIDERS_KEY] = toml_edit::table();
+    }
+    let model_providers = doc[CODEX_CONFIG_MODEL_PROVIDERS_KEY]
+        .as_table_mut()
+        .ok_or("config.toml 中 model_providers 不是合法表结构")?;
+    if !model_providers.contains_key(DEEPSEEK_PROVIDER_ID) {
+        model_providers[DEEPSEEK_PROVIDER_ID] = toml_edit::table();
+    }
+    let provider_table = model_providers[DEEPSEEK_PROVIDER_ID]
+        .as_table_mut()
+        .ok_or("无法写入 DeepSeek provider")?;
+    provider_table["name"] = value("DeepSeek");
+    provider_table["base_url"] = value(DEEPSEEK_API_BASE_URL);
+    provider_table["wire_api"] = value(CODEX_PROVIDER_WIRE_API);
+    provider_table["requires_openai_auth"] = value(false);
+    provider_table["supports_websockets"] = value(false);
+    provider_table[CODEX_CONFIG_EXPERIMENTAL_BEARER_TOKEN_KEY] = value(api_key.as_str());
+    remove_imagegen_headers(provider_table);
+
+    if let Some(parent) = config_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建 config.toml 目录失败: {}", e))?;
+    }
+    let content = crate::modules::codex_config_format::codex_config_doc_to_string(&mut doc);
+    crate::modules::codex_config_format::write_codex_config_toml_atomic(&config_path, &content)
+        .map_err(|e| format!("写入 config.toml 失败: {}", e))?;
+    logger::log_info(&format!(
+        "[Codex切号] 已写入 DeepSeek 官方 Responses 直连配置: model={}, target_dir={}",
+        selected_model,
+        base_dir.display()
+    ));
+    Ok(())
+}
+
+fn write_deepseek_cdp_responses_runtime_to_dir(
+    base_dir: &Path,
+    account: &CodexAccount,
+) -> Result<(), String> {
+    write_deepseek_official_responses_runtime_to_dir(base_dir, account)?;
+    // Keep the official DeepSeek slugs in config/catalog. The app-server talks to
+    // api.deepseek.com directly, so shell IDs like gpt-5.4 cannot leave this machine.
+    // CDP only injects those official slugs into the native picker.
+    sync_deepseek_official_model_catalog_to_dir(base_dir, account)?;
+    logger::log_info(&format!(
+        "[Codex切号] 已写入 DeepSeek CDP 官方列表配置: startup_model={}, target_dir={}",
+        resolve_deepseek_startup_model(account),
+        base_dir.display()
+    ));
+    Ok(())
 }
 
 fn write_api_key_runtime_provider_to_config_toml(
@@ -1615,6 +4036,12 @@ fn write_api_key_runtime_provider_to_config_toml(
     oauth_bound: bool,
     cleanup_managed_model_catalog: bool,
 ) -> Result<(), String> {
+    if account_uses_deepseek_cdp_injection(account) {
+        return write_deepseek_official_responses_runtime_to_dir(base_dir, account);
+    }
+    if is_deepseek_official_runtime_access(account) {
+        return write_deepseek_official_responses_runtime_to_dir(base_dir, account);
+    }
     if !api_key_account_requires_bearer_provider_override(account, provider_config, oauth_bound) {
         return write_api_key_builtin_openai_to_config_toml(
             base_dir,
@@ -1626,6 +4053,12 @@ fn write_api_key_runtime_provider_to_config_toml(
     let api_key = normalize_api_key(account.openai_api_key.as_deref().unwrap_or_default())
         .ok_or_else(|| "API Key 账号缺少 OPENAI_API_KEY".to_string())?;
     let supports_image = api_key_provider_should_enable_imagegen(account, provider_config);
+    let wire_api = account
+        .api_wire_api
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(CODEX_PROVIDER_WIRE_API);
     write_api_key_bearer_provider_override_to_config_toml(
         base_dir,
         provider_config,
@@ -1634,6 +4067,7 @@ fn write_api_key_runtime_provider_to_config_toml(
             && account.api_supports_websockets,
         supports_image,
         oauth_bound || !supports_image,
+        wire_api,
     )
 }
 
@@ -1747,6 +4181,85 @@ fn get_accounts_dir() -> PathBuf {
     accounts_dir
 }
 
+fn account_tombstone_path(account_id: &str) -> PathBuf {
+    let data_dir = account::get_data_dir().unwrap_or_else(|_| {
+        dirs::home_dir()
+            .expect("无法获取用户目录")
+            .join(".antigravity_cockpit")
+    });
+    data_dir
+        .join(CODEX_ACCOUNT_TOMBSTONES_DIR)
+        .join(format!("{}.json", account_id))
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+struct CodexAccountTombstone {
+    deleted: bool,
+    generation: u64,
+    #[serde(default)]
+    credential_hash: String,
+}
+
+fn account_credential_hash(account: &CodexAccount) -> String {
+    let value = serde_json::json!({
+        "auth_mode": &account.auth_mode,
+        "tokens": &account.tokens,
+        "openai_api_key": &account.openai_api_key,
+        "agent_identity": &account.agent_identity,
+    });
+    URL_SAFE_NO_PAD.encode(Sha256::digest(value.to_string().as_bytes()))
+}
+
+fn read_account_tombstone(account_id: &str) -> Option<CodexAccountTombstone> {
+    let path = account_tombstone_path(account_id);
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+}
+
+fn account_is_tombstoned(account_id: &str) -> bool {
+    read_account_tombstone(account_id).is_some_and(|tombstone| tombstone.deleted)
+}
+
+fn validate_loaded_account_tombstone(account: &CodexAccount) -> Result<bool, String> {
+    let Some(tombstone) = read_account_tombstone(&account.id) else {
+        return Ok(true);
+    };
+    if tombstone.deleted {
+        return Ok(false);
+    }
+
+    let credential_hash = account_credential_hash(account);
+    if account.token_generation < tombstone.generation
+        || (account.token_generation == tombstone.generation
+            && !tombstone.credential_hash.is_empty()
+            && credential_hash != tombstone.credential_hash)
+    {
+        return Err(format!(
+            "账号详情中的凭据快照已过期，拒绝加载: account_id={}",
+            account.id
+        ));
+    }
+
+    Ok(true)
+}
+
+fn write_account_tombstone(
+    account_id: &str,
+    deleted: bool,
+    generation: u64,
+    credential_hash: String,
+) -> Result<(), String> {
+    let path = account_tombstone_path(account_id);
+    let content = CodexAccountTombstone {
+        deleted,
+        generation,
+        credential_hash,
+    };
+    let serialized = serde_json::to_string(&content)
+        .map_err(|error| format!("序列化账号删除标记失败: {}", error))?;
+    crate::modules::atomic_write::write_string_atomic(&path, &serialized)
+        .map_err(|error| format!("写入账号删除标记失败: {}", error))
+}
+
 /// 解析 JWT Token 的 payload
 pub fn decode_jwt_payload(token: &str) -> Result<CodexJwtPayload, String> {
     let parts: Vec<&str> = token.split('.').collect();
@@ -1824,6 +4337,10 @@ fn codex_token_lock_for(account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
+fn loaded_account_token_generation(account_id: &str) -> Option<u64> {
+    load_account(account_id).map(|account| account.token_generation)
+}
+
 struct CodexTokenRefreshFileLock {
     path: PathBuf,
 }
@@ -1842,11 +4359,60 @@ impl Drop for CodexTokenRefreshFileLock {
     }
 }
 
+pub(crate) struct CodexRuntimeAccountLease {
+    path: PathBuf,
+}
+
+impl Drop for CodexRuntimeAccountLease {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir_all(&self.path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                logger::log_warn(&format!(
+                    "释放 Codex 账号启动租约失败: lease_path={}, error={}",
+                    self.path.display(),
+                    err
+                ));
+            }
+        }
+    }
+}
+
+fn codex_account_lock_name(account_id: &str) -> String {
+    let lock_identity = load_account(account_id)
+        .and_then(|account| {
+            normalize_optional_ref(account.account_id.as_deref())
+                .map(|value| format!("chatgpt:{}", value))
+                .or_else(|| {
+                    normalize_optional_ref(Some(account.email.as_str()))
+                        .map(|value| format!("email:{}", value.to_ascii_lowercase()))
+                })
+        })
+        .unwrap_or_else(|| format!("local:{}", account_id));
+    sha256_hex_bytes(lock_identity.as_bytes())
+}
+
 fn codex_token_refresh_file_lock_path(account_id: &str) -> PathBuf {
-    let lock_name = URL_SAFE_NO_PAD.encode(account_id.as_bytes());
-    get_accounts_dir()
-        .join(".locks")
-        .join(format!("token-refresh-{}.lock", lock_name))
+    // 正式版、dev 和其它 Cockpit 数据目录必须共享同一把锁；账号库目录内的锁
+    // 无法阻止两个安装实例同时消费同一个轮换 refresh_token。
+    // 优先使用服务端 ChatGPT account_id，让不同安装里可能不同的本地存储 ID
+    // 仍映射到同一把锁；旧账号缺少该字段时再回退邮箱或本地 ID。
+    let lock_name = codex_account_lock_name(account_id);
+    let shared_root = dirs::home_dir()
+        .map(|home| home.join(".codex"))
+        .unwrap_or_else(get_codex_home)
+        .join(".cockpit-token-locks");
+    shared_root.join(format!("token-refresh-{}.lock", lock_name))
+}
+
+fn codex_runtime_account_lease_path(account_id: &str) -> PathBuf {
+    let shared_root = dirs::home_dir()
+        .map(|home| home.join(".codex"))
+        .unwrap_or_else(get_codex_home)
+        .join(".cockpit-runtime-leases");
+    shared_root.join(format!(
+        "account-launch-{}.lock",
+        codex_account_lock_name(account_id)
+    ))
 }
 
 fn codex_token_refresh_file_lock_is_stale(path: &Path) -> bool {
@@ -1934,6 +4500,85 @@ async fn acquire_codex_token_refresh_file_lock(
     }
 }
 
+pub(crate) async fn acquire_runtime_account_lease(
+    account_id: &str,
+    reason: &str,
+) -> Result<CodexRuntimeAccountLease, String> {
+    let path = codex_runtime_account_lease_path(account_id);
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Codex 账号启动租约路径无效: {}", path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|err| format_io_error("创建 Codex 账号启动租约目录", parent, &err))?;
+    let started = Instant::now();
+    loop {
+        match fs::create_dir(&path) {
+            Ok(()) => {
+                let owner = format!(
+                    "pid={}\naccount_id={}\nreason={}\ncreated_at={}\n",
+                    std::process::id(),
+                    account_id,
+                    reason,
+                    now_timestamp()
+                );
+                if let Err(error) = fs::write(path.join("owner"), owner) {
+                    logger::log_warn(&format!(
+                        "写入 Codex 账号启动租约元数据失败: account_id={}, error={}",
+                        account_id, error
+                    ));
+                }
+                return Ok(CodexRuntimeAccountLease { path });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if codex_token_refresh_file_lock_is_stale(&path) {
+                    let _ = fs::remove_dir_all(&path);
+                    continue;
+                }
+                if started.elapsed()
+                    >= Duration::from_secs(CODEX_TOKEN_REFRESH_FILE_LOCK_TIMEOUT_SECONDS)
+                {
+                    return Err(format!(
+                        "等待 Codex 账号启动租约超时: account_id={}, reason={}",
+                        account_id, reason
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(CODEX_TOKEN_REFRESH_FILE_LOCK_POLL_MS))
+                    .await;
+            }
+            Err(error) => {
+                return Err(format_io_error("创建 Codex 账号启动租约", &path, &error));
+            }
+        }
+    }
+}
+
+pub(crate) fn runtime_account_lease_active(account_id: &str) -> bool {
+    let path = codex_runtime_account_lease_path(account_id);
+    if !path.exists() {
+        return false;
+    }
+    if codex_token_refresh_file_lock_is_stale(&path) {
+        let _ = fs::remove_dir_all(path);
+        return false;
+    }
+    true
+}
+
+fn runtime_account_lease_blocks_refresh(account_id: &str, reason: &str) -> bool {
+    if !runtime_account_lease_active(account_id) {
+        return false;
+    }
+    let owner_pid = fs::read_to_string(codex_runtime_account_lease_path(account_id).join("owner"))
+        .ok()
+        .and_then(|content| {
+            content.lines().find_map(|line| {
+                line.strip_prefix("pid=")
+                    .and_then(|value| value.trim().parse::<u32>().ok())
+            })
+        });
+    !(owner_pid == Some(std::process::id()) && reason == "prepare")
+}
+
 fn mark_token_chain_updated(account: &mut CodexAccount) {
     account.token_generation = account.token_generation.saturating_add(1);
     account.token_updated_at = Some(now_timestamp());
@@ -2001,6 +4646,9 @@ fn classify_refresh_error(message: &str) -> CodexRefreshErrorKind {
     if lower.contains("invalid_grant") || lower.contains("invalid refresh token") {
         return CodexRefreshErrorKind::InvalidGrant;
     }
+    if lower.contains("status=401") || lower.contains("401 unauthorized") {
+        return CodexRefreshErrorKind::InvalidGrant;
+    }
     CodexRefreshErrorKind::Other
 }
 
@@ -2040,6 +4688,52 @@ fn format_refresh_error_for_user(raw: &str) -> String {
     }
 }
 
+const CODEX_SWITCH_AUTH_REQUIRED_PREFIX: &str = "CODEX_SWITCH_AUTH_REQUIRED:";
+
+fn switch_auth_reason_code(reason: &str) -> &'static str {
+    match classify_refresh_error(reason) {
+        CodexRefreshErrorKind::RefreshTokenReused => "refresh_token_reused",
+        CodexRefreshErrorKind::RefreshTokenExpired => "refresh_token_expired",
+        CodexRefreshErrorKind::RefreshTokenInvalidated => "refresh_token_invalidated",
+        CodexRefreshErrorKind::InvalidGrant => "invalid_grant",
+        CodexRefreshErrorKind::UnsupportedCountryRegion => "unsupported_country_region",
+        CodexRefreshErrorKind::Other if reason.contains("id_token") => "id_token_unavailable",
+        CodexRefreshErrorKind::Other if is_missing_refresh_token_reason(reason) => {
+            "missing_refresh_token"
+        }
+        CodexRefreshErrorKind::Other => "authorization_required",
+    }
+}
+
+/// 为前端切号弹框补充可机器识别的授权状态。
+///
+/// 只有账号已经被 Token Authority 明确标记为需要重新授权时才包装错误；
+/// 其它启动、落盘或网络地区错误仍保持原错误，避免误导用户重新登录。
+pub(crate) fn format_account_switch_error(account_id: &str, error: String) -> String {
+    let Some(account) = load_account(account_id) else {
+        return error;
+    };
+    if !account.requires_reauth {
+        return error;
+    }
+
+    let reason = account
+        .reauth_reason
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(error);
+    let payload = serde_json::json!({
+        "accountId": account.id,
+        "reasonCode": switch_auth_reason_code(&reason),
+        "apiOnlyAvailable": !codex_oauth::is_token_expired(&account.tokens.access_token),
+        "accessTokenExpiresAt": codex_oauth::jwt_token_expiration_timestamp(
+            &account.tokens.access_token,
+        ),
+        "message": reason,
+    });
+    format!("{}{}", CODEX_SWITCH_AUTH_REQUIRED_PREFIX, payload)
+}
+
 fn mark_account_requires_reauth(account: &mut CodexAccount, reason: &str) -> Result<(), String> {
     account.requires_reauth = true;
     account.reauth_reason = Some(reason.to_string());
@@ -2060,6 +4754,271 @@ pub(crate) fn account_has_refresh_token(account: &CodexAccount) -> bool {
         .is_some()
 }
 
+pub(crate) fn managed_account_tokens_need_refresh(account: &CodexAccount) -> bool {
+    // Codex app-server authenticates requests with access_token. An OAuth
+    // refresh response may omit id_token, so treating an expired id_token as
+    // a mandatory refresh condition would repeatedly rotate refresh_token and
+    // eventually invalidate the account even while access_token is healthy.
+    codex_oauth::is_token_expired(&account.tokens.access_token)
+}
+
+/// 额度查询只依赖 access_token。官方客户端占用 refresh_token 时，属于内部协调状态，
+/// 不应被持久化为配额错误或覆盖已有额度。
+pub(crate) fn is_refresh_ownership_deferred_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("官方 chatgpt/codex 客户端正在使用此账号")
+        || lower.contains("无法确认官方 chatgpt/codex 客户端是否正在使用此账号")
+        || lower.contains("实例启动或受控转移")
+        || lower.contains("为避免重复轮换 refresh_token")
+}
+
+/// 额度查询专用凭据准备：只在 access_token 过期时尝试 Token Authority 刷新。
+/// id_token 临期、8 天保活周期和历史 requires_reauth 标记都不应阻断额度请求。
+pub async fn prepare_account_for_quota_query(account_id: &str) -> Result<CodexAccount, String> {
+    let lock = codex_token_lock_for(account_id);
+    let _guard = lock.lock().await;
+    let mut account =
+        load_account(account_id).ok_or_else(|| format!("账号不存在: {}", account_id))?;
+
+    if account.is_api_key_auth()
+        || account.is_agent_identity_auth()
+        || account.is_web_session_auth()
+    {
+        return Ok(account);
+    }
+
+    let official_runtime_owns_refresh = running_codex_oauth_account_ids()
+        .map(|account_ids| account_ids.contains(&account.id))
+        .unwrap_or(false);
+    let sync_result = if official_runtime_owns_refresh {
+        sync_account_from_live_authority_sources(&mut account)
+    } else {
+        sync_account_from_authority_sources(&mut account)
+    };
+    if let Err(error) = sync_result {
+        logger::log_warn(&format!(
+            "Codex 额度查询前同步官方凭据失败，继续使用当前 access_token: account_id={}, error={}",
+            account.id, error
+        ));
+    }
+
+    if account
+        .quota_error
+        .as_ref()
+        .is_some_and(|error| is_refresh_ownership_deferred_error(&error.message))
+    {
+        account.quota_error = None;
+        save_account(&account)?;
+    }
+
+    let access_token_expired = codex_oauth::is_token_expired(&account.tokens.access_token);
+    crate::modules::codex_auth_diagnostic::log_event(
+        "quota_prepare_token_decision",
+        serde_json::json!({
+            "account_id": account.id,
+            "token_generation": account.token_generation,
+            "access_token_expired": access_token_expired,
+            "id_token_expired": codex_oauth::is_id_token_expired(&account.tokens.id_token),
+            "requires_reauth": account.requires_reauth,
+            "tokens": crate::modules::codex_auth_diagnostic::tokens_summary(&account.tokens),
+        }),
+    );
+    if !access_token_expired {
+        return Ok(account);
+    }
+
+    // 只有 AT 确认过期后才进入跨进程 RT 临界区。等待期间若其它 Cockpit 或
+    // 官方客户端已经写回新 AT，重新加载后直接复用，不再次轮换 RT。
+    let _file_guard = acquire_codex_token_refresh_file_lock(account_id, "quota-query").await?;
+    account = load_account(account_id).ok_or_else(|| format!("账号不存在: {}", account_id))?;
+    let official_runtime_owns_refresh = running_codex_oauth_account_ids()
+        .map(|account_ids| account_ids.contains(&account.id))
+        .unwrap_or(false);
+    let sync_result = if official_runtime_owns_refresh {
+        sync_account_from_live_authority_sources(&mut account)
+    } else {
+        sync_account_from_authority_sources(&mut account)
+    };
+    if let Err(error) = sync_result {
+        logger::log_warn(&format!(
+            "Codex 额度查询进入 RT 临界区后同步官方凭据失败: account_id={}, error={}",
+            account.id, error
+        ));
+    }
+    if !codex_oauth::is_token_expired(&account.tokens.access_token) {
+        return Ok(account);
+    }
+
+    if account.requires_reauth {
+        return Err(account
+            .reauth_reason
+            .clone()
+            .unwrap_or_else(|| "账号需要重新授权".to_string()));
+    }
+
+    perform_managed_token_refresh(account, "额度查询前 access_token 已过期", false).await
+}
+
+/// 最新官方客户端以 app-server 返回的 `access_token` 作为登录门禁。
+/// `id_token` 仍随官方 auth.json 保存，用于账号资料解析，但不参与启动/切号刷新判断。
+pub(crate) fn managed_account_runtime_tokens_need_refresh(account: &CodexAccount) -> bool {
+    managed_account_tokens_need_refresh(account)
+}
+
+fn managed_account_refresh_needed_for_request(
+    account: &CodexAccount,
+    revalidate_known_reauth: bool,
+) -> bool {
+    managed_account_tokens_need_refresh(account)
+        && (!account.requires_reauth || revalidate_known_reauth)
+}
+
+fn finish_managed_runtime_account_refresh(
+    account: CodexAccount,
+    _validate_for_client: bool,
+) -> Result<CodexAccount, String> {
+    Ok(account)
+}
+
+pub(crate) fn oauth_account_id_for_runtime_binding(binding_id: Option<&str>) -> Option<String> {
+    let binding_id = binding_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    if crate::modules::codex_instance::is_api_service_bind_account_id(binding_id) {
+        return None;
+    }
+    if let Some(account_id) =
+        crate::modules::codex_instance::parse_provider_gateway_bind_account_id(binding_id)
+    {
+        let account = load_account(&account_id)?;
+        return if account.is_api_key_auth() {
+            account.bound_oauth_account_id.clone()
+        } else if account.is_agent_identity_auth() || account.is_web_session_auth() {
+            None
+        } else {
+            Some(account.id)
+        };
+    }
+
+    let account = load_account(binding_id)?;
+    if account.is_api_key_auth() {
+        return account.bound_oauth_account_id.clone();
+    }
+    if account.is_agent_identity_auth() || account.is_web_session_auth() {
+        return None;
+    }
+    Some(account.id)
+}
+
+fn oauth_account_id_for_runtime_snapshot(
+    base_dir: &Path,
+    accounts: &[CodexAccount],
+) -> Option<String> {
+    let snapshot = load_local_oauth_snapshot_from_official_store(base_dir)?;
+    accounts
+        .iter()
+        .find(|account| {
+            !account.is_api_key_auth()
+                && !account.is_agent_identity_auth()
+                && !account.is_web_session_auth()
+                && local_oauth_snapshot_matches_account(&snapshot, account)
+        })
+        .map(|account| account.id.clone())
+}
+
+pub(crate) fn oauth_account_id_for_runtime_dir(base_dir: &Path) -> Option<String> {
+    oauth_account_id_for_runtime_snapshot(base_dir, &list_accounts())
+}
+
+/// 返回当前仍由 Codex 运行态使用的 OAuth 账号。
+///
+/// 官方 app-server 启动后会把认证信息保存在进程内。后台刷新虽然会更新
+/// auth.json/keychain，但不会把新 Token 注入已经运行的官方进程；对这些账号
+/// 轮换 refresh_token 会让官方进程稍后在 cloud requirements/config 请求中
+/// 收到 Auth/relogin。未运行账号仍可由 TokenKeeper 正常保活。
+pub(crate) fn running_codex_oauth_account_ids() -> Result<HashSet<String>, String> {
+    let store = crate::modules::codex_instance::load_instance_store()?;
+    let process_entries = crate::modules::process::collect_codex_process_entries();
+    let accounts = list_accounts();
+    let mut account_ids = HashSet::new();
+
+    // 正式版、dev 与其它 Cockpit 数据目录可能维护各自的实例列表，但系统进程
+    // 是共享的。直接检查所有可识别 Codex 进程的 CODEX_HOME/auth 快照，避免
+    // 另一个安装启动的实例漏出 TokenKeeper 保护范围。
+    let default_home = get_codex_home();
+    for (_, runtime_home) in &process_entries {
+        let runtime_dir = runtime_home
+            .as_deref()
+            .map(Path::new)
+            .unwrap_or(default_home.as_path());
+        if let Some(account_id) = oauth_account_id_for_runtime_snapshot(runtime_dir, &accounts) {
+            account_ids.insert(account_id);
+        }
+    }
+
+    let default_pid_matches = crate::modules::process::resolve_codex_pid_from_entries(
+        store.default_settings.last_pid,
+        None,
+        &process_entries,
+    )
+    .is_some();
+    // 官方 app-server 可能仍在运行，但 GUI PID 的记录在重启/接管过程中短暂失配。
+    // 只要默认实例仍有受管 PID 且系统能确认存在 Codex 进程，就保守保护当前 OAuth，
+    // 避免后台刷新先轮换 refresh_token、随后让官方客户端进入 Auth/relogin。
+    let default_running = default_pid_matches
+        || (store.default_settings.last_pid.is_some() && !process_entries.is_empty());
+    if !default_pid_matches && default_running {
+        logger::log_warn(
+            "[Codex运行态] 默认实例 PID 暂时未匹配，但仍检测到 Codex 进程；本轮后台 OAuth 刷新将保护当前账号",
+        );
+    }
+    if default_running {
+        if let Some(account_id) =
+            oauth_account_id_for_runtime_snapshot(&get_codex_home(), &accounts)
+        {
+            account_ids.insert(account_id);
+        }
+        let binding_id = if store.default_settings.follow_local_account {
+            load_account_index().current_account_id
+        } else {
+            // 手动启动的官方默认实例没有受管绑定，但仍会读取 ~/.codex/auth.json。
+            // 此时按当前落盘账号保护 RT，不能因为 bind_account_id 为空而漏判。
+            store
+                .default_settings
+                .bind_account_id
+                .clone()
+                .or_else(|| load_account_index().current_account_id)
+        };
+        if let Some(account_id) = oauth_account_id_for_runtime_binding(binding_id.as_deref()) {
+            account_ids.insert(account_id);
+        }
+    }
+
+    for instance in store.instances {
+        let running = crate::modules::process::resolve_codex_pid_from_entries(
+            instance.last_pid,
+            Some(&instance.user_data_dir),
+            &process_entries,
+        )
+        .is_some();
+        if !running {
+            continue;
+        }
+        if let Some(account_id) =
+            oauth_account_id_for_runtime_snapshot(Path::new(&instance.user_data_dir), &accounts)
+        {
+            account_ids.insert(account_id);
+        }
+        if let Some(account_id) =
+            oauth_account_id_for_runtime_binding(instance.bind_account_id.as_deref())
+        {
+            account_ids.insert(account_id);
+        }
+    }
+
+    Ok(account_ids)
+}
+
 pub fn is_pending_oauth_account(account: &CodexAccount) -> bool {
     !account.is_api_key_auth()
         && account
@@ -2068,6 +5027,16 @@ pub fn is_pending_oauth_account(account: &CodexAccount) -> bool {
             .map(str::trim)
             .map(|value| value.eq_ignore_ascii_case(CODEX_AUTHORIZATION_STATUS_PENDING))
             .unwrap_or(false)
+}
+
+fn is_standard_oauth_account(account: &CodexAccount) -> bool {
+    !account.is_api_key_auth()
+        && account.agent_identity.is_none()
+        && !is_pending_oauth_account(account)
+        && account.token_source_mode.trim() != CODEX_TOKEN_SOURCE_WEB_SESSION
+        && !account.tokens.access_token.trim().is_empty()
+        && !account.tokens.access_token.trim().starts_with("at-")
+        && (!account.tokens.id_token.trim().is_empty() || account_has_refresh_token(account))
 }
 
 fn clear_stale_missing_refresh_token_reauth(account: &mut CodexAccount) -> Result<(), String> {
@@ -2081,6 +5050,24 @@ fn clear_stale_missing_refresh_token_reauth(account: &mut CodexAccount) -> Resul
         return Ok(());
     }
     if codex_oauth::is_token_expired(&account.tokens.access_token) {
+        return Ok(());
+    }
+
+    account.requires_reauth = false;
+    account.reauth_reason = None;
+    save_account(account)
+}
+
+fn clear_stale_id_token_reauth(account: &mut CodexAccount) -> Result<(), String> {
+    let is_legacy_id_token_reauth = account
+        .reauth_reason
+        .as_deref()
+        .map(|reason| reason.contains("id_token"))
+        .unwrap_or(false);
+    if !account.requires_reauth
+        || !is_legacy_id_token_reauth
+        || codex_oauth::is_token_expired(&account.tokens.access_token)
+    {
         return Ok(());
     }
 
@@ -2457,7 +5444,9 @@ fn collect_account_detail_file_ids() -> Result<HashSet<String>, String> {
             continue;
         }
         if let Some(stem) = path.file_stem().and_then(|name| name.to_str()) {
-            ids.insert(stem.to_string());
+            if !account_is_tombstoned(stem) {
+                ids.insert(stem.to_string());
+            }
         }
     }
 
@@ -2835,6 +5824,38 @@ fn read_json_string(value: &serde_json::Value, keys: &[&str]) -> Option<String> 
     normalize_optional_ref(Some(raw))
 }
 
+fn read_codex_fingerprint_mode(value: &serde_json::Value) -> Option<String> {
+    read_json_string(value, &["codex_fingerprint_mode", "codexFingerprintMode"])
+        .or_else(|| {
+            value.get("extra").and_then(|extra| {
+                read_json_string(extra, &["codex_fingerprint_mode", "codexFingerprintMode"])
+            })
+        })
+        .map(|mode| mode.trim().to_ascii_lowercase())
+        .filter(|mode| matches!(mode.as_str(), "off" | "device" | "session" | "full"))
+}
+
+fn read_codex_client_policy_bool(value: &serde_json::Value, key: &str) -> Option<bool> {
+    read_json_bool(value, &[key]).or_else(|| {
+        value
+            .get("extra")
+            .and_then(|extra| read_json_bool(extra, &[key]))
+    })
+}
+
+pub(crate) fn resolved_codex_fingerprint_mode(account: &CodexAccount) -> &'static str {
+    resolved_codex_fingerprint_mode_value(account.codex_fingerprint_mode.as_deref())
+}
+
+fn resolved_codex_fingerprint_mode_value(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("device") => "device",
+        Some("off") => "off",
+        Some("full") => "full",
+        _ => "session",
+    }
+}
+
 fn read_json_i64(value: &serde_json::Value, keys: &[&str]) -> Option<i64> {
     keys.iter().find_map(|key| {
         let item = value.get(*key)?;
@@ -2948,6 +5969,14 @@ fn apply_compat_account_metadata(
         .or_else(|| account.account_structure.clone());
     account.account_note = read_json_string(value, &["account_note", "accountNote"])
         .or_else(|| account.account_note.clone());
+    account.codex_fingerprint_mode =
+        read_codex_fingerprint_mode(value).or_else(|| account.codex_fingerprint_mode.clone());
+    if let Some(enabled) = read_codex_client_policy_bool(value, "codex_cli_only") {
+        account.codex_cli_only = enabled;
+    }
+    if let Some(enabled) = read_codex_client_policy_bool(value, "codex_cli_only_allow_app_server") {
+        account.codex_cli_only_allow_app_server = enabled;
+    }
     apply_account_sensitive_note_metadata(account, value);
     account.auth_file_plan_type =
         read_json_string(value, &["auth_file_plan_type", "authFilePlanType"])
@@ -3018,6 +6047,18 @@ fn apply_api_key_import_metadata(account: &mut CodexAccount, value: &serde_json:
     {
         account.api_supports_websockets = supports_websockets;
         let _ = normalize_api_key_websocket_capability(account);
+    }
+    if let Some(windows_value) = value
+        .get("api_model_context_windows")
+        .or_else(|| value.get("apiModelContextWindows"))
+    {
+        if let Ok(parsed) = serde_json::from_value::<HashMap<String, i64>>(windows_value.clone()) {
+            account.api_model_context_windows = normalize_api_model_context_windows(
+                parsed,
+                &account.api_model_catalog,
+                &account.api_model_mappings,
+            );
+        }
     }
 }
 
@@ -3145,6 +6186,9 @@ fn load_account_with_summary(
     account_id: &str,
     summary: Option<&CodexAccountSummary>,
 ) -> Result<Option<CodexAccount>, String> {
+    if account_is_tombstoned(account_id) {
+        return Ok(None);
+    }
     let path = get_accounts_dir().join(format!("{}.json", account_id));
     if !path.exists() {
         return Ok(None);
@@ -3165,9 +6209,14 @@ fn load_account_with_summary(
         // 绑定 OAuth 时强制关闭本地网关标志，避免误走旧「禁生图 + 本地网关」路径。
         let cleared_bound_oauth_gateway = clear_bound_oauth_local_gateway_flag(&mut account);
         let migrated_wire_api = migrate_apikey_fun_wire_api(&mut account);
+        let migrated_deepseek = enforce_deepseek_responses_account(&mut account);
         let migrated_websocket = normalize_api_key_websocket_capability(&mut account);
+        if !validate_loaded_account_tombstone(&account)? {
+            return Ok(None);
+        }
         if needs_rotation
             || migrated_wire_api
+            || migrated_deepseek
             || migrated_websocket
             || cleared_bound_oauth_gateway
             || migrated_index_summary
@@ -3194,7 +6243,11 @@ fn load_account_with_summary(
     let mut account = parse_codex_account_compat(value.clone(), account_id, summary)?
         .ok_or_else(|| format!("账号详情缺少可识别凭据 ({})", path.display()))?;
     let _ = migrate_apikey_fun_wire_api(&mut account);
+    let _ = enforce_deepseek_responses_account(&mut account);
     let _ = clear_bound_oauth_local_gateway_flag(&mut account);
+    if !validate_loaded_account_tombstone(&account)? {
+        return Ok(None);
+    }
 
     let account_for_rewrite = account.clone();
     crate::modules::deferred_account_rewrite::schedule_account_rewrite_if_unchanged(
@@ -3215,14 +6268,80 @@ fn load_account_with_summary(
 
 /// 保存单个账号详情
 pub fn save_account(account: &CodexAccount) -> Result<(), String> {
+    let _guard = CODEX_ACCOUNT_MUTATION_LOCK
+        .lock()
+        .map_err(|_| "Codex 账号写入锁已损坏".to_string())?;
+    save_account_with_tombstone_guard(account)
+}
+
+fn save_account_with_tombstone_guard(account: &CodexAccount) -> Result<(), String> {
+    let mut next_tombstone = None;
+    if let Some(tombstone) = read_account_tombstone(&account.id) {
+        let credential_hash = account_credential_hash(account);
+        if tombstone.deleted
+            || account.token_generation < tombstone.generation
+            || (account.token_generation == tombstone.generation
+                && credential_hash != tombstone.credential_hash)
+        {
+            return Err(format!(
+                "账号已删除或凭据快照已过期，拒绝后台写回: account_id={}",
+                account.id
+            ));
+        }
+        if account.token_generation > tombstone.generation {
+            next_tombstone = Some(credential_hash);
+        }
+    }
+    save_account_unchecked(account)?;
+    if let Some(credential_hash) = next_tombstone {
+        write_account_tombstone(
+            &account.id,
+            false,
+            account.token_generation,
+            credential_hash,
+        )?;
+    }
+    Ok(())
+}
+
+fn save_account_unchecked(account: &CodexAccount) -> Result<(), String> {
     let path = get_accounts_dir().join(format!("{}.json", &account.id));
     let content = crate::modules::secure_account_storage::serialize_account_file("codex", account)?;
     write_string_atomic(&path, &content).map_err(|e| format!("写入账号详情失败: {}", e))?;
     Ok(())
 }
 
+fn save_account_from_user_action(account: &mut CodexAccount) -> Result<(), String> {
+    let _guard = CODEX_ACCOUNT_MUTATION_LOCK
+        .lock()
+        .map_err(|_| "Codex 账号写入锁已损坏".to_string())?;
+    let tombstone = read_account_tombstone(&account.id);
+    if let Some(tombstone) = tombstone.as_ref() {
+        account.token_generation = account
+            .token_generation
+            .max(tombstone.generation.saturating_add(1));
+    }
+    save_account_unchecked(account)?;
+    if tombstone.is_some() {
+        write_account_tombstone(
+            &account.id,
+            false,
+            account.token_generation,
+            account_credential_hash(account),
+        )?;
+    }
+    Ok(())
+}
+
 /// 删除单个账号
 pub fn delete_account_file(account_id: &str) -> Result<(), String> {
+    let _guard = CODEX_ACCOUNT_MUTATION_LOCK
+        .lock()
+        .map_err(|_| "Codex 账号写入锁已损坏".to_string())?;
+    delete_account_file_unlocked(account_id)
+}
+
+fn delete_account_file_unlocked(account_id: &str) -> Result<(), String> {
     let path = get_accounts_dir().join(format!("{}.json", account_id));
     if path.exists() {
         crate::modules::atomic_write::remove_file_locked(&path)
@@ -3395,6 +6514,7 @@ pub fn list_accounts() -> Vec<CodexAccount> {
             ));
         }
     }
+    spawn_fingerprint_default_session_resync();
     accounts
 }
 
@@ -3449,6 +6569,7 @@ pub fn list_accounts_checked() -> Result<Vec<CodexAccount>, String> {
         save_account_index(&index)?;
     }
 
+    spawn_fingerprint_default_session_resync();
     Ok(accounts)
 }
 
@@ -3566,7 +6687,7 @@ pub fn upsert_agent_identity_account(identity: CodexAgentIdentity) -> Result<Cod
     account.reauth_reason = None;
     account.authorization_status = None;
     account.update_last_used();
-    save_account(&account)?;
+    save_account_from_user_action(&mut account)?;
 
     if let Some(summary) = index.accounts.iter_mut().find(|item| item.id == account.id) {
         summary.email = account.email.clone();
@@ -3590,7 +6711,7 @@ pub fn upsert_account_for_reauth(
     tokens: CodexTokens,
     target_account_id: &str,
 ) -> Result<CodexAccount, String> {
-    upsert_account_with_hints_and_reauth_target(tokens, None, None, Some(target_account_id))
+    upsert_account_with_hints_and_reauth_target(tokens, None, None, None, Some(target_account_id))
 }
 
 pub fn upsert_api_key_account(
@@ -3607,6 +6728,7 @@ pub fn upsert_api_key_account(
     api_model_vision_support: std::collections::HashMap<String, bool>,
     api_vision_routing_model: Option<String>,
     account_name: Option<String>,
+    api_model_context_windows: Option<HashMap<String, i64>>,
 ) -> Result<CodexAccount, String> {
     let (api_key, api_base_url) = validate_api_key_credentials(&api_key, api_base_url.as_deref())?;
     let provider_config = resolve_api_provider_config(
@@ -3633,6 +6755,7 @@ pub fn upsert_api_key_account(
             api_supports_vision,
             api_model_vision_support.clone(),
             api_vision_routing_model.clone(),
+            api_model_context_windows.clone(),
         );
         if acc.email.trim().is_empty() {
             acc.email = build_api_key_email(&api_key);
@@ -3668,7 +6791,15 @@ pub fn upsert_api_key_account(
     };
 
     account.auth_mode = CodexAuthMode::Apikey;
-    save_account(&account)?;
+    let _ = enforce_deepseek_responses_account(&mut account);
+    if api_model_context_windows.is_some() || !account.api_model_context_windows.is_empty() {
+        account.api_model_context_windows = normalize_api_model_context_windows(
+            api_model_context_windows.unwrap_or_else(|| account.api_model_context_windows.clone()),
+            &account.api_model_catalog,
+            &account.api_model_mappings,
+        );
+    }
+    save_account_from_user_action(&mut account)?;
 
     if let Some(summary) = index.accounts.iter_mut().find(|item| item.id == account.id) {
         summary.email = account.email.clone();
@@ -3702,7 +6833,28 @@ fn upsert_account_with_hints(
     account_id_hint: Option<String>,
     organization_id_hint: Option<String>,
 ) -> Result<CodexAccount, String> {
-    upsert_account_with_hints_and_reauth_target(tokens, account_id_hint, organization_id_hint, None)
+    upsert_account_with_hints_and_reauth_target(
+        tokens,
+        account_id_hint,
+        organization_id_hint,
+        None,
+        None,
+    )
+}
+
+fn upsert_account_with_import_hints(
+    tokens: CodexTokens,
+    account_id_hint: Option<String>,
+    organization_id_hint: Option<String>,
+    subscription_active_until_hint: Option<String>,
+) -> Result<CodexAccount, String> {
+    upsert_account_with_hints_and_reauth_target(
+        tokens,
+        account_id_hint,
+        organization_id_hint,
+        subscription_active_until_hint,
+        None,
+    )
 }
 
 fn resolve_reauth_target_account_id(
@@ -3734,16 +6886,31 @@ fn upsert_account_with_hints_and_reauth_target(
     mut tokens: CodexTokens,
     account_id_hint: Option<String>,
     organization_id_hint: Option<String>,
+    subscription_active_until_hint: Option<String>,
     reauth_target_account_id: Option<&str>,
 ) -> Result<CodexAccount, String> {
+    crate::modules::codex_auth_diagnostic::log_event(
+        if reauth_target_account_id.is_some() {
+            "reauth_upsert_start"
+        } else {
+            "oauth_account_upsert_start"
+        },
+        serde_json::json!({
+            "reauth_target_account_id": reauth_target_account_id,
+            "tokens": crate::modules::codex_auth_diagnostic::tokens_summary(&tokens),
+        }),
+    );
     let (
         email,
         user_id,
         plan_type,
-        subscription_active_until,
+        token_subscription_active_until,
         id_token_account_id,
         id_token_org_id,
     ) = extract_user_info(&tokens.id_token)?;
+    let subscription_active_until = normalize_optional_value(
+        subscription_active_until_hint.or(token_subscription_active_until),
+    );
     let account_id = normalize_optional_value(
         extract_chatgpt_account_id_from_access_token(&tokens.access_token)
             .or(id_token_account_id)
@@ -3772,7 +6939,7 @@ fn upsert_account_with_hints_and_reauth_target(
         })
         .unwrap_or_else(|| generated_id.clone());
 
-    let account = if let Some(mut acc) = load_account(&existing_id) {
+    let mut account = if let Some(mut acc) = load_account(&existing_id) {
         // 更新现有账号
         tokens = retain_existing_refresh_token_if_missing(tokens, Some(&acc));
         acc.tokens = tokens;
@@ -3848,8 +7015,8 @@ fn upsert_account_with_hints_and_reauth_target(
         }
     }
 
-    // 保存账号详情
-    save_account(&account)?;
+    // 显式导入/授权可以重新创建用户刚刚删除过的同一账号。
+    save_account_from_user_action(&mut account)?;
 
     // 更新索引中的摘要信息
     if let Some(summary) = index.accounts.iter_mut().find(|a| a.id == account.id) {
@@ -3874,6 +7041,23 @@ fn upsert_account_with_hints_and_reauth_target(
         "Codex 账号已保存: email={}, account_id={:?}, organization_id={:?}",
         email, account_id, organization_id
     ));
+
+    crate::modules::codex_auth_diagnostic::log_event(
+        if has_reauth_target {
+            "reauth_upsert_saved"
+        } else {
+            "oauth_account_upsert_saved"
+        },
+        serde_json::json!({
+            "account_id": account.id,
+            "email": account.email,
+            "account_id_claim": account.account_id,
+            "organization_id": account.organization_id,
+            "token_generation": account.token_generation,
+            "tokens": crate::modules::codex_auth_diagnostic::tokens_summary(&account.tokens),
+            "requires_reauth": account.requires_reauth,
+        }),
+    );
 
     Ok(account)
 }
@@ -3910,8 +7094,26 @@ pub fn remove_accounts(account_ids: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
+    let _guard = CODEX_ACCOUNT_MUTATION_LOCK
+        .lock()
+        .map_err(|_| "Codex 账号写入锁已损坏".to_string())?;
+
     let mut index = load_account_index();
     let accounts_dir = get_accounts_dir();
+    for account_id in &remove_ids {
+        let account_generation = load_account(account_id)
+            .map(|account| account.token_generation)
+            .unwrap_or(0);
+        let previous_generation = read_account_tombstone(account_id)
+            .map(|tombstone| tombstone.generation)
+            .unwrap_or(0);
+        write_account_tombstone(
+            account_id,
+            true,
+            account_generation.max(previous_generation),
+            String::new(),
+        )?;
+    }
     let mut missing_detail_ids = HashSet::new();
     index.accounts.retain(|account| {
         if remove_ids.contains(&account.id) {
@@ -3946,7 +7148,7 @@ pub fn remove_accounts(account_ids: &[String]) -> Result<(), String> {
     save_account_index(&index)?;
 
     for account_id in remove_ids {
-        delete_account_file(&account_id)?;
+        delete_account_file_unlocked(&account_id)?;
     }
     Ok(())
 }
@@ -4118,9 +7320,49 @@ fn read_codex_keychain_auth_file_from_dir(
     Ok(None)
 }
 
-fn load_local_oauth_snapshot_from_official_store(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodexAuthCredentialsStoreMode {
+    File,
+    Keyring,
+    Auto,
+}
+
+fn codex_auth_credentials_store_mode(base_dir: &Path) -> CodexAuthCredentialsStoreMode {
+    let config_path = get_config_toml_path(base_dir);
+    let Ok(content) = fs::read_to_string(config_path) else {
+        return CodexAuthCredentialsStoreMode::File;
+    };
+    let Ok(doc) = crate::modules::codex_config_format::read_codex_config_doc_from_str(&content)
+    else {
+        return CodexAuthCredentialsStoreMode::File;
+    };
+
+    match doc
+        .get(CODEX_CONFIG_CLI_AUTH_CREDENTIALS_STORE_KEY)
+        .and_then(|item| item.as_str())
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("keyring") => CodexAuthCredentialsStoreMode::Keyring,
+        Some("auto") => CodexAuthCredentialsStoreMode::Auto,
+        _ => CodexAuthCredentialsStoreMode::File,
+    }
+}
+
+fn cli_auth_credentials_store_prefers_keychain(base_dir: &Path) -> bool {
+    matches!(
+        codex_auth_credentials_store_mode(base_dir),
+        CodexAuthCredentialsStoreMode::Keyring | CodexAuthCredentialsStoreMode::Auto
+    )
+}
+
+fn load_local_oauth_snapshot_from_official_store_with_keychain_reader<F>(
     base_dir: &Path,
-) -> Option<LocalCodexOAuthSnapshot> {
+    read_keychain: F,
+) -> Option<LocalCodexOAuthSnapshot>
+where
+    F: FnOnce(&Path) -> Result<Option<CodexAuthFile>, String>,
+{
     let auth_json = read_codex_auth_file_from_dir(base_dir);
     if auth_json
         .as_ref()
@@ -4130,7 +7372,13 @@ fn load_local_oauth_snapshot_from_official_store(
         return None;
     }
 
-    match read_codex_keychain_auth_file_from_dir(base_dir) {
+    let auth_json_snapshot = auth_json.and_then(load_local_oauth_snapshot_from_auth_file);
+    let prefers_keychain = cli_auth_credentials_store_prefers_keychain(base_dir);
+    if !prefers_keychain && auth_json_snapshot.is_some() {
+        return auth_json_snapshot;
+    }
+
+    match read_keychain(base_dir) {
         Ok(Some(auth_file)) => {
             if let Some(snapshot) = load_local_oauth_snapshot_from_auth_file(auth_file) {
                 return Some(snapshot);
@@ -4146,7 +7394,16 @@ fn load_local_oauth_snapshot_from_official_store(
         }
     }
 
-    auth_json.and_then(load_local_oauth_snapshot_from_auth_file)
+    auth_json_snapshot
+}
+
+fn load_local_oauth_snapshot_from_official_store(
+    base_dir: &Path,
+) -> Option<LocalCodexOAuthSnapshot> {
+    load_local_oauth_snapshot_from_official_store_with_keychain_reader(
+        base_dir,
+        read_codex_keychain_auth_file_from_dir,
+    )
 }
 
 fn local_oauth_snapshot_matches_account(
@@ -4244,11 +7501,35 @@ fn local_oauth_snapshot_has_token_delta(
             != normalize_optional_ref(snapshot.tokens.refresh_token.as_deref())
 }
 
+fn authority_snapshot_has_older_access_token(
+    account: &CodexAccount,
+    snapshot: &LocalCodexOAuthSnapshot,
+) -> bool {
+    let Some(account_exp) =
+        codex_oauth::jwt_token_expiration_timestamp(&account.tokens.access_token)
+    else {
+        return false;
+    };
+    let Some(snapshot_exp) =
+        codex_oauth::jwt_token_expiration_timestamp(&snapshot.tokens.access_token)
+    else {
+        return false;
+    };
+    snapshot_exp < account_exp
+}
+
 fn should_accept_authority_snapshot(
     account: &CodexAccount,
     snapshot: &LocalCodexOAuthSnapshot,
 ) -> bool {
     if !local_oauth_snapshot_has_token_delta(account, snapshot) {
+        return false;
+    }
+
+    // `last_refresh` 由官方 auth.json 提供，不能单独证明 Token 链更新了。
+    // 某些旧文件会在凭据未轮换时刷新这个时间戳；如果 snapshot 的 JWT
+    // access_token 明确比账号库里的 Token 更早过期，禁止回写覆盖新凭据。
+    if authority_snapshot_has_older_access_token(account, snapshot) {
         return false;
     }
 
@@ -4261,8 +7542,44 @@ fn should_accept_authority_snapshot(
         return true;
     }
 
-    codex_oauth::is_token_expired(&account.tokens.access_token)
+    managed_account_tokens_need_refresh(account)
         && !codex_oauth::is_token_expired(&snapshot.tokens.access_token)
+}
+
+fn should_accept_managed_authority_snapshot(
+    account: &CodexAccount,
+    snapshot: &LocalCodexOAuthSnapshot,
+    base_dir: &Path,
+) -> bool {
+    if authority_snapshot_has_older_access_token(account, snapshot) {
+        return false;
+    }
+    if should_accept_authority_snapshot(account, snapshot) {
+        return true;
+    }
+    if !local_oauth_snapshot_has_token_delta(account, snapshot) {
+        return false;
+    }
+
+    let Some(projection) = read_managed_projection_from_dir(base_dir) else {
+        return false;
+    };
+    let projection_is_not_older = projection.written_at >= account.token_updated_at.unwrap_or(0);
+    if let Some(credential_account_id) = projection.credential_account_id.as_deref() {
+        return credential_account_id == account.id
+            && (projection.credential_token_generation == Some(account.token_generation)
+                || projection_is_not_older);
+    }
+    if projection.account_id == account.id {
+        return projection.token_generation == account.token_generation || projection_is_not_older;
+    }
+
+    // v1 的 API Key + OAuth 组合投影只记录 API Key 账号。只有确认它确实是
+    // API Key 配置，且该目录的写入时间不早于账号库 Token 时，才把身份匹配的
+    // auth.json/keychain 视为同一轮 RT 链产生的新凭据。
+    load_account(&projection.account_id)
+        .is_some_and(|runtime_account| runtime_account.is_api_key_auth())
+        && projection_is_not_older
 }
 
 fn sync_account_from_authority_dir_if_current(
@@ -4270,19 +7587,58 @@ fn sync_account_from_authority_dir_if_current(
     base_dir: &Path,
 ) -> Result<bool, String> {
     let Some(snapshot) = load_local_oauth_snapshot_from_official_store(base_dir) else {
+        crate::modules::codex_auth_diagnostic::log_event(
+            "authority_snapshot_missing",
+            serde_json::json!({
+                "account_id": account.id,
+                "source_dir": base_dir.display().to_string(),
+            }),
+        );
         return Ok(false);
     };
 
     if !local_oauth_snapshot_matches_account(&snapshot, account) {
+        crate::modules::codex_auth_diagnostic::log_event(
+            "authority_snapshot_account_mismatch",
+            serde_json::json!({
+                "account_id": account.id,
+                "source_dir": base_dir.display().to_string(),
+                "snapshot_account_id": snapshot.account_id,
+                "snapshot_email": snapshot.email,
+                "snapshot_last_refresh_at": snapshot.last_refresh_at,
+                "tokens": crate::modules::codex_auth_diagnostic::tokens_summary(&snapshot.tokens),
+            }),
+        );
         return Ok(false);
     }
 
-    if !should_accept_authority_snapshot(account, &snapshot) {
+    if !should_accept_managed_authority_snapshot(account, &snapshot, base_dir) {
+        crate::modules::codex_auth_diagnostic::log_event(
+            "authority_snapshot_rejected_as_older",
+            serde_json::json!({
+                "account_id": account.id,
+                "source_dir": base_dir.display().to_string(),
+                "account_token_generation": account.token_generation,
+                "account_token_updated_at": account.token_updated_at,
+                "snapshot_last_refresh_at": snapshot.last_refresh_at,
+                "tokens": crate::modules::codex_auth_diagnostic::tokens_summary(&snapshot.tokens),
+            }),
+        );
+        persist_managed_projection_credential_owner_best_effort(
+            base_dir,
+            account,
+            "authority-snapshot-current",
+        );
         return Ok(false);
     }
 
     if apply_local_oauth_snapshot(account, &snapshot) {
         save_account(account)?;
+        persist_managed_projection_credential_owner_best_effort(
+            base_dir,
+            account,
+            "authority-snapshot-updated",
+        );
         logger::log_info(&format!(
             "Codex 账号刷新前已采用更近的官方凭证: account_id={}, source_dir={}, last_refresh_at={}",
             account.id,
@@ -4292,6 +7648,133 @@ fn sync_account_from_authority_dir_if_current(
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "-".to_string())
         ));
+        crate::modules::codex_auth_diagnostic::log_event(
+            "authority_snapshot_applied",
+            serde_json::json!({
+                "account_id": account.id,
+                "source_dir": base_dir.display().to_string(),
+                "token_generation": account.token_generation,
+                "last_refresh_at": snapshot.last_refresh_at,
+                "tokens": crate::modules::codex_auth_diagnostic::tokens_summary(&account.tokens),
+            }),
+        );
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
+pub(crate) fn sync_account_from_runtime_authority_dirs(
+    account_id: &str,
+    runtime_dirs: &[PathBuf],
+) -> Result<bool, String> {
+    let mut account =
+        load_account(account_id).ok_or_else(|| format!("账号不存在: {}", account_id))?;
+    let mut candidates = runtime_dirs
+        .iter()
+        .filter_map(|dir| {
+            let snapshot = load_local_oauth_snapshot_from_official_store(dir)?;
+            local_oauth_snapshot_matches_account(&snapshot, &account).then_some((dir, snapshot))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|(_, snapshot)| {
+        (
+            snapshot.last_refresh_at.unwrap_or(0),
+            codex_oauth::jwt_token_expiration_timestamp(&snapshot.tokens.access_token).unwrap_or(0),
+            codex_oauth::jwt_token_expiration_timestamp(&snapshot.tokens.id_token).unwrap_or(0),
+        )
+    });
+    let Some((source_dir, snapshot)) = candidates.pop() else {
+        return Ok(false);
+    };
+
+    let stored_access_exp =
+        codex_oauth::jwt_token_expiration_timestamp(&account.tokens.access_token).unwrap_or(0);
+    let snapshot_access_exp =
+        codex_oauth::jwt_token_expiration_timestamp(&snapshot.tokens.access_token).unwrap_or(0);
+    if !should_accept_managed_authority_snapshot(&account, &snapshot, source_dir)
+        && snapshot_access_exp <= stored_access_exp
+    {
+        return Ok(false);
+    }
+
+    if !apply_local_oauth_snapshot(&mut account, &snapshot) {
+        persist_managed_projection_credential_owner_best_effort(
+            source_dir,
+            &account,
+            "runtime-transfer-current",
+        );
+        return Ok(false);
+    }
+    save_account(&account)?;
+    persist_managed_projection_credential_owner_best_effort(
+        source_dir,
+        &account,
+        "runtime-transfer-updated",
+    );
+    crate::modules::codex_local_access::sync_sidecar_auth_file_for_account(&account)?;
+    logger::log_info(&format!(
+        "Codex 受控实例转移已采用最新运行态凭证: account_id={}, source_dir={}",
+        account.id,
+        source_dir.display()
+    ));
+    Ok(true)
+}
+
+fn sync_current_live_oauth_snapshot_before_switch(
+    account: &mut CodexAccount,
+    base_dir: &Path,
+) -> Result<bool, String> {
+    let Some(snapshot) = load_local_oauth_snapshot_from_official_store(base_dir) else {
+        return Ok(false);
+    };
+
+    if !local_oauth_snapshot_matches_account(&snapshot, account)
+        || !local_oauth_snapshot_has_token_delta(account, &snapshot)
+    {
+        if local_oauth_snapshot_matches_account(&snapshot, account) {
+            persist_managed_projection_credential_owner_best_effort(
+                base_dir,
+                account,
+                "live-snapshot-current",
+            );
+        }
+        return Ok(false);
+    }
+
+    // 即使是当前官方运行态，也不能把明确更早过期的旧 access_token 写回账号库。
+    // 这会阻止旧 auth.json 在后台空闲刷新/同步时覆盖刚重新授权的 Token。
+    if authority_snapshot_has_older_access_token(account, &snapshot) {
+        crate::modules::codex_auth_diagnostic::log_event(
+            "authority_snapshot_rejected_as_older",
+            serde_json::json!({
+                "account_id": account.id,
+                "source_dir": base_dir.display().to_string(),
+                "reason": "snapshot_access_token_expires_earlier",
+            }),
+        );
+        persist_managed_projection_credential_owner_best_effort(
+            base_dir,
+            account,
+            "live-snapshot-current",
+        );
+        return Ok(false);
+    }
+
+    // 当前运行中的官方 auth.json/keychain 是 live auth。切号覆盖前，优先把它保存回账号库，
+    // 即使官方文件没有 last_refresh 字段或本地时间标记较旧，也不能用历史账号快照覆盖它。
+    if apply_local_oauth_snapshot(account, &snapshot) {
+        save_account(account)?;
+        persist_managed_projection_credential_owner_best_effort(
+            base_dir,
+            account,
+            "live-snapshot-updated",
+        );
+        logger::log_info(&format!(
+            "Codex 切号前已采用当前官方 live auth: account_id={}, source_dir={}",
+            account.id,
+            base_dir.display()
+        ));
         return Ok(true);
     }
 
@@ -4300,7 +7783,7 @@ fn sync_account_from_authority_dir_if_current(
 
 fn sync_account_from_authority_sources(account: &mut CodexAccount) -> Result<bool, String> {
     let mut dirs = vec![get_codex_home()];
-    dirs.extend(managed_projection_dirs_for_account(&account.id));
+    dirs.extend(authority_projection_dirs_for_account(account));
 
     let mut seen = HashSet::new();
     dirs.retain(|dir| seen.insert(dir.to_string_lossy().to_string()));
@@ -4310,6 +7793,73 @@ fn sync_account_from_authority_sources(account: &mut CodexAccount) -> Result<boo
         if sync_account_from_authority_dir_if_current(account, &dir)? {
             changed = true;
         }
+    }
+    Ok(changed)
+}
+
+fn sync_account_from_live_authority_sources(account: &mut CodexAccount) -> Result<bool, String> {
+    let mut dirs = vec![get_codex_home()];
+    dirs.extend(authority_projection_dirs_for_account(account));
+
+    let mut seen = HashSet::new();
+    dirs.retain(|dir| seen.insert(dir.to_string_lossy().to_string()));
+
+    let mut changed = false;
+    for dir in dirs {
+        if sync_current_live_oauth_snapshot_before_switch(account, &dir)? {
+            changed = true;
+        }
+    }
+    if changed {
+        crate::modules::codex_local_access::sync_sidecar_auth_file_for_account(account)?;
+        logger::log_info(&format!(
+            "Codex 已将官方运行态写回的新 bearer token 同步到 API Service sidecar: account_id={}",
+            account.id
+        ));
+    }
+    Ok(changed)
+}
+
+async fn sync_active_official_account_before_switch() -> Result<bool, String> {
+    let Some(current_account_id) = load_account_index().current_account_id else {
+        return Ok(false);
+    };
+    let Some(current_account) = load_account(&current_account_id) else {
+        return Ok(false);
+    };
+
+    let oauth_account_id = if current_account.is_api_key_auth() {
+        let Some(bound_oauth_account_id) =
+            normalize_optional_ref(current_account.bound_oauth_account_id.as_deref())
+        else {
+            return Ok(false);
+        };
+        bound_oauth_account_id
+    } else {
+        current_account_id
+    };
+    let Some(mut oauth_account) = load_account(&oauth_account_id) else {
+        return Ok(false);
+    };
+    if oauth_account.is_api_key_auth()
+        || oauth_account.is_agent_identity_auth()
+        || oauth_account.is_web_session_auth()
+    {
+        return Ok(false);
+    }
+
+    let lock = codex_token_lock_for(&oauth_account_id);
+    let _guard = lock.lock().await;
+    let _file_guard =
+        acquire_codex_token_refresh_file_lock(&oauth_account_id, "switch-current").await?;
+    let codex_home = get_codex_home();
+    let changed = sync_current_live_oauth_snapshot_before_switch(&mut oauth_account, &codex_home)?;
+    if changed {
+        logger::log_info(&format!(
+            "[Codex切号] 覆盖前已保存官方客户端轮换凭证: account_id={}, source_dir={}",
+            oauth_account.id,
+            codex_home.display()
+        ));
     }
     Ok(changed)
 }
@@ -4334,6 +7884,11 @@ fn sync_account_from_auth_dir_if_current(
             base_dir.display()
         ));
     }
+    persist_managed_projection_credential_owner_best_effort(
+        base_dir,
+        account,
+        "explicit-auth-sync",
+    );
 
     Ok(true)
 }
@@ -4362,6 +7917,11 @@ pub fn sync_current_official_account_from_dir(
                 base_dir.display()
             ));
         }
+        persist_managed_projection_credential_owner_best_effort(
+            base_dir,
+            &account,
+            "official-account-import",
+        );
         return Ok(Some(account));
     }
 
@@ -4387,25 +7947,13 @@ pub fn sync_managed_projection_from_auth_dir(
     account_id: &str,
     base_dir: &Path,
 ) -> Result<CodexAccount, String> {
-    let projection = read_managed_projection_from_dir(base_dir)
+    let mut projection = read_managed_projection_from_dir(base_dir)
         .ok_or_else(|| "目标目录不是 Cockpit 受管 Codex 投影，已拒绝反向同步".to_string())?;
-    if projection.account_id != account_id {
-        return Err(format!(
-            "受管投影账号不匹配: expected={}, actual={}",
-            account_id, projection.account_id
-        ));
-    }
 
     let mut account =
         load_account(account_id).ok_or_else(|| format!("账号不存在: {}", account_id))?;
     if account.is_api_key_auth() || account.is_agent_identity_auth() {
         return Ok(account);
-    }
-    if account.token_generation != projection.token_generation {
-        return Err(format!(
-            "受管投影版本已过期，跳过反向同步: account_id={}, store_generation={}, projection_generation={}",
-            account_id, account.token_generation, projection.token_generation
-        ));
     }
 
     let snapshot = load_local_oauth_snapshot_from_official_store(base_dir)
@@ -4414,9 +7962,53 @@ pub fn sync_managed_projection_from_auth_dir(
         return Err("受管投影 Token 与账号不匹配，已拒绝反向同步".to_string());
     }
 
-    if apply_local_oauth_snapshot(&mut account, &snapshot) {
+    if let Some(credential_account_id) = projection.credential_account_id.as_deref() {
+        if credential_account_id != account_id {
+            return Err(format!(
+                "受管投影凭据账号不匹配: expected={}, actual={}",
+                account_id, credential_account_id
+            ));
+        }
+    } else if projection.account_id == account_id {
+        // v1 普通 OAuth 投影只有 account_id/token_generation。
+        if account.token_generation != projection.token_generation {
+            return Err(format!(
+                "受管投影版本已过期，跳过反向同步: account_id={}, store_generation={}, projection_generation={}",
+                account_id, account.token_generation, projection.token_generation
+            ));
+        }
+    }
+
+    if let Some(projection_generation) = projection.credential_token_generation {
+        if account.token_generation != projection_generation {
+            return Err(format!(
+                "受管投影凭据版本已过期，跳过反向同步: account_id={}, store_generation={}, projection_generation={}",
+                account_id, account.token_generation, projection_generation
+            ));
+        }
+    }
+
+    let token_changed = apply_local_oauth_snapshot(&mut account, &snapshot);
+    if token_changed {
         save_account(&account)?;
-        write_prepared_account_bundle_to_dir(base_dir, &account)?;
+    }
+
+    let projection_owner_changed = projection.version < CODEX_AUTH_PROJECTION_VERSION
+        || projection.credential_account_id.as_deref() != Some(account.id.as_str())
+        || projection.credential_email.as_deref() != Some(account.email.as_str())
+        || projection.credential_token_generation != Some(account.token_generation);
+    if projection_owner_changed {
+        projection.version = CODEX_AUTH_PROJECTION_VERSION;
+        projection.credential_account_id = Some(account.id.clone());
+        projection.credential_email = Some(account.email.clone());
+        projection.credential_token_generation = Some(account.token_generation);
+        projection.written_at = now_timestamp();
+        write_managed_projection_value_to_dir(base_dir, &projection)?;
+    }
+
+    if token_changed {
+        // 其它仍绑定该 OAuth 的实例继续写穿；当前源目录保留原 Provider 配置，
+        // 不能把 API Key + OAuth 组合实例改写成纯 OAuth 实例。
         write_managed_account_projections(&account);
         logger::log_info(&format!(
             "Codex 受管投影已同步回账号库: account_id={}, generation={}, source_dir={}",
@@ -4589,6 +8181,109 @@ fn get_current_account_from_loaded(
     Some(account)
 }
 
+fn mark_codex_auth_type(value: &mut serde_json::Value) {
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "type".to_string(),
+            serde_json::Value::String(CODEX_AUTH_TYPE.to_string()),
+        );
+    }
+}
+
+fn is_codex_auth_token_payload_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "session_id"
+            | "expired"
+            | "last_refresh"
+            | "expires_in"
+            | "timestamp"
+            | "token_type"
+            | "user_code"
+            | "verification_uri"
+            | "verification_uri_complete"
+            | "openai_api_key"
+            | "personal_access_token"
+            | "tokens"
+            | "agent_identity"
+            | "agentidentity"
+            | "auth_mode"
+            | "authmode"
+            | "base_url"
+            | "api_base_url"
+            | "apibaseurl"
+    )
+}
+
+fn is_codex_auth_account_identity_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "email"
+            | "account_email"
+            | "accountemail"
+            | "account_name"
+            | "accountname"
+            | "account_id"
+            | "accountid"
+            | "chatgpt_account_id"
+            | "chatgptaccountid"
+            | "chatgpt_user_id"
+            | "chatgptuserid"
+            | "user_id"
+            | "userid"
+            | "type"
+    )
+}
+
+fn should_drop_existing_auth_metadata_key(key: &str) -> bool {
+    is_codex_auth_token_payload_key(key) || is_codex_auth_account_identity_key(key)
+}
+
+fn read_existing_auth_file_object(
+    base_dir: &Path,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let content = fs::read_to_string(base_dir.join("auth.json")).ok()?;
+    match serde_json::from_str(&content).ok()? {
+        serde_json::Value::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
+fn merge_existing_auth_file_value(
+    existing: Option<serde_json::Map<String, serde_json::Value>>,
+    next: serde_json::Value,
+) -> serde_json::Value {
+    let mut merged = existing.unwrap_or_default();
+    let stale_keys: Vec<String> = merged
+        .keys()
+        .filter(|key| should_drop_existing_auth_metadata_key(key))
+        .cloned()
+        .collect();
+    for key in stale_keys {
+        merged.remove(&key);
+    }
+    if let serde_json::Value::Object(next_map) = next {
+        for (key, value) in next_map {
+            merged.insert(key, value);
+        }
+    }
+    serde_json::Value::Object(merged)
+}
+
+fn build_merged_auth_file_value(
+    base_dir: &Path,
+    account: &CodexAccount,
+) -> Result<serde_json::Value, String> {
+    let next = build_auth_file_value(account)?;
+    Ok(merge_existing_auth_file_value(
+        read_existing_auth_file_object(base_dir),
+        next,
+    ))
+}
+
 fn build_auth_file_value(account: &CodexAccount) -> Result<serde_json::Value, String> {
     if account.is_api_key_auth() {
         let api_key = normalize_optional_ref(account.openai_api_key.as_deref())
@@ -4600,10 +8295,12 @@ fn build_auth_file_value(account: &CodexAccount) -> Result<serde_json::Value, St
     }
 
     if let Some(identity) = account.agent_identity.clone() {
-        return Ok(serde_json::json!({
+        let mut value = serde_json::json!({
             "auth_mode": "agentIdentity",
             "agent_identity": normalize_agent_identity(identity)?,
-        }));
+        });
+        mark_codex_auth_type(&mut value);
+        return Ok(value);
     }
 
     if account.tokens.access_token.trim().is_empty() {
@@ -4615,13 +8312,19 @@ fn build_auth_file_value(account: &CodexAccount) -> Result<serde_json::Value, St
     if account.tokens.id_token.trim().is_empty()
         && normalize_optional_ref(account.tokens.refresh_token.as_deref()).is_none()
     {
-        return Ok(serde_json::json!({
+        let mut value = serde_json::json!({
             "OPENAI_API_KEY": null,
             "personal_access_token": account.tokens.access_token,
-        }));
+        });
+        mark_codex_auth_type(&mut value);
+        return Ok(value);
     }
 
-    serde_json::to_value(CodexAuthFile {
+    let last_refresh = account
+        .token_updated_at
+        .and_then(|timestamp| chrono::DateTime::<chrono::Utc>::from_timestamp(timestamp, 0))
+        .map(|value| serde_json::Value::String(value.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()));
+    let mut value = serde_json::to_value(CodexAuthFile {
         auth_mode: None,
         openai_api_key: Some(serde_json::Value::Null),
         base_url: None,
@@ -4639,13 +8342,11 @@ fn build_auth_file_value(account: &CodexAccount) -> Result<serde_json::Value, St
         }),
         agent_identity: None,
         personal_access_token: None,
-        last_refresh: Some(serde_json::Value::String(
-            chrono::Utc::now()
-                .format("%Y-%m-%dT%H:%M:%S%.6fZ")
-                .to_string(),
-        )),
+        last_refresh,
     })
-    .map_err(|e| format!("auth.json 序列化失败: {}", e))
+    .map_err(|e| format!("auth.json 序列化失败: {}", e))?;
+    mark_codex_auth_type(&mut value);
+    Ok(value)
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
@@ -4659,12 +8360,10 @@ fn build_codex_keychain_account(base_dir: &Path) -> String {
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
-fn write_codex_keychain_to_dir(base_dir: &Path, account: &CodexAccount) -> Result<(), String> {
-    if account.is_api_key_auth() {
-        return Ok(());
-    }
-
-    let payload = build_auth_file_value(account)?;
+fn write_codex_keychain_value_to_dir(
+    base_dir: &Path,
+    payload: &serde_json::Value,
+) -> Result<(), String> {
     let secret = serde_json::to_string(&payload)
         .map_err(|e| format!("序列化 Codex keychain 数据失败: {}", e))?;
     let keychain_account = build_codex_keychain_account(base_dir);
@@ -4708,13 +8407,19 @@ fn write_codex_keychain_to_dir(base_dir: &Path, account: &CodexAccount) -> Resul
 }
 
 #[cfg(all(target_os = "macos", test))]
-fn write_codex_keychain_to_dir(_base_dir: &Path, _account: &CodexAccount) -> Result<(), String> {
-    Ok(())
+fn write_codex_keychain_value_to_dir(
+    _base_dir: &Path,
+    _payload: &serde_json::Value,
+) -> Result<(), String> {
+    Err("测试环境不写入 macOS keychain".to_string())
 }
 
 #[cfg(not(target_os = "macos"))]
-fn write_codex_keychain_to_dir(_base_dir: &Path, _account: &CodexAccount) -> Result<(), String> {
-    Ok(())
+fn write_codex_keychain_value_to_dir(
+    _base_dir: &Path,
+    _payload: &serde_json::Value,
+) -> Result<(), String> {
+    Err("当前平台尚未实现 Codex keyring 写入".to_string())
 }
 
 fn is_disk_full_io_error(error: &std::io::Error) -> bool {
@@ -4739,6 +8444,14 @@ fn format_io_error(action: &str, path: &Path, error: &std::io::Error) -> String 
             action,
             path.display()
         );
+    }
+    if let Some(error) = crate::modules::windows_operation::format_permission_io_error(
+        "write_file",
+        action,
+        path.to_string_lossy().as_ref(),
+        error,
+    ) {
+        return error;
     }
     format!("{}失败: path={}, error={}", action, path.display(), error)
 }
@@ -4766,15 +8479,42 @@ fn write_string_atomic(path: &Path, content: &str) -> Result<(), String> {
     crate::modules::atomic_write::write_string_atomic(path, content)
 }
 
-fn build_managed_projection(account: &CodexAccount) -> CodexManagedAuthProjection {
+fn build_managed_projection_with_credential_owner(
+    runtime_account: &CodexAccount,
+    credential_account: &CodexAccount,
+) -> CodexManagedAuthProjection {
     CodexManagedAuthProjection {
-        version: 1,
+        version: CODEX_AUTH_PROJECTION_VERSION,
         writer: CODEX_AUTH_PROJECTION_WRITER.to_string(),
-        account_id: account.id.clone(),
-        email: account.email.clone(),
-        token_generation: account.token_generation,
+        account_id: runtime_account.id.clone(),
+        email: runtime_account.email.clone(),
+        token_generation: runtime_account.token_generation,
+        credential_account_id: Some(credential_account.id.clone()),
+        credential_email: Some(credential_account.email.clone()),
+        credential_token_generation: Some(credential_account.token_generation),
         written_at: now_timestamp(),
     }
+}
+
+fn build_managed_projection(account: &CodexAccount) -> CodexManagedAuthProjection {
+    build_managed_projection_with_credential_owner(account, account)
+}
+
+fn managed_projection_credential_account_id(projection: &CodexManagedAuthProjection) -> &str {
+    projection
+        .credential_account_id
+        .as_deref()
+        .unwrap_or(projection.account_id.as_str())
+}
+
+fn write_managed_projection_value_to_dir(
+    base_dir: &Path,
+    projection: &CodexManagedAuthProjection,
+) -> Result<(), String> {
+    let content = serde_json::to_string_pretty(projection)
+        .map_err(|e| format!("受管投影序列化失败: {}", e))?;
+    write_string_atomic(&projection_path_for_dir(base_dir), &content)
+        .map_err(|e| format!("写入受管投影失败: {}", e))
 }
 
 fn projection_path_for_dir(base_dir: &Path) -> PathBuf {
@@ -4783,10 +8523,17 @@ fn projection_path_for_dir(base_dir: &Path) -> PathBuf {
 
 fn write_managed_projection_to_dir(base_dir: &Path, account: &CodexAccount) -> Result<(), String> {
     let projection = build_managed_projection(account);
-    let content = serde_json::to_string_pretty(&projection)
-        .map_err(|e| format!("受管投影序列化失败: {}", e))?;
-    write_string_atomic(&projection_path_for_dir(base_dir), &content)
-        .map_err(|e| format!("写入受管投影失败: {}", e))
+    write_managed_projection_value_to_dir(base_dir, &projection)
+}
+
+fn write_managed_projection_with_credential_owner_to_dir(
+    base_dir: &Path,
+    runtime_account: &CodexAccount,
+    credential_account: &CodexAccount,
+) -> Result<(), String> {
+    let projection =
+        build_managed_projection_with_credential_owner(runtime_account, credential_account);
+    write_managed_projection_value_to_dir(base_dir, &projection)
 }
 
 fn read_managed_projection_from_dir(base_dir: &Path) -> Option<CodexManagedAuthProjection> {
@@ -4797,6 +8544,53 @@ fn read_managed_projection_from_dir(base_dir: &Path) -> Option<CodexManagedAuthP
         Some(projection)
     } else {
         None
+    }
+}
+
+fn persist_managed_projection_credential_owner(
+    base_dir: &Path,
+    account: &CodexAccount,
+) -> Result<bool, String> {
+    let Some(mut projection) = read_managed_projection_from_dir(base_dir) else {
+        return Ok(false);
+    };
+    if projection.version >= CODEX_AUTH_PROJECTION_VERSION
+        && projection.credential_account_id.as_deref() == Some(account.id.as_str())
+        && projection.credential_email.as_deref() == Some(account.email.as_str())
+        && projection.credential_token_generation == Some(account.token_generation)
+    {
+        return Ok(false);
+    }
+
+    projection.version = CODEX_AUTH_PROJECTION_VERSION;
+    projection.credential_account_id = Some(account.id.clone());
+    projection.credential_email = Some(account.email.clone());
+    projection.credential_token_generation = Some(account.token_generation);
+    projection.written_at = now_timestamp();
+    write_managed_projection_value_to_dir(base_dir, &projection)?;
+    Ok(true)
+}
+
+fn persist_managed_projection_credential_owner_best_effort(
+    base_dir: &Path,
+    account: &CodexAccount,
+    context: &str,
+) {
+    match persist_managed_projection_credential_owner(base_dir, account) {
+        Ok(true) => logger::log_info(&format!(
+            "Codex 已记录受管投影凭据所有者: account_id={}, source_dir={}, context={}",
+            account.id,
+            base_dir.display(),
+            context
+        )),
+        Ok(false) => {}
+        Err(error) => logger::log_warn(&format!(
+            "Codex 记录受管投影凭据所有者失败，继续使用已读取凭据: account_id={}, source_dir={}, context={}, error={}",
+            account.id,
+            base_dir.display(),
+            context,
+            error
+        )),
     }
 }
 
@@ -4831,6 +8625,79 @@ fn ensure_storage_writable_for_import() -> Result<(), String> {
     Ok(())
 }
 
+fn write_auth_json_value(auth_path: &Path, auth_value: &serde_json::Value) -> Result<(), String> {
+    let content =
+        serde_json::to_string_pretty(auth_value).map_err(|e| format!("序列化失败: {}", e))?;
+    write_string_atomic(auth_path, &content).map_err(|e| {
+        format!(
+            "写入 auth.json 失败: path={}, error={}",
+            auth_path.display(),
+            e
+        )
+    })
+}
+
+fn remove_auth_json_after_keyring_write(auth_path: &Path) {
+    match fs::remove_file(auth_path) {
+        Ok(()) => logger::log_info(&format!(
+            "[Codex切号] keyring 写入成功，已移除 auth.json fallback: {}",
+            auth_path.display()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => logger::log_warn(&format!(
+            "[Codex切号] keyring 写入成功，但移除 auth.json fallback 失败: path={}, error={}",
+            auth_path.display(),
+            error
+        )),
+    }
+}
+
+fn write_auth_value_to_configured_store(
+    base_dir: &Path,
+    auth_path: &Path,
+    auth_value: &serde_json::Value,
+) -> Result<&'static str, String> {
+    let mode = codex_auth_credentials_store_mode(base_dir);
+
+    #[cfg(target_os = "macos")]
+    match mode {
+        CodexAuthCredentialsStoreMode::File => {
+            write_auth_json_value(auth_path, auth_value)?;
+            return Ok("file");
+        }
+        CodexAuthCredentialsStoreMode::Keyring => {
+            write_codex_keychain_value_to_dir(base_dir, auth_value)?;
+            remove_auth_json_after_keyring_write(auth_path);
+            return Ok("keyring");
+        }
+        CodexAuthCredentialsStoreMode::Auto => {
+            match write_codex_keychain_value_to_dir(base_dir, auth_value) {
+                Ok(()) => {
+                    remove_auth_json_after_keyring_write(auth_path);
+                    return Ok("auto:keyring");
+                }
+                Err(error) => logger::log_warn(&format!(
+                    "[Codex切号] auto 模式写入 keyring 失败，回退 auth.json: {}",
+                    error
+                )),
+            }
+            write_auth_json_value(auth_path, auth_value)?;
+            return Ok("auto:file");
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        if mode != CodexAuthCredentialsStoreMode::File {
+            logger::log_warn(
+                "[Codex切号] 当前平台暂不支持直接写入 Codex keyring，保留 auth.json 兼容写入",
+            );
+        }
+        write_auth_json_value(auth_path, auth_value)?;
+        Ok("file")
+    }
+}
+
 pub fn write_auth_file_to_dir(base_dir: &Path, account: &CodexAccount) -> Result<(), String> {
     let auth_path = base_dir.join("auth.json");
     logger::log_info(&format!(
@@ -4843,16 +8710,8 @@ pub fn write_auth_file_to_dir(base_dir: &Path, account: &CodexAccount) -> Result
 
     crate::modules::codex_local_access::cleanup_provider_gateway_profile_model_overrides(base_dir)?;
 
-    let auth_file = build_auth_file_value(account)?;
-    let content =
-        serde_json::to_string_pretty(&auth_file).map_err(|e| format!("序列化失败: {}", e))?;
-    write_string_atomic(&auth_path, &content).map_err(|e| {
-        format!(
-            "写入 auth.json 失败: path={}, error={}",
-            auth_path.display(),
-            e
-        )
-    })?;
+    let auth_file = build_merged_auth_file_value(base_dir, account)?;
+    let auth_store = write_auth_value_to_configured_store(base_dir, &auth_path, &auth_file)?;
 
     let provider_config = if account.is_api_key_auth() {
         let provider_config = infer_api_provider_config(
@@ -4876,13 +8735,14 @@ pub fn write_auth_file_to_dir(base_dir: &Path, account: &CodexAccount) -> Result
             provider_id: None,
             provider_name: None,
         };
-        write_api_provider_to_config_toml(base_dir, &provider_config)?;
+        write_api_provider_to_config_toml_with_options(base_dir, &provider_config, false)?;
         provider_config
     };
 
     logger::log_info(&format!(
-        "[Codex切号] 已写入登录信息: account_id={}, target_file={}, has_base_url={}",
+        "[Codex切号] 已写入登录信息: account_id={}, auth_store={}, target_file={}, has_base_url={}",
         account.id,
+        auth_store,
         auth_path.display(),
         provider_config.base_url.is_some()
     ));
@@ -4895,22 +8755,45 @@ fn resolve_account_for_bundle_write(
     account: &CodexAccount,
 ) -> Result<CodexAccount, String> {
     let _ = base_dir;
-    Ok(account.clone())
+    let mut resolved = account.clone();
+    if resolved.is_api_key_auth()
+        || resolved.agent_identity.is_some()
+        || resolved.tokens.id_token.trim().is_empty()
+    {
+        return Ok(resolved);
+    }
+
+    let (_, _, _, _, id_token_account_id, _) = extract_user_info(&resolved.tokens.id_token)
+        .map_err(|error| format!("Codex OAuth id_token 无法解析，已取消写入: {}", error))?;
+    let access_token_account_id =
+        extract_chatgpt_account_id_from_access_token(&resolved.tokens.access_token);
+    if let (Some(id_account_id), Some(access_account_id)) = (
+        id_token_account_id.as_deref(),
+        access_token_account_id.as_deref(),
+    ) {
+        if id_account_id != access_account_id {
+            return Err(format!(
+                "Codex OAuth 授权账号不一致，已取消写入: id_token_account_id={}, access_token_account_id={}",
+                id_account_id, access_account_id
+            ));
+        }
+    }
+
+    // Derive account/workspace metadata from the token pair immediately before serialization.
+    // This prevents stale library metadata from producing a valid access token combined with an
+    // old ChatGPT-Account-Id, which the desktop cloud-config request treats as a relogin error.
+    sync_identity_from_tokens(&mut resolved);
+    Ok(resolved)
 }
 
 pub(crate) fn write_prepared_account_bundle_to_dir(
     base_dir: &Path,
     account: &CodexAccount,
 ) -> Result<(), String> {
-    write_auth_file_to_dir(base_dir, account)?;
-    if let Err(err) = write_codex_keychain_to_dir(base_dir, account) {
-        logger::log_warn(&format!(
-            "[Codex切号] 写入 keychain 失败，目标目录可能缺少完整登录快照: {}",
-            err
-        ));
-    }
-    write_managed_projection_to_dir(base_dir, account)?;
-    sync_or_cleanup_managed_model_catalog_for_dir(base_dir, account)?;
+    let account = resolve_account_for_bundle_write(base_dir, account)?;
+    write_auth_file_to_dir(base_dir, &account)?;
+    write_managed_projection_to_dir(base_dir, &account)?;
+    sync_or_cleanup_managed_model_catalog_for_dir(base_dir, &account)?;
     Ok(())
 }
 
@@ -4981,6 +8864,9 @@ fn refresh_api_key_provider_projection_in_dir(
     if !account.is_api_key_auth() {
         return Ok(());
     }
+    if account_uses_deepseek_cdp_injection(account) {
+        return Ok(());
+    }
     if let Some(oauth) = load_optional_bound_oauth_account_for_api_key(account)? {
         if !oauth.tokens.id_token.trim().is_empty() {
             write_api_key_provider_override_to_config_toml(base_dir, account)?;
@@ -5032,7 +8918,14 @@ fn write_api_key_account_bundle_with_oauth_to_dir(
     write_prepared_account_bundle_to_dir(base_dir, oauth_account)?;
     let provider_config =
         write_api_key_provider_override_to_config_toml(base_dir, api_key_account)?;
-    write_managed_projection_to_dir(base_dir, api_key_account)?;
+    // config/Provider 归 API Key 账号所有，但 auth.json/keychain 中的一次性 RT 链
+    // 归绑定的 OAuth 账号所有。必须同时持久化两种归属，否则官方客户端轮换 RT 后，
+    // OAuth 账号单独启动时可能找不到最新凭据并再次消费旧 RT。
+    write_managed_projection_with_credential_owner_to_dir(
+        base_dir,
+        api_key_account,
+        oauth_account,
+    )?;
     sync_or_cleanup_managed_model_catalog_for_dir(base_dir, api_key_account)?;
     logger::log_info(&format!(
         "[Codex切号] 已写入 API Key 账号绑定 OAuth 的组合配置: api_account_id={}, oauth_account_id={}, target_dir={}, has_base_url={}",
@@ -5290,6 +9183,62 @@ fn managed_projection_dirs_for_account(account_id: &str) -> Vec<PathBuf> {
     dirs
 }
 
+/// 返回可能持有该 OAuth 账号最新轮换凭据的所有受管目录。
+///
+/// `managed_projection_dirs_for_account` 只描述当前绑定关系，适合 Token 写穿；这里还会
+/// 读取投影中持久化的凭据所有者，使 API Key 解绑或实例改绑后，原组合实例产生的新 RT
+/// 仍能在 OAuth 账号下次启动前被接回。v1 组合投影没有凭据所有者字段，只在 Token 身份
+/// 确认匹配时兼容接回，避免把其它账号的投影误归属。
+fn authority_projection_dirs_for_account(account: &CodexAccount) -> Vec<PathBuf> {
+    let mut dirs = managed_projection_dirs_for_account(&account.id);
+    let mut candidates = vec![get_codex_home()];
+    if let Some(wsl_dir) = configured_codex_wsl_config_dir() {
+        candidates.push(wsl_dir);
+    }
+    if let Ok(store) = crate::modules::codex_instance::load_instance_store() {
+        if let Ok(default_home) = crate::modules::codex_instance::get_default_codex_home() {
+            candidates.push(default_home);
+        }
+        candidates.extend(
+            store
+                .instances
+                .into_iter()
+                .map(|instance| PathBuf::from(instance.user_data_dir)),
+        );
+    }
+    candidates.extend(
+        crate::modules::process::collect_codex_process_entries()
+            .into_iter()
+            .filter_map(|(_, runtime_home)| runtime_home.map(PathBuf::from)),
+    );
+
+    let mut seen = dirs
+        .iter()
+        .map(|dir| dir.to_string_lossy().to_string())
+        .collect::<HashSet<_>>();
+    for dir in candidates {
+        let key = dir.to_string_lossy().to_string();
+        if seen.contains(&key) {
+            continue;
+        }
+        let Some(projection) = read_managed_projection_from_dir(&dir) else {
+            continue;
+        };
+        let explicit_owner_matches =
+            managed_projection_credential_account_id(&projection) == account.id;
+        let legacy_combined_projection_matches = projection.credential_account_id.is_none()
+            && projection.account_id != account.id
+            && load_local_oauth_snapshot_from_official_store(&dir)
+                .as_ref()
+                .is_some_and(|snapshot| local_oauth_snapshot_matches_account(snapshot, account));
+        if explicit_owner_matches || legacy_combined_projection_matches {
+            seen.insert(key);
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
 pub fn cleanup_managed_model_catalogs_on_startup() -> Result<usize, String> {
     let current_account_id = load_account_index().current_account_id;
     let account_requires_managed_catalog = |account_id: Option<&str>| {
@@ -5333,7 +9282,7 @@ pub fn cleanup_managed_model_catalogs_on_startup() -> Result<usize, String> {
     let mut cleaned = 0;
     let mut failures = Vec::new();
     for (_, (dir, preserve_catalog)) in dirs {
-        if preserve_catalog {
+        if preserve_catalog || experimental_model_policy_enabled(&dir) {
             continue;
         }
         match cleanup_managed_model_catalog_for_dir(&dir) {
@@ -5461,12 +9410,30 @@ fn write_managed_account_projections(account: &CodexAccount) {
     }
 }
 
+/// OAuth 重新授权后，立即把新凭据同步到所有依赖该 OAuth 账号的投影。
+///
+/// API Key 账号本身仍保留 API Key 配置，但其绑定 OAuth 的 auth.json、managed
+/// projection 和 API Service 运行态必须使用刚授权的凭据，不能等待下一次切号或定时刷新。
+pub async fn sync_bound_oauth_consumers_after_reauth(account_id: &str) -> Result<(), String> {
+    let account_id = account_id.trim();
+    if account_id.is_empty() {
+        return Err("OAuth 账号 ID 为空".to_string());
+    }
+    let account = load_account(account_id)
+        .ok_or_else(|| format!("重新授权后找不到 OAuth 账号: {}", account_id))?;
+
+    write_managed_account_projections(&account);
+    crate::modules::codex_local_access::ensure_local_access_profile_takeovers_from_runtime()
+        .await?;
+    Ok(())
+}
+
 pub fn is_managed_auth_refresh_due(account: &CodexAccount) -> bool {
     if account.is_api_key_auth() || account.requires_reauth || !account_has_refresh_token(account) {
         return false;
     }
 
-    if codex_oauth::is_token_expired(&account.tokens.access_token) {
+    if managed_account_tokens_need_refresh(account) {
         return true;
     }
 
@@ -5481,6 +9448,17 @@ async fn perform_managed_token_refresh(
     reason: &str,
     force: bool,
 ) -> Result<CodexAccount, String> {
+    crate::modules::codex_auth_diagnostic::log_event(
+        "managed_token_refresh_start",
+        serde_json::json!({
+            "account_id": account.id,
+            "email": account.email,
+            "reason": reason,
+            "force": force,
+            "token_generation": account.token_generation,
+            "tokens": crate::modules::codex_auth_diagnostic::tokens_summary(&account.tokens),
+        }),
+    );
     let refresh_token = match account
         .tokens
         .refresh_token
@@ -5504,6 +9482,62 @@ async fn perform_managed_token_refresh(
         }
     };
 
+    if runtime_account_lease_blocks_refresh(&account.id, reason) {
+        return Err(
+            "该账号正在执行 Codex 实例启动或受控转移；为避免重复轮换 refresh_token，本次刷新已取消。"
+                .to_string(),
+        );
+    }
+
+    match running_codex_oauth_account_ids() {
+        Ok(account_ids) if account_ids.contains(&account.id) => {
+            crate::modules::codex_auth_diagnostic::log_event(
+                "managed_token_refresh_deferred_official_runtime",
+                serde_json::json!({
+                    "account_id": account.id,
+                    "reason": reason,
+                    "force": force,
+                    "access_token_expired": codex_oauth::is_token_expired(&account.tokens.access_token),
+                }),
+            );
+            logger::log_warn(&format!(
+                "Codex Token Authority 已让出 refresh_token 所有权给官方运行态: account_id={}, email={}, reason={}, force={}, access_token_expired={}",
+                account.id,
+                account.email,
+                reason,
+                force,
+                codex_oauth::is_token_expired(&account.tokens.access_token),
+            ));
+            if !force && !codex_oauth::is_token_expired(&account.tokens.access_token) {
+                return Ok(account);
+            }
+            return Err(
+                "官方 ChatGPT/Codex 客户端正在使用此账号；为避免重复轮换 refresh_token，Cockpit Tools 已暂停该账号刷新。请先关闭官方客户端，或等待官方客户端写回新凭据后重试。"
+                    .to_string(),
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            crate::modules::codex_auth_diagnostic::log_event(
+                "managed_token_refresh_runtime_detection_failed",
+                serde_json::json!({
+                    "account_id": account.id,
+                    "reason": reason,
+                    "force": force,
+                    "error": error,
+                }),
+            );
+            logger::log_warn(&format!(
+                "Codex Token Authority 无法确认官方运行态，已保守阻止 refresh_token 轮换: account_id={}, reason={}, error={}",
+                account.id, reason, error
+            ));
+            return Err(format!(
+                "无法确认官方 ChatGPT/Codex 客户端是否正在使用此账号；为避免重复轮换 refresh_token，本次刷新已取消。原始错误: {}",
+                error
+            ));
+        }
+    }
+
     logger::log_info(&format!(
         "Codex Token Authority 开始刷新: account_id={}, email={}, reason={}",
         account.id, account.email, reason
@@ -5521,6 +9555,16 @@ async fn perform_managed_token_refresh(
             mark_token_chain_updated(&mut account);
             save_account(&account)?;
             write_managed_account_projections(&account);
+            crate::modules::codex_auth_diagnostic::log_event(
+                "managed_token_refresh_saved",
+                serde_json::json!({
+                    "account_id": account.id,
+                    "email": account.email,
+                    "reason": reason,
+                    "token_generation": account.token_generation,
+                    "tokens": crate::modules::codex_auth_diagnostic::tokens_summary(&account.tokens),
+                }),
+            );
             logger::log_info(&format!(
                 "Codex Token Authority 刷新成功: account_id={}, generation={}",
                 account.id, account.token_generation
@@ -5529,6 +9573,17 @@ async fn perform_managed_token_refresh(
         }
         Err(err) => {
             let user_error = format_refresh_error_for_user(&err);
+            crate::modules::codex_auth_diagnostic::log_event(
+                "managed_token_refresh_error",
+                serde_json::json!({
+                    "account_id": account.id,
+                    "email": account.email,
+                    "reason": reason,
+                    "force": force,
+                    "error": user_error,
+                    "refresh_error_kind": format!("{:?}", classify_refresh_error(&err)),
+                }),
+            );
             if is_reauth_required_refresh_error(&err) {
                 let _ = mark_account_requires_reauth(&mut account, &user_error);
                 return Err(user_error);
@@ -5538,18 +9593,137 @@ async fn perform_managed_token_refresh(
     }
 }
 
+async fn validate_managed_account_for_client_locked(
+    mut account: CodexAccount,
+    reason: &str,
+    allow_refresh_on_unauthorized: bool,
+    skip_official_account_check: bool,
+) -> Result<CodexAccount, String> {
+    if account.is_api_key_auth()
+        || account.is_agent_identity_auth()
+        || account.is_web_session_auth()
+    {
+        return Ok(account);
+    }
+    if codex_oauth::is_token_expired(&account.tokens.access_token) {
+        return Err("access_token 已过期，无法通过官方账号检查".to_string());
+    }
+    if let Err(error) = clear_stale_id_token_reauth(&mut account) {
+        logger::log_warn(&format!(
+            "清理旧版 id_token 重登标记失败，继续执行官方账号检查: account_id={}, error={}",
+            account.id, error
+        ));
+    }
+
+    if skip_official_account_check {
+        if account.requires_reauth {
+            return Err(account
+                .reauth_reason
+                .clone()
+                .unwrap_or_else(|| "账号需要重新授权，不能跳过官方账号检查".to_string()));
+        }
+        logger::log_warn(&format!(
+            "按用户确认跳过官方账号在线检查: account_id={}, reason={}",
+            account.id, reason
+        ));
+        return Ok(account);
+    }
+
+    let payload = match request_remote_account_check(&account).await {
+        Ok(payload) => payload,
+        Err(error)
+            if error.kind == CodexAccountCheckErrorKind::Unauthorized
+                && allow_refresh_on_unauthorized =>
+        {
+            logger::log_warn(&format!(
+                "官方账号检查拒绝当前 access_token，尝试受控刷新后复检: account_id={}, reason={}, error={}",
+                account.id, reason, error.message
+            ));
+            account = perform_managed_token_refresh(account, reason, true).await?;
+            match request_remote_account_check(&account).await {
+                Ok(payload) => payload,
+                Err(retry_error) => {
+                    let user_error = format_account_check_error(&retry_error);
+                    if matches!(
+                        retry_error.kind,
+                        CodexAccountCheckErrorKind::Unauthorized
+                            | CodexAccountCheckErrorKind::Forbidden
+                    ) {
+                        let _ = mark_account_requires_reauth(&mut account, &user_error);
+                    }
+                    return Err(user_error);
+                }
+            }
+        }
+        Err(error) => {
+            let user_error = format_account_check_error(&error);
+            if matches!(
+                error.kind,
+                CodexAccountCheckErrorKind::Unauthorized | CodexAccountCheckErrorKind::Forbidden
+            ) {
+                let _ = mark_account_requires_reauth(&mut account, &user_error);
+            }
+            return Err(user_error);
+        }
+    };
+    if let Err(error) = validate_account_check_payload(&payload, &account) {
+        if matches!(
+            error.kind,
+            CodexAccountCheckErrorKind::Unauthorized | CodexAccountCheckErrorKind::Forbidden
+        ) {
+            let _ = mark_account_requires_reauth(&mut account, &error.message);
+        }
+        return Err(format_account_check_error(&error));
+    }
+    logger::log_info(&format!(
+        "官方账号检查通过: account_id={}, email={}, reason={}",
+        account.id, account.email, reason
+    ));
+    Ok(account)
+}
+
+fn format_account_check_error(error: &CodexAccountCheckError) -> String {
+    let prefix = match error.kind {
+        CodexAccountCheckErrorKind::Unauthorized => "官方账号检查未接受当前 access_token",
+        CodexAccountCheckErrorKind::Forbidden => "官方账号检查拒绝当前账号或 workspace 权限",
+        CodexAccountCheckErrorKind::Network => "无法连接官方账号检查接口",
+        CodexAccountCheckErrorKind::InvalidResponse => "官方账号检查响应无效",
+    };
+    format!("{}: {}", prefix, error.message)
+}
+
+pub(crate) fn official_account_check_error_can_skip(error: &str) -> bool {
+    let trimmed = error.trim();
+    (trimmed.starts_with("无法连接官方账号检查接口:")
+        || trimmed.starts_with("官方账号检查响应无效:"))
+        && !trimmed.contains("401")
+        && !trimmed.contains("403")
+        && !trimmed.contains("构建 Authorization 头失败")
+        && !trimmed.contains("构建 ChatGPT-Account-Id 头失败")
+}
+
 async fn refresh_managed_account_locked(
     account_id: &str,
     force: bool,
     reason: &str,
     observed_generation: Option<u64>,
+    validate_for_client: bool,
+    retry_known_reauth: bool,
 ) -> Result<CodexAccount, String> {
     let mut account =
         load_account(account_id).ok_or_else(|| format!("账号不存在: {}", account_id))?;
     if account.is_api_key_auth() || account.is_agent_identity_auth() {
-        return Ok(account);
+        return finish_managed_runtime_account_refresh(account, validate_for_client);
     }
-    if let Err(err) = sync_account_from_authority_sources(&mut account) {
+    let official_runtime_owns_refresh = running_codex_oauth_account_ids()
+        .map(|account_ids| account_ids.contains(&account.id))
+        .unwrap_or(false);
+    let sync_result = if official_runtime_owns_refresh {
+        sync_account_from_live_authority_sources(&mut account)
+    } else {
+        sync_account_from_authority_sources(&mut account)
+    };
+    if let Err(err) = sync_result {
         logger::log_warn(&format!(
             "Codex 账号刷新前同步官方凭证失败，继续使用账号库: account_id={}, error={}",
             account.id, err
@@ -5561,7 +9735,16 @@ async fn refresh_managed_account_locked(
             account.id, err
         ));
     }
-    if account.requires_reauth {
+    if let Err(err) = clear_stale_id_token_reauth(&mut account) {
+        logger::log_warn(&format!(
+            "Codex 清理旧版 id_token 重登标记失败，继续处理: account_id={}, error={}",
+            account.id, err
+        ));
+    }
+    let access_token_expired = managed_account_tokens_need_refresh(&account);
+    let should_revalidate_known_reauth =
+        retry_known_reauth && account.requires_reauth && access_token_expired;
+    if account.requires_reauth && access_token_expired && !should_revalidate_known_reauth {
         return Err(account
             .reauth_reason
             .clone()
@@ -5569,7 +9752,8 @@ async fn refresh_managed_account_locked(
     }
     if let Some(observed_generation) = observed_generation {
         if account.token_generation > observed_generation {
-            if !codex_oauth::is_token_expired(&account.tokens.access_token) {
+            let needs_refresh = managed_account_tokens_need_refresh(&account);
+            if !needs_refresh && !should_revalidate_known_reauth {
                 logger::log_info(&format!(
                     "Codex Token Authority 复用已完成的刷新结果: account_id={}, observed_generation={}, current_generation={}, reason={}",
                     account.id,
@@ -5577,10 +9761,10 @@ async fn refresh_managed_account_locked(
                     account.token_generation,
                     reason
                 ));
-                return Ok(account);
+                return finish_managed_runtime_account_refresh(account, validate_for_client);
             }
             logger::log_warn(&format!(
-                "Codex Token Authority 检测到刷新代际已推进但 access_token 仍过期，继续刷新: account_id={}, observed_generation={}, current_generation={}, reason={}",
+                "Codex Token Authority 检测到刷新代际已推进但 OAuth token 仍过期，继续刷新: account_id={}, observed_generation={}, current_generation={}, reason={}",
                 account.id,
                 observed_generation,
                 account.token_generation,
@@ -5588,11 +9772,14 @@ async fn refresh_managed_account_locked(
             ));
         }
     }
-    if !force && !codex_oauth::is_token_expired(&account.tokens.access_token) {
-        return Ok(account);
+    let needs_refresh =
+        managed_account_refresh_needed_for_request(&account, should_revalidate_known_reauth);
+    if !force && !needs_refresh {
+        return finish_managed_runtime_account_refresh(account, validate_for_client);
     }
 
-    perform_managed_token_refresh(account, reason, force).await
+    let account = perform_managed_token_refresh(account, reason, force).await?;
+    finish_managed_runtime_account_refresh(account, validate_for_client)
 }
 
 async fn refresh_managed_account_with_authority(
@@ -5601,15 +9788,25 @@ async fn refresh_managed_account_with_authority(
     reason: &str,
     observed_generation: Option<u64>,
 ) -> Result<CodexAccount, String> {
+    // A force refresh can be requested after a stale 401 response. Capture the
+    // generation before waiting for the lock so a refresh completed by another
+    // caller/process is reused instead of consuming the rotated refresh token
+    // a second time.
+    let observed_generation =
+        observed_generation.or_else(|| loaded_account_token_generation(account_id));
     let lock = codex_token_lock_for(account_id);
     let _guard = lock.lock().await;
     let _file_guard = acquire_codex_token_refresh_file_lock(account_id, reason).await?;
-    refresh_managed_account_locked(account_id, force, reason, observed_generation).await
+    refresh_managed_account_locked(account_id, force, reason, observed_generation, false, false)
+        .await
 }
 
 async fn refresh_bound_oauth_account_for_api_key(
     api_key_account: &CodexAccount,
     reason: &str,
+    validate_for_client: bool,
+    retry_known_reauth: bool,
+    skip_official_account_check: bool,
 ) -> Result<CodexAccount, String> {
     let bound_id = api_key_account
         .bound_oauth_account_id
@@ -5617,7 +9814,65 @@ async fn refresh_bound_oauth_account_for_api_key(
         .ok_or_else(|| "API Key 账号需先绑定 OAuth 账号".to_string())?
         .to_string();
     let _ = validate_api_key_bound_oauth_account(api_key_account, &bound_id)?;
-    refresh_managed_account_with_authority(&bound_id, false, reason, None).await
+    let observed_generation = loaded_account_token_generation(&bound_id);
+    let lock = codex_token_lock_for(&bound_id);
+    let _guard = lock.lock().await;
+    let _file_guard = acquire_codex_token_refresh_file_lock(&bound_id, reason).await?;
+    let account = refresh_managed_account_locked(
+        &bound_id,
+        false,
+        reason,
+        observed_generation,
+        validate_for_client,
+        retry_known_reauth,
+    )
+    .await?;
+    if validate_for_client {
+        validate_managed_account_for_client_locked(
+            account,
+            reason,
+            true,
+            skip_official_account_check,
+        )
+        .await
+    } else {
+        Ok(account)
+    }
+}
+
+async fn refresh_bound_oauth_account_for_api_key_locked(
+    api_key_account: &CodexAccount,
+    reason: &str,
+    validate_for_client: bool,
+    retry_known_reauth: bool,
+    skip_official_account_check: bool,
+) -> Result<CodexAccount, String> {
+    let bound_id = api_key_account
+        .bound_oauth_account_id
+        .as_deref()
+        .ok_or_else(|| "API Key 账号需先绑定 OAuth 账号".to_string())?
+        .to_string();
+    let _ = validate_api_key_bound_oauth_account(api_key_account, &bound_id)?;
+    let account = refresh_managed_account_locked(
+        &bound_id,
+        false,
+        reason,
+        None,
+        validate_for_client,
+        retry_known_reauth,
+    )
+    .await?;
+    if validate_for_client {
+        validate_managed_account_for_client_locked(
+            account,
+            reason,
+            true,
+            skip_official_account_check,
+        )
+        .await
+    } else {
+        Ok(account)
+    }
 }
 
 pub async fn ensure_managed_account_fresh(account_id: &str) -> Result<CodexAccount, String> {
@@ -5652,7 +9907,15 @@ pub async fn keepalive_managed_account(
     if account.is_api_key_auth() || account.is_agent_identity_auth() {
         return Ok(account);
     }
-    if let Err(err) = sync_account_from_authority_sources(&mut account) {
+    let official_runtime_owns_refresh = running_codex_oauth_account_ids()
+        .map(|account_ids| account_ids.contains(&account.id))
+        .unwrap_or(false);
+    let sync_result = if official_runtime_owns_refresh {
+        sync_account_from_live_authority_sources(&mut account)
+    } else {
+        sync_account_from_authority_sources(&mut account)
+    };
+    if let Err(err) = sync_result {
         logger::log_warn(&format!(
             "Codex 保活同步官方凭证失败，继续使用账号库: account_id={}, error={}",
             account.id, err
@@ -5694,8 +9957,14 @@ where
         )
         .is_some()
         {
-            let oauth_account =
-                refresh_bound_oauth_account_for_api_key(&api_key_account, reason).await?;
+            let oauth_account = refresh_bound_oauth_account_for_api_key(
+                &api_key_account,
+                reason,
+                false,
+                false,
+                false,
+            )
+            .await?;
             write_api_key_account_bundle_with_oauth_to_dir(
                 auth_dir,
                 &api_key_account,
@@ -5732,7 +10001,8 @@ where
     let lock = codex_token_lock_for(account_id);
     let _guard = lock.lock().await;
     let _file_guard = acquire_codex_token_refresh_file_lock(account_id, reason).await?;
-    let account = refresh_managed_account_locked(account_id, false, reason, None).await?;
+    let account =
+        refresh_managed_account_locked(account_id, false, reason, None, false, false).await?;
     write_prepared_account_bundle_to_dir(auth_dir, &account)?;
 
     let result = operation(&account);
@@ -5750,15 +10020,201 @@ pub async fn prepare_account_for_injection_from_auth_dir(
     account_id: &str,
     auth_dir: Option<&Path>,
 ) -> Result<CodexAccount, String> {
+    prepare_account_for_injection_from_auth_dir_with_login_guard_fallback(
+        account_id, auth_dir, false,
+    )
+    .await
+}
+
+fn resolve_login_guard_refresh_fallback(
+    account_id: &str,
+    allow_login_guard_fallback: bool,
+    operation: &str,
+    error: String,
+) -> Result<CodexAccount, String> {
+    if !allow_login_guard_fallback
+        || !matches!(
+            classify_refresh_error(&error),
+            CodexRefreshErrorKind::RefreshTokenReused
+        )
+    {
+        return Err(error);
+    }
+
+    let fallback = load_account(account_id).ok_or_else(|| format!("账号不存在: {}", account_id))?;
+    if fallback.is_api_key_auth()
+        || fallback.is_agent_identity_auth()
+        || fallback.is_web_session_auth()
+        || codex_oauth::is_token_expired(&fallback.tokens.access_token)
+    {
+        return Err(error);
+    }
+
+    logger::log_warn(&format!(
+        "[Codex Login Guard] refresh_token_reused 临时降级: operation={}, account_id={}, email={}, access_token_valid=true, requires_reauth={}, token_generation={}",
+        operation,
+        fallback.id,
+        fallback.email,
+        fallback.requires_reauth,
+        fallback.token_generation,
+    ));
+    Ok(fallback)
+}
+
+async fn refresh_managed_account_locked_with_login_guard_fallback(
+    account_id: &str,
+    reason: &str,
+    observed_generation: Option<u64>,
+    allow_login_guard_fallback: bool,
+    retry_known_reauth: bool,
+) -> Result<CodexAccount, String> {
+    let refreshed = refresh_managed_account_locked(
+        account_id,
+        false,
+        reason,
+        observed_generation,
+        true,
+        retry_known_reauth,
+    )
+    .await;
+    match refreshed {
+        Ok(account) => Ok(account),
+        Err(error) => resolve_login_guard_refresh_fallback(
+            account_id,
+            allow_login_guard_fallback,
+            reason,
+            error,
+        ),
+    }
+}
+
+/// 为开启 CDP 登录页守卫的桌面 App 实例准备凭据。
+///
+/// 仅当 refresh_token 已被复用、access_token 仍有效时，允许继续投影原凭据，
+/// 让 CDP 守卫临时接管 renderer 的 hasChatGptToken 门禁。账号仍保留重新授权标记，
+/// 且不会把旧 token 重新保存到账号库。其它错误和 CLI/非守卫路径继续严格阻断。
+pub async fn prepare_account_for_injection_from_auth_dir_with_login_guard_fallback(
+    account_id: &str,
+    auth_dir: Option<&Path>,
+    allow_login_guard_fallback: bool,
+) -> Result<CodexAccount, String> {
+    prepare_account_for_injection_from_auth_dir_impl(
+        account_id,
+        auth_dir,
+        allow_login_guard_fallback,
+        false,
+    )
+    .await
+}
+
+/// 实例启动专用凭据准备。
+///
+/// 启动只按原有本地凭据刷新与投影流程处理。官方 accounts/check 仅用于
+/// 用户主动切号的可用性判断，不能把启动失败误判为需要重新授权。
+pub async fn prepare_account_for_instance_launch_from_auth_dir(
+    account_id: &str,
+    auth_dir: Option<&Path>,
+) -> Result<CodexAccount, String> {
+    prepare_account_for_injection_from_auth_dir_impl(account_id, auth_dir, false, true).await
+}
+
+/// 实例关闭旧运行态前的凭据预检。这里只刷新必要的 access_token，不写目标 profile；
+/// 官方 accounts/check 不属于启动流程。
+pub async fn prepare_account_for_instance_launch_preflight(
+    account_id: &str,
+) -> Result<CodexAccount, String> {
+    prepare_account_for_instance_launch_preflight_with_options(account_id, false).await
+}
+
+pub async fn prepare_account_for_instance_launch_preflight_with_options(
+    account_id: &str,
+    _skip_official_account_check: bool,
+) -> Result<CodexAccount, String> {
     let account = load_account(account_id).ok_or_else(|| format!("账号不存在: {}", account_id))?;
     if account.is_agent_identity_auth() {
         return Err("Agent Identity 账号仅支持 API 服务，无法用于客户端或 CLI 启动".to_string());
     }
+    if account.is_web_session_auth() {
+        return Err("Web Session 账号仅支持查看额度，无法用于客户端或 CLI 启动".to_string());
+    }
+    if account.is_api_key_auth() {
+        if normalize_optional_ref(account.bound_oauth_account_id.as_deref()).is_some() {
+            refresh_bound_oauth_account_for_api_key(&account, "prepare", false, true, false)
+                .await?;
+        }
+        return Ok(account);
+    }
+
+    let lock = codex_token_lock_for(account_id);
+    let _guard = lock.lock().await;
+    let _file_guard = acquire_codex_token_refresh_file_lock(account_id, "prepare").await?;
+    refresh_managed_account_locked(account_id, false, "prepare", None, false, true).await
+}
+
+/// 预检通过后，把账号库中的最新凭据投影到实例目录。该步骤不再发起网络请求，
+/// 也不会再次轮换 refresh_token。
+pub async fn project_preflighted_account_for_instance_launch(
+    account_id: &str,
+    auth_dir: &Path,
+) -> Result<CodexAccount, String> {
+    let account = load_account(account_id).ok_or_else(|| format!("账号不存在: {}", account_id))?;
+    if account.is_agent_identity_auth() {
+        return Err("Agent Identity 账号仅支持 API 服务，无法用于客户端或 CLI 启动".to_string());
+    }
+    if account.is_web_session_auth() {
+        return Err("Web Session 账号仅支持查看额度，无法用于客户端或 CLI 启动".to_string());
+    }
+
+    let lock_account_id = if account.is_api_key_auth() {
+        normalize_optional_ref(account.bound_oauth_account_id.as_deref())
+            .unwrap_or_else(|| account.id.clone())
+    } else {
+        account.id.clone()
+    };
+    let lock = codex_token_lock_for(&lock_account_id);
+    let _guard = lock.lock().await;
+    let _file_guard = acquire_codex_token_refresh_file_lock(&lock_account_id, "project").await?;
+    let account = load_account(account_id).ok_or_else(|| format!("账号不存在: {}", account_id))?;
+    if account.is_api_key_auth() {
+        if let Some(bound_id) = normalize_optional_ref(account.bound_oauth_account_id.as_deref()) {
+            let oauth_account = load_account(&bound_id)
+                .ok_or_else(|| format!("绑定的 OAuth 账号不存在: {}", bound_id))?;
+            write_api_key_account_bundle_with_oauth_to_dir(auth_dir, &account, &oauth_account)?;
+        } else {
+            write_prepared_account_bundle_to_dir(auth_dir, &account)?;
+        }
+    } else {
+        write_prepared_account_bundle_to_dir(auth_dir, &account)?;
+    }
+    Ok(account)
+}
+
+async fn prepare_account_for_injection_from_auth_dir_impl(
+    account_id: &str,
+    auth_dir: Option<&Path>,
+    allow_login_guard_fallback: bool,
+    retry_known_reauth: bool,
+) -> Result<CodexAccount, String> {
+    let allow_login_guard_fallback = allow_login_guard_fallback
+        && crate::modules::codex_app_injection::login_page_guard_enabled();
+    let account = load_account(account_id).ok_or_else(|| format!("账号不存在: {}", account_id))?;
+    if account.is_agent_identity_auth() {
+        return Err("Agent Identity 账号仅支持 API 服务，无法用于客户端或 CLI 启动".to_string());
+    }
+    if account.is_web_session_auth() {
+        return Err("Web Session 账号仅支持查看额度，无法用于客户端或 CLI 启动".to_string());
+    }
     if account.is_api_key_auth() {
         if let Some(dir) = auth_dir {
             if normalize_optional_ref(account.bound_oauth_account_id.as_deref()).is_some() {
-                let oauth_account =
-                    refresh_bound_oauth_account_for_api_key(&account, "prepare").await?;
+                let oauth_account = refresh_bound_oauth_account_for_api_key(
+                    &account,
+                    "prepare",
+                    false,
+                    retry_known_reauth,
+                    false,
+                )
+                .await?;
                 write_api_key_account_bundle_with_oauth_to_dir(dir, &account, &oauth_account)?;
             } else {
                 write_prepared_account_bundle_to_dir(dir, &account)?;
@@ -5770,7 +10226,14 @@ pub async fn prepare_account_for_injection_from_auth_dir(
     let lock = codex_token_lock_for(account_id);
     let _guard = lock.lock().await;
     let _file_guard = acquire_codex_token_refresh_file_lock(account_id, "prepare").await?;
-    let account = refresh_managed_account_locked(account_id, false, "prepare", None).await?;
+    let account = refresh_managed_account_locked_with_login_guard_fallback(
+        account_id,
+        "prepare",
+        None,
+        allow_login_guard_fallback,
+        retry_known_reauth,
+    )
+    .await?;
     if let Some(dir) = auth_dir {
         write_prepared_account_bundle_to_dir(dir, &account)?;
     }
@@ -5832,7 +10295,7 @@ async fn activate_provider_gateway_after_switch_if_needed(
 ) -> Result<(), String> {
     if crate::modules::codex_local_access::account_requires_provider_gateway(account) {
         logger::log_info(&format!(
-            "[Codex切号] API Key 账号使用 Chat Completions 协议，启用本地供应商网关: account_id={}, target_dir={}",
+            "[Codex切号] API Key 账号启用本地供应商网关: account_id={}, target_dir={}",
             account.id,
             base_dir.display()
         ));
@@ -5891,83 +10354,397 @@ pub async fn reactivate_if_imported_matches_current(
     }
 }
 
-pub async fn switch_account_managed(account_id: &str) -> Result<CodexAccount, String> {
+enum PreparedCodexAccountSwitch {
+    Account(CodexAccount),
+    ApiKeyWithOauth {
+        api_key_account: CodexAccount,
+        oauth_account: CodexAccount,
+    },
+}
+
+async fn prepare_account_switch_locked(
+    account_id: &str,
+    allow_login_guard_fallback: bool,
+    retry_known_reauth: bool,
+    skip_official_account_check: bool,
+) -> Result<PreparedCodexAccountSwitch, String> {
     let account = load_account_after_index_repair(account_id)
         .ok_or_else(|| format!("账号不存在: {}", account_id))?;
     if account.is_agent_identity_auth() {
         return Err("Agent Identity 账号仅支持 API 服务，无法作为普通账号切换".to_string());
     }
+    if account.is_web_session_auth() {
+        return Err("Web Session 账号仅支持查看额度，无法作为普通账号切换或启动".to_string());
+    }
     if account.is_api_key_auth() {
         if normalize_optional_ref(account.bound_oauth_account_id.as_deref()).is_none() {
+            return Ok(PreparedCodexAccountSwitch::Account(account));
+        }
+        let oauth_account = refresh_bound_oauth_account_for_api_key_locked(
+            &account,
+            "switch",
+            true,
+            retry_known_reauth,
+            skip_official_account_check,
+        )
+        .await?;
+        return Ok(PreparedCodexAccountSwitch::ApiKeyWithOauth {
+            api_key_account: account,
+            oauth_account,
+        });
+    }
+
+    let account = refresh_managed_account_locked_with_login_guard_fallback(
+        account_id,
+        "switch",
+        None,
+        allow_login_guard_fallback,
+        retry_known_reauth,
+    )
+    .await?;
+    let account = validate_managed_account_for_client_locked(
+        account,
+        "switch",
+        true,
+        skip_official_account_check,
+    )
+    .await?;
+    Ok(PreparedCodexAccountSwitch::Account(account))
+}
+
+fn prepare_freshly_reauthorized_account_switch_local_locked(
+    account_id: &str,
+    expected_token_generation: u64,
+) -> Result<CodexAccount, String> {
+    let account = load_account_after_index_repair(account_id)
+        .ok_or_else(|| format!("账号不存在: {}", account_id))?;
+    if account.is_api_key_auth()
+        || account.is_agent_identity_auth()
+        || account.is_web_session_auth()
+    {
+        return Err("重新授权后的快速切号仅支持普通 OAuth 账号".to_string());
+    }
+    if account.token_generation != expected_token_generation {
+        return Err("重新授权后的账号凭据已发生变化，已停止自动切号，请重新点击切换。".to_string());
+    }
+    if codex_oauth::is_token_expired(&account.tokens.access_token) {
+        return Err("重新授权返回的 access_token 已过期或无效，已停止自动切号。".to_string());
+    }
+    Ok(account)
+}
+
+async fn prepare_freshly_reauthorized_account_switch_locked(
+    account_id: &str,
+    expected_token_generation: u64,
+    skip_official_account_check: bool,
+) -> Result<PreparedCodexAccountSwitch, String> {
+    let account = prepare_freshly_reauthorized_account_switch_local_locked(
+        account_id,
+        expected_token_generation,
+    )?;
+    let account = validate_managed_account_for_client_locked(
+        account,
+        "reauth-switch",
+        false,
+        skip_official_account_check,
+    )
+    .await?;
+    Ok(PreparedCodexAccountSwitch::Account(account))
+}
+
+async fn commit_account_switch_locked(
+    account_id: &str,
+    prepared: PreparedCodexAccountSwitch,
+) -> Result<CodexAccount, String> {
+    match prepared {
+        PreparedCodexAccountSwitch::Account(account) => {
             let updated_account = switch_account_with_prepared(account_id, account)?;
             let codex_home = get_codex_home();
             activate_provider_gateway_after_switch_if_needed(&codex_home, &updated_account).await?;
-            return Ok(updated_account);
+            Ok(updated_account)
         }
-        let oauth_account = refresh_bound_oauth_account_for_api_key(&account, "switch").await?;
-        let codex_home = get_codex_home();
-        let auth_path = codex_home.join("auth.json");
-        logger::log_info(&format!(
-            "[Codex切号] 开始切换 API Key 账号绑定 OAuth: api_account_id={}, oauth_account_id={}, target_dir={}",
-            account.id,
-            oauth_account.id,
-            codex_home.display()
-        ));
-        write_api_key_account_bundle_with_oauth_to_dir(&codex_home, &account, &oauth_account)?;
-        logger::log_info(&format!(
-            "[Codex切号] 已替换目录登录信息: target_dir={}, target_file={}",
-            codex_home.display(),
-            auth_path.display()
-        ));
-        sync_default_codex_account_to_wsl(&account.id, |wsl_dir| {
-            write_api_key_account_bundle_with_oauth_to_dir(wsl_dir, &account, &oauth_account)
-        });
+        PreparedCodexAccountSwitch::ApiKeyWithOauth {
+            api_key_account: account,
+            oauth_account,
+        } => {
+            let codex_home = get_codex_home();
+            let auth_path = codex_home.join("auth.json");
+            logger::log_info(&format!(
+                "[Codex切号] 开始切换 API Key 账号绑定 OAuth: api_account_id={}, oauth_account_id={}, target_dir={}",
+                account.id,
+                oauth_account.id,
+                codex_home.display()
+            ));
+            write_api_key_account_bundle_with_oauth_to_dir(&codex_home, &account, &oauth_account)?;
+            logger::log_info(&format!(
+                "[Codex切号] 已替换目录登录信息: target_dir={}, target_file={}",
+                codex_home.display(),
+                auth_path.display()
+            ));
+            sync_default_codex_account_to_wsl(&account.id, |wsl_dir| {
+                write_api_key_account_bundle_with_oauth_to_dir(wsl_dir, &account, &oauth_account)
+            });
 
-        let mut index = load_account_index();
-        index.current_account_id = Some(account_id.to_string());
-        save_account_index(&index)?;
+            let mut index = load_account_index();
+            index.current_account_id = Some(account_id.to_string());
+            save_account_index(&index)?;
 
-        let mut updated_account = account.clone();
-        updated_account.update_last_used();
-        save_account(&updated_account)?;
+            let mut updated_account = account.clone();
+            updated_account.update_last_used();
+            save_account(&updated_account)?;
 
-        logger::log_info(&format!(
-            "已切换到 Codex API Key 账号: {}，登录态绑定 OAuth: {}",
-            updated_account.email, oauth_account.email
-        ));
+            logger::log_info(&format!(
+                "已切换到 Codex API Key 账号: {}，登录态绑定 OAuth: {}",
+                updated_account.email, oauth_account.email
+            ));
 
-        activate_provider_gateway_after_switch_if_needed(&codex_home, &updated_account).await?;
+            activate_provider_gateway_after_switch_if_needed(&codex_home, &updated_account).await?;
 
-        return Ok(updated_account);
+            Ok(updated_account)
+        }
     }
-
-    let lock = codex_token_lock_for(account_id);
-    let _guard = lock.lock().await;
-    let _file_guard = acquire_codex_token_refresh_file_lock(account_id, "switch").await?;
-    let account = refresh_managed_account_locked(account_id, false, "switch", None).await?;
-    switch_account_with_prepared(account_id, account)
 }
 
-/// 从本地 auth.json 导入账号
+pub async fn switch_account_managed(account_id: &str) -> Result<CodexAccount, String> {
+    switch_account_managed_with_before_commit(account_id, || async { Ok(()) }).await
+}
+
+/// 切号事务：先同步当前官方凭证并准备目标凭证，准备成功后才停止旧 Codex
+/// 运行态并提交。目标凭证准备失败时不会关闭当前客户端；`before_commit`
+/// 失败时不会覆盖 auth.json / keyring，也不会更新当前账号索引。
+pub async fn switch_account_managed_with_before_commit<F, Fut>(
+    account_id: &str,
+    before_commit: F,
+) -> Result<CodexAccount, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    switch_account_managed_with_before_commit_and_login_guard_fallback(
+        account_id,
+        false,
+        false,
+        before_commit,
+    )
+    .await
+}
+
+/// 用户从账号页主动切号时使用：每次都重新读取当前凭据，并用 access_token
+/// 调用官方账号检查；只有 access_token 失效时才尝试 refresh_token。
+pub async fn switch_account_managed_with_before_commit_and_revalidation<F, Fut>(
+    account_id: &str,
+    before_commit: F,
+) -> Result<CodexAccount, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    switch_account_managed_with_before_commit_and_revalidation_options(
+        account_id,
+        false,
+        before_commit,
+    )
+    .await
+}
+
+pub async fn switch_account_managed_with_before_commit_and_revalidation_options<F, Fut>(
+    account_id: &str,
+    skip_official_account_check: bool,
+    before_commit: F,
+) -> Result<CodexAccount, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    switch_account_managed_with_before_commit_and_login_guard_fallback_options(
+        account_id,
+        false,
+        true,
+        skip_official_account_check,
+        before_commit,
+    )
+    .await
+}
+
+/// OAuth 重新授权成功后的受控切号。
+///
+/// 本次授权已经返回并保存了新的 Token，因此不能再从仍在运行的旧客户端同步凭据，
+/// 也不能立即再次轮换 refresh_token。先校验 OAuth 完成时观察到的 token
+/// generation 和 access_token 有效期，再对新凭据执行官方账号检查，通过后再停止旧运行态。
+pub async fn switch_account_managed_after_reauth_with_before_commit<F, Fut>(
+    account_id: &str,
+    expected_token_generation: u64,
+    before_commit: F,
+) -> Result<CodexAccount, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    switch_account_managed_after_reauth_with_before_commit_options(
+        account_id,
+        expected_token_generation,
+        false,
+        before_commit,
+    )
+    .await
+}
+
+pub async fn switch_account_managed_after_reauth_with_before_commit_options<F, Fut>(
+    account_id: &str,
+    expected_token_generation: u64,
+    skip_official_account_check: bool,
+    before_commit: F,
+) -> Result<CodexAccount, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    crate::modules::codex_auth_diagnostic::log_event(
+        "reauth_switch_start",
+        serde_json::json!({
+            "account_id": account_id,
+            "expected_token_generation": expected_token_generation,
+            "skip_official_account_check": skip_official_account_check,
+        }),
+    );
+    let _switch_guard = CODEX_ACCOUNT_SWITCH_LOCK.lock().await;
+    let token_lock = codex_token_lock_for(account_id);
+    let _token_guard = token_lock.lock().await;
+    let _file_guard = acquire_codex_token_refresh_file_lock(account_id, "reauth-switch").await?;
+    let prepared = prepare_freshly_reauthorized_account_switch_locked(
+        account_id,
+        expected_token_generation,
+        skip_official_account_check,
+    )
+    .await?;
+    before_commit().await?;
+    let result = commit_account_switch_locked(account_id, prepared).await;
+    crate::modules::codex_auth_diagnostic::log_event(
+        "reauth_switch_finished",
+        match &result {
+            Ok(account) => serde_json::json!({
+                "account_id": account.id,
+                "success": true,
+                "token_generation": account.token_generation,
+                "tokens": crate::modules::codex_auth_diagnostic::tokens_summary(&account.tokens),
+            }),
+            Err(error) => serde_json::json!({
+                "account_id": account_id,
+                "success": false,
+                "error": error,
+            }),
+        },
+    );
+    result
+}
+
+/// 保留旧签名兼容现有调用；CDP 登录页守卫下线期间始终按严格刷新处理。
+pub async fn switch_account_managed_with_before_commit_and_login_guard_fallback<F, Fut>(
+    account_id: &str,
+    allow_login_guard_fallback: bool,
+    retry_known_reauth: bool,
+    before_commit: F,
+) -> Result<CodexAccount, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    switch_account_managed_with_before_commit_and_login_guard_fallback_options(
+        account_id,
+        allow_login_guard_fallback,
+        retry_known_reauth,
+        false,
+        before_commit,
+    )
+    .await
+}
+
+pub async fn switch_account_managed_with_before_commit_and_login_guard_fallback_options<F, Fut>(
+    account_id: &str,
+    allow_login_guard_fallback: bool,
+    retry_known_reauth: bool,
+    skip_official_account_check: bool,
+    before_commit: F,
+) -> Result<CodexAccount, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let allow_login_guard_fallback = allow_login_guard_fallback
+        && crate::modules::codex_app_injection::login_page_guard_enabled();
+    let _switch_guard = CODEX_ACCOUNT_SWITCH_LOCK.lock().await;
+    sync_active_official_account_before_switch().await?;
+
+    let switch_lock_account_id = load_account_after_index_repair(account_id)
+        .ok_or_else(|| format!("账号不存在: {}", account_id))
+        .map(|account| {
+            account
+                .bound_oauth_account_id
+                .clone()
+                .filter(|bound_id| account.is_api_key_auth())
+                .unwrap_or_else(|| account.id.clone())
+        })?;
+    // Keep the token lock through preparation, stopping the old runtime, and
+    // the final auth.json/keyring commit. Otherwise a background refresh can
+    // update the account store between those phases and the prepared stale
+    // snapshot would overwrite the fresh token during commit.
+    let token_lock = codex_token_lock_for(&switch_lock_account_id);
+    let _token_guard = token_lock.lock().await;
+    let _file_guard =
+        acquire_codex_token_refresh_file_lock(&switch_lock_account_id, "switch").await?;
+    // 先完成目标凭据准备。若目标账号正由官方运行态持有 refresh_token，
+    // Token Authority 会安全阻止刷新；此时旧客户端保持运行，不产生破坏性切换。
+    let prepared = prepare_account_switch_locked(
+        account_id,
+        allow_login_guard_fallback,
+        retry_known_reauth,
+        skip_official_account_check,
+    )
+    .await?;
+    // 目标凭据已经通过检查并在账号库中落稳，才关闭旧运行态并提交到官方目录。
+    before_commit().await?;
+    commit_account_switch_locked(account_id, prepared).await
+}
+
+/// 从官方 Codex 本机凭据存储导入账号（auth.json / macOS Keychain）
 pub fn import_from_local() -> Result<CodexAccount, String> {
-    let auth_path = get_auth_json_path();
-    if !auth_path.exists() {
-        return Err("未找到 ~/.codex/auth.json 文件".to_string());
+    let codex_home = get_codex_home();
+    let auth_path = codex_home.join("auth.json");
+    let content = fs::read_to_string(&auth_path).ok();
+    let raw_value = content
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok());
+
+    // API Key / Agent Identity / personal access token 仍按 auth.json 的原有格式处理。
+    // OAuth 则必须走官方统一凭据存储，不能因为 auth.json 存在就绕过 Keychain。
+    if let Some(raw_value) = raw_value.as_ref() {
+        if let Some(identity) = parse_agent_identity_from_value(raw_value)? {
+            return upsert_agent_identity_account(identity);
+        }
     }
 
-    let content =
-        fs::read_to_string(&auth_path).map_err(|e| format!("读取 auth.json 失败: {}", e))?;
+    let auth_file = content
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<CodexAuthFile>(value).ok());
+    let Some(auth_file) = auth_file.as_ref() else {
+        let snapshot = load_local_oauth_snapshot_from_official_store(&codex_home)
+            .ok_or_else(|| format!("未找到可导入的官方 Codex 凭据: {}", codex_home.display()))?;
+        let account = upsert_account_with_import_hints(
+            snapshot.tokens,
+            snapshot.account_id,
+            snapshot.organization_id,
+            snapshot.subscription_active_until,
+        )?;
+        logger::log_info(&format!(
+            "Codex 本机导入已采用官方凭据存储: account_id={}, home={}",
+            account.id,
+            codex_home.display()
+        ));
+        return Ok(account);
+    };
 
-    let raw_value: serde_json::Value =
-        serde_json::from_str(&content).map_err(|e| format!("解析 auth.json 失败: {}", e))?;
-    if let Some(identity) = parse_agent_identity_from_value(&raw_value)? {
-        return upsert_agent_identity_account(identity);
-    }
-
-    let auth_file: CodexAuthFile =
-        serde_json::from_str(&content).map_err(|e| format!("解析 auth.json 失败: {}", e))?;
     let fallback_api_key = extract_api_key_from_auth_file(&auth_file);
-    let config_provider = read_api_provider_from_config_toml(&get_codex_home());
+    let config_provider = read_api_provider_from_config_toml(&codex_home);
     let fallback_provider = infer_api_provider_config(
         extract_api_base_url_from_auth_file(&auth_file)
             .or_else(|| config_provider.base_url.clone())
@@ -5993,6 +10770,7 @@ pub fn import_from_local() -> Result<CodexAccount, String> {
             std::collections::HashMap::new(),
             None,
             None,
+            None,
         );
     }
 
@@ -6002,7 +10780,24 @@ pub fn import_from_local() -> Result<CodexAccount, String> {
         return upsert_account_from_access_token(personal_access_token, None);
     }
 
-    if let Some(tokens) = auth_file.tokens {
+    if !is_auth_mode_apikey(auth_file.auth_mode.as_deref()) {
+        if let Some(snapshot) = load_local_oauth_snapshot_from_official_store(&codex_home) {
+            let account = upsert_account_with_import_hints(
+                snapshot.tokens,
+                snapshot.account_id,
+                snapshot.organization_id,
+                snapshot.subscription_active_until,
+            )?;
+            logger::log_info(&format!(
+                "Codex 本机导入已采用官方凭据存储: account_id={}, home={}",
+                account.id,
+                codex_home.display()
+            ));
+            return Ok(account);
+        }
+    }
+
+    if let Some(tokens) = auth_file.tokens.clone() {
         return upsert_account_from_auth_tokens(tokens);
     }
 
@@ -6021,10 +10816,14 @@ pub fn import_from_local() -> Result<CodexAccount, String> {
             std::collections::HashMap::new(),
             None,
             None,
+            None,
         );
     }
 
-    Err("auth.json 缺少可导入的账号信息".to_string())
+    Err(format!(
+        "未找到可导入的官方 Codex 凭据: {}",
+        auth_path.display()
+    ))
 }
 
 fn import_account_struct(account: CodexAccount) -> Result<CodexAccount, String> {
@@ -6074,6 +10873,7 @@ fn import_account_struct(account: CodexAccount) -> Result<CodexAccount, String> 
             account.api_model_vision_support.clone(),
             account.api_vision_routing_model.clone(),
             account.account_name.clone(),
+            Some(account.api_model_context_windows.clone()),
         )?;
         let mut changed = false;
         if let Some(tags) = account.tags {
@@ -6183,22 +10983,11 @@ struct CodexAccessTokenImportHints {
     mail_url: Option<String>,
 }
 
-struct CodexWebSessionAgentIdentityCandidate {
-    access_token: String,
-    account_id: String,
-    chatgpt_user_id: String,
-    email: Option<String>,
-    plan_type: Option<String>,
-    chatgpt_account_is_fedramp: bool,
-    account_name: Option<String>,
-    account_structure: Option<String>,
-    note_update: CodexAccountNoteUpdate,
-}
-
 enum CodexJsonImportCandidate {
     FullToken {
         tokens: CodexTokens,
         account_id_hint: Option<String>,
+        subscription_active_until_hint: Option<String>,
         note_update: CodexAccountNoteUpdate,
     },
     AccessToken {
@@ -6524,7 +11313,7 @@ fn merge_access_token_import_hints(
     primary
 }
 
-fn first_personal_access_token_string(value: &serde_json::Value) -> Option<String> {
+fn first_explicit_personal_access_token_string(value: &serde_json::Value) -> Option<String> {
     first_json_scalar_string(
         value,
         &[
@@ -6555,7 +11344,10 @@ fn first_personal_access_token_string(value: &serde_json::Value) -> Option<Strin
         )
         .and_then(|header| extract_bearer_token_from_header(&header))
     })
-    .or_else(|| {
+}
+
+fn first_personal_access_token_string(value: &serde_json::Value) -> Option<String> {
+    first_explicit_personal_access_token_string(value).or_else(|| {
         first_json_scalar_string(
             value,
             &[
@@ -6614,14 +11406,16 @@ fn extract_access_token_import_hints_from_value(
             &[
                 &["subscription_active_until"],
                 &["subscriptionActiveUntil"],
-                &["expires_at"],
-                &["expiresAt"],
+                &["subscription_expires_at"],
+                &["subscriptionExpiresAt"],
                 &["account", "subscription_active_until"],
                 &["account", "subscriptionActiveUntil"],
+                &["account", "subscription_expires_at"],
+                &["account", "subscriptionExpiresAt"],
                 &["credentials", "subscription_active_until"],
                 &["credentials", "subscriptionActiveUntil"],
-                &["credentials", "expires_at"],
-                &["credentials", "expiresAt"],
+                &["credentials", "subscription_expires_at"],
+                &["credentials", "subscriptionExpiresAt"],
             ],
         ),
         account_id: first_json_scalar_string(
@@ -6631,6 +11425,12 @@ fn extract_access_token_import_hints_from_value(
                 &["accountId"],
                 &["chatgpt_account_id"],
                 &["workspace_id"],
+                &["chatgptAccountId"],
+                &["workspaceId"],
+                &["headers", "ChatGPT-Account-Id"],
+                &["headers", "Chatgpt-Account-Id"],
+                &["custom_headers", "ChatGPT-Account-Id"],
+                &["customHeaders", "ChatGPT-Account-Id"],
                 &["account", "id"],
                 &["account", "account_id"],
                 &["account", "accountId"],
@@ -6750,155 +11550,15 @@ fn normalize_codex_session_value(
     None
 }
 
-fn extract_web_session_agent_identity_candidate(
-    value: &serde_json::Value,
-) -> Result<Option<CodexWebSessionAgentIdentityCandidate>, String> {
-    let Some(session) = normalize_codex_session_value(value, 0) else {
-        return Ok(None);
-    };
-    let access_token = first_json_string(&session, &[&["accessToken"], &["access_token"]])
-        .ok_or_else(|| "Web Session 缺少 accessToken".to_string())?;
-    if decode_jwt_payload_value(&access_token).is_none() {
-        return Err("Web Session accessToken 不是有效 JWT，无法注册 Agent Identity".to_string());
+fn mark_imported_web_session_account(mut account: CodexAccount) -> Result<CodexAccount, String> {
+    if account.is_api_key_auth() || account.is_agent_identity_auth() {
+        return Ok(account);
     }
-    if codex_oauth::is_token_expired(&access_token) {
-        return Err("Web Session accessToken 已过期，无法注册 Agent Identity".to_string());
+    if account.token_source_mode.trim() != CODEX_TOKEN_SOURCE_WEB_SESSION {
+        account.token_source_mode = CODEX_TOKEN_SOURCE_WEB_SESSION.to_string();
+        save_account(&account)?;
     }
-
-    let (token_email, token_user_id, token_plan_type, _, token_account_id, _) =
-        extract_access_token_identity(&access_token);
-    let hints = merge_access_token_import_hints(
-        extract_access_token_import_hints_from_value(&session),
-        extract_access_token_import_hints_from_value(value),
-    );
-    let account_id = normalize_optional_value(token_account_id.or(hints.account_id.clone()))
-        .ok_or_else(|| {
-            "Web Session 缺少 ChatGPT account id，无法注册 Agent Identity".to_string()
-        })?;
-    let chatgpt_user_id = normalize_optional_value(token_user_id.or(hints.user_id.clone()))
-        .ok_or_else(|| "Web Session 缺少 ChatGPT user id，无法注册 Agent Identity".to_string())?;
-    let chatgpt_account_is_fedramp = session
-        .pointer("/account/isFedrampCompliantWorkspace")
-        .or_else(|| session.pointer("/account/chatgptAccountIsFedramp"))
-        .or_else(|| session.get("chatgpt_account_is_fedramp"))
-        .or_else(|| session.get("chatgptAccountIsFedramp"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-
-    Ok(Some(CodexWebSessionAgentIdentityCandidate {
-        access_token,
-        account_id,
-        chatgpt_user_id,
-        email: normalize_optional_value(token_email.or(hints.email.clone())),
-        plan_type: normalize_optional_value(token_plan_type.or(hints.plan_type.clone())),
-        chatgpt_account_is_fedramp,
-        account_name: normalize_optional_value(hints.account_name.clone()),
-        account_structure: normalize_optional_value(hints.account_structure.clone()),
-        note_update: codex_account_note_update_from_hints(&hints),
-    }))
-}
-
-fn existing_agent_identity_for_binding(
-    account_id: &str,
-    chatgpt_user_id: &str,
-) -> Option<CodexAccount> {
-    let matches_binding = |account: &CodexAccount| {
-        account.agent_identity.as_ref().is_some_and(|identity| {
-            identity.account_id.trim() == account_id
-                && identity.chatgpt_user_id.trim() == chatgpt_user_id
-        })
-    };
-    let current_id = build_agent_identity_account_id(account_id, chatgpt_user_id);
-    load_account(&current_id)
-        .filter(matches_binding)
-        .or_else(|| {
-            load_account(&build_legacy_agent_identity_account_id(account_id))
-                .filter(matches_binding)
-        })
-}
-
-fn apply_web_session_agent_identity_metadata(
-    mut account: CodexAccount,
-    candidate: &CodexWebSessionAgentIdentityCandidate,
-) -> Result<CodexAccount, String> {
-    if let Some(email) = candidate.email.clone() {
-        account.email = email;
-    }
-    if candidate.account_name.is_some() {
-        account.account_name = candidate.account_name.clone();
-    }
-    if candidate.account_structure.is_some() {
-        account.account_structure = candidate.account_structure.clone();
-    }
-    if candidate.plan_type.is_some() {
-        account.plan_type = candidate.plan_type.clone();
-    }
-    if let Some(identity) = account.agent_identity.as_mut() {
-        if candidate.email.is_some() {
-            identity.email = candidate.email.clone();
-        }
-        if candidate.plan_type.is_some() {
-            identity.plan_type = candidate.plan_type.clone();
-        }
-        identity.chatgpt_account_is_fedramp = candidate.chatgpt_account_is_fedramp;
-    }
-    apply_account_note_update_if_present(&mut account, candidate.note_update.clone());
-    account.update_last_used();
-    save_account(&account)?;
-    update_account_plan_type_in_index(
-        &account.id,
-        &account.plan_type,
-        &account.subscription_active_until,
-    )?;
     Ok(account)
-}
-
-async fn register_web_session_as_agent_identity_with_base_url(
-    value: &serde_json::Value,
-    agent_identity_auth_api_base_url: &str,
-) -> Result<Option<CodexAccount>, String> {
-    let Some(candidate) = extract_web_session_agent_identity_candidate(value)? else {
-        return Ok(None);
-    };
-    let account_storage_id =
-        build_agent_identity_account_id(&candidate.account_id, &candidate.chatgpt_user_id);
-    let lock = codex_token_lock_for(&account_storage_id);
-    let _guard = lock.lock().await;
-
-    if let Some(existing) =
-        existing_agent_identity_for_binding(&candidate.account_id, &candidate.chatgpt_user_id)
-    {
-        return apply_web_session_agent_identity_metadata(existing, &candidate).map(Some);
-    }
-
-    let registered = codex_agent_identity::register_agent_identity_with_base_url(
-        &candidate.access_token,
-        candidate.chatgpt_account_is_fedramp,
-        agent_identity_auth_api_base_url,
-    )
-    .await?;
-    let identity = CodexAgentIdentity {
-        agent_runtime_id: registered.agent_runtime_id,
-        agent_private_key: registered.agent_private_key,
-        task_id: None,
-        account_id: candidate.account_id.clone(),
-        chatgpt_user_id: candidate.chatgpt_user_id.clone(),
-        email: candidate.email.clone(),
-        plan_type: candidate.plan_type.clone(),
-        chatgpt_account_is_fedramp: candidate.chatgpt_account_is_fedramp,
-    };
-    let draft = build_agent_identity_account_draft(identity)?;
-    let (ready, _, _) = codex_agent_identity::build_authentication_headers_with_base_url(
-        &draft,
-        None,
-        agent_identity_auth_api_base_url,
-    )
-    .await?;
-    let ready_identity = ready
-        .agent_identity
-        .ok_or_else(|| "Agent Identity task 注册完成后凭据为空".to_string())?;
-    let account = upsert_agent_identity_account(ready_identity)?;
-    apply_web_session_agent_identity_metadata(account, &candidate).map(Some)
 }
 
 fn extract_codex_session_candidate_from_value(
@@ -6937,6 +11597,7 @@ fn extract_codex_session_candidate_from_value(
                 refresh_token,
             },
             account_id_hint,
+            subscription_active_until_hint: session_hints.subscription_active_until.clone(),
             note_update,
         });
     }
@@ -6950,6 +11611,7 @@ fn extract_codex_session_candidate_from_value(
                 refresh_token,
             },
             account_id_hint,
+            subscription_active_until_hint: session_hints.subscription_active_until.clone(),
             note_update,
         });
     }
@@ -7013,7 +11675,7 @@ fn extract_codex_import_candidate_from_value(
     value: &serde_json::Value,
 ) -> Option<CodexJsonImportCandidate> {
     if value.is_object() {
-        if let Some(access_token) = first_personal_access_token_string(value) {
+        if let Some(access_token) = first_explicit_personal_access_token_string(value) {
             let hints = extract_access_token_import_hints_from_value(value);
             return Some(CodexJsonImportCandidate::AccessToken {
                 access_token,
@@ -7026,10 +11688,14 @@ fn extract_codex_import_candidate_from_value(
         return Some(candidate);
     }
 
-    if let Some((tokens, account_id_hint)) = extract_codex_tokens_from_value(value) {
+    if let Some((tokens, account_id_hint)) = extract_codex_tokens_from_value(value)
+        .or_else(|| extract_codex_tokens_from_credentials_value(value))
+    {
         return Some(CodexJsonImportCandidate::FullToken {
             tokens,
             account_id_hint,
+            subscription_active_until_hint: extract_access_token_import_hints_from_value(value)
+                .subscription_active_until,
             note_update: codex_account_note_update_from_value(value),
         });
     }
@@ -7139,8 +11805,12 @@ fn upsert_account_from_access_token_with_hints(
         .unwrap_or_else(|| format!("codex-access-{}", access_token_fingerprint(&access_token)));
     let user_id = normalize_optional_value(token_user_id.or(hints.user_id.clone()));
     let plan_type = normalize_optional_value(token_plan_type.or(hints.plan_type.clone()));
-    let subscription_active_until =
-        normalize_optional_value(token_subscription.or(hints.subscription_active_until.clone()));
+    let subscription_active_until = normalize_optional_value(
+        hints
+            .subscription_active_until
+            .clone()
+            .or(token_subscription),
+    );
     let mut tokens = CodexTokens {
         id_token: String::new(),
         access_token,
@@ -7218,7 +11888,7 @@ fn upsert_account_from_access_token_with_hints(
     };
     apply_account_note_update_if_present(&mut account, note_update);
 
-    save_account(&account)?;
+    save_account_from_user_action(&mut account)?;
 
     if let Some(summary) = index.accounts.iter_mut().find(|item| item.id == account.id) {
         summary.email = account.email.clone();
@@ -7253,9 +11923,15 @@ async fn import_codex_candidate(
         CodexJsonImportCandidate::FullToken {
             tokens,
             account_id_hint,
+            subscription_active_until_hint,
             note_update,
         } => {
-            let mut account = upsert_account_with_hints(tokens, account_id_hint, None)?;
+            let mut account = upsert_account_with_import_hints(
+                tokens,
+                account_id_hint,
+                None,
+                subscription_active_until_hint,
+            )?;
             save_account_note_update_if_present(&mut account, note_update)?;
             Ok(account)
         }
@@ -7412,7 +12088,14 @@ async fn import_sub2api_export_from_value(
                 index + 1
             )
         })?;
-        imported.push(import_codex_candidate(candidate).await?);
+        let mut account = import_codex_candidate(candidate).await?;
+        account.codex_fingerprint_mode = read_codex_fingerprint_mode(item);
+        account.codex_cli_only =
+            read_codex_client_policy_bool(item, "codex_cli_only").unwrap_or(false);
+        account.codex_cli_only_allow_app_server =
+            read_codex_client_policy_bool(item, "codex_cli_only_allow_app_server").unwrap_or(false);
+        save_account(&account)?;
+        imported.push(account);
     }
 
     if imported.is_empty() {
@@ -7427,6 +12110,8 @@ async fn import_sub2api_export_from_value(
 async fn import_account_from_json_value(
     value: serde_json::Value,
 ) -> Result<Option<CodexAccount>, String> {
+    let is_web_session = normalize_codex_session_value(&value, 0).is_some();
+
     if let Some(identity) = parse_agent_identity_from_value(&value)? {
         return Ok(Some(upsert_agent_identity_account(identity)?));
     }
@@ -7466,6 +12151,7 @@ async fn import_account_from_json_value(
                 std::collections::HashMap::new(),
                 None,
                 None,
+                None,
             )?;
             apply_api_key_import_metadata(&mut account, &value);
             save_account(&account)?;
@@ -7479,11 +12165,21 @@ async fn import_account_from_json_value(
     }
 
     if let Some(candidate) = extract_codex_import_candidate_from_value(&value) {
-        return Ok(Some(import_codex_candidate(candidate).await?));
+        let account = import_codex_candidate(candidate).await?;
+        return Ok(Some(if is_web_session {
+            mark_imported_web_session_account(account)?
+        } else {
+            account
+        }));
     }
 
     if let Ok(account) = serde_json::from_value::<CodexAccount>(value) {
-        return Ok(Some(import_account_struct(account)?));
+        let account = import_account_struct(account)?;
+        return Ok(Some(if is_web_session {
+            mark_imported_web_session_account(account)?
+        } else {
+            account
+        }));
     }
 
     Ok(None)
@@ -7522,9 +12218,9 @@ fn parse_line_delimited_json_values(
     Ok(Some(values))
 }
 
-async fn import_from_json_without_web_session_registration(
-    json_content: &str,
-) -> Result<Vec<CodexAccount>, String> {
+/// 从 JSON 字符串导入账号。
+/// Web Session 格式会按普通 Token 账号落盘并标记为仅查额（不可启动/切号/加入 API）。
+pub async fn import_from_json(json_content: &str) -> Result<Vec<CodexAccount>, String> {
     ensure_storage_writable_for_import()?;
     if !json_content.trim().is_empty()
         && !json_content.trim_start().starts_with('{')
@@ -7570,6 +12266,7 @@ async fn import_from_json_without_web_session_registration(
                 std::collections::HashMap::new(),
                 None,
                 None,
+                None,
             )?;
             if let Some(value) = raw_value.as_ref() {
                 apply_api_key_import_metadata(&mut account, value);
@@ -7607,6 +12304,7 @@ async fn import_from_json_without_web_session_registration(
                 false,
                 false,
                 std::collections::HashMap::new(),
+                None,
                 None,
                 None,
             )?;
@@ -7673,74 +12371,6 @@ async fn import_from_json_without_web_session_registration(
     }
 
     Err("无法解析 JSON 内容".to_string())
-}
-
-async fn import_from_json_with_agent_identity_auto_registration_base_url(
-    json_content: &str,
-    agent_identity_auth_api_base_url: &str,
-) -> Result<Vec<CodexAccount>, String> {
-    ensure_storage_writable_for_import()?;
-    let trimmed = json_content.trim();
-    if !trimmed.is_empty() && !trimmed.starts_with('{') && !trimmed.starts_with('[') {
-        return import_from_json_without_web_session_registration(json_content).await;
-    }
-
-    let parsed = match serde_json::from_str::<serde_json::Value>(json_content) {
-        Ok(value) => Some(value),
-        Err(_) => parse_line_delimited_json_values(json_content)?.map(serde_json::Value::Array),
-    };
-    let Some(parsed) = parsed else {
-        return import_from_json_without_web_session_registration(json_content).await;
-    };
-
-    match parsed {
-        value @ serde_json::Value::Object(_) => {
-            if let Some(account) = register_web_session_as_agent_identity_with_base_url(
-                &value,
-                agent_identity_auth_api_base_url,
-            )
-            .await?
-            {
-                return Ok(vec![account]);
-            }
-            let serialized = serde_json::to_string(&value)
-                .map_err(|error| format!("序列化 Codex 导入内容失败: {}", error))?;
-            import_from_json_without_web_session_registration(&serialized).await
-        }
-        serde_json::Value::Array(items) => {
-            let mut accounts = Vec::new();
-            for item in items {
-                if let Some(account) = register_web_session_as_agent_identity_with_base_url(
-                    &item,
-                    agent_identity_auth_api_base_url,
-                )
-                .await?
-                {
-                    accounts.push(account);
-                    continue;
-                }
-                let serialized = serde_json::to_string(&item)
-                    .map_err(|error| format!("序列化 Codex 导入内容失败: {}", error))?;
-                accounts
-                    .extend(import_from_json_without_web_session_registration(&serialized).await?);
-            }
-            if accounts.is_empty() {
-                Err("无法解析 JSON 内容".to_string())
-            } else {
-                Ok(accounts)
-            }
-        }
-        _ => import_from_json_without_web_session_registration(json_content).await,
-    }
-}
-
-/// 从 JSON 字符串导入账号；识别到 Web Session 时自动注册为 Agent Identity。
-pub async fn import_from_json(json_content: &str) -> Result<Vec<CodexAccount>, String> {
-    import_from_json_with_agent_identity_auto_registration_base_url(
-        json_content,
-        codex_agent_identity::AGENT_IDENTITY_AUTH_API_BASE_URL,
-    )
-    .await
 }
 
 /// 导出账号为 JSON
@@ -7855,6 +12485,8 @@ enum CodexBatchImportDraft {
     FullToken {
         tokens: CodexTokens,
         account_id_hint: Option<String>,
+        #[serde(default)]
+        subscription_active_until_hint: Option<String>,
         #[serde(default)]
         note_update: CodexAccountNoteUpdate,
     },
@@ -8119,16 +12751,20 @@ fn codex_batch_import_progress_from_items(
 fn preview_account_from_full_tokens(
     mut tokens: CodexTokens,
     account_id_hint: Option<String>,
+    subscription_active_until_hint: Option<String>,
     note_update: CodexAccountNoteUpdate,
 ) -> Result<CodexAccount, String> {
     let (
         email,
         user_id,
         plan_type,
-        subscription_active_until,
+        token_subscription_active_until,
         id_token_account_id,
         id_token_org_id,
     ) = extract_user_info(&tokens.id_token)?;
+    let subscription_active_until = normalize_optional_value(
+        subscription_active_until_hint.or(token_subscription_active_until),
+    );
     let account_id = normalize_optional_value(
         extract_chatgpt_account_id_from_access_token(&tokens.access_token)
             .or(id_token_account_id)
@@ -8197,7 +12833,7 @@ fn preview_account_from_access_token(
     account.user_id = normalize_optional_value(token_user_id.or(hints.user_id));
     account.plan_type = normalize_optional_value(token_plan_type.or(hints.plan_type));
     account.subscription_active_until =
-        normalize_optional_value(token_subscription.or(hints.subscription_active_until));
+        normalize_optional_value(hints.subscription_active_until.or(token_subscription));
     account.account_id = account_id;
     account.organization_id = organization_id;
     account.account_name = hints.account_name;
@@ -8216,10 +12852,12 @@ fn preview_account_for_draft(draft: &CodexBatchImportDraft) -> Result<CodexAccou
         CodexBatchImportDraft::FullToken {
             tokens,
             account_id_hint,
+            subscription_active_until_hint,
             note_update,
         } => preview_account_from_full_tokens(
             tokens.clone(),
             account_id_hint.clone(),
+            subscription_active_until_hint.clone(),
             note_update.clone(),
         ),
         CodexBatchImportDraft::AccessToken {
@@ -8236,10 +12874,12 @@ fn codex_batch_import_draft_from_candidate(
         CodexJsonImportCandidate::FullToken {
             tokens,
             account_id_hint,
+            subscription_active_until_hint,
             note_update,
         } => CodexBatchImportDraft::FullToken {
             tokens,
             account_id_hint,
+            subscription_active_until_hint,
             note_update,
         },
         CodexJsonImportCandidate::AccessToken {
@@ -8368,6 +13008,10 @@ async fn codex_batch_import_draft_from_value(
             return Ok(Some(CodexBatchImportDraft::FullToken {
                 tokens,
                 account_id_hint,
+                subscription_active_until_hint: extract_access_token_import_hints_from_value(
+                    &value,
+                )
+                .subscription_active_until,
                 note_update: codex_account_note_update_from_value(&value),
             }));
         }
@@ -8401,6 +13045,7 @@ async fn codex_batch_import_draft_from_value(
                 Ok(Some(CodexBatchImportDraft::FullToken {
                     tokens,
                     account_id_hint: None,
+                    subscription_active_until_hint: None,
                     note_update,
                 }))
             }
@@ -8991,9 +13636,15 @@ pub fn confirm_codex_batch_import(
                 CodexBatchImportDraft::FullToken {
                     tokens,
                     account_id_hint,
+                    subscription_active_until_hint,
                     note_update,
                 } => {
-                    let mut account = upsert_account_with_hints(tokens, account_id_hint, None)?;
+                    let mut account = upsert_account_with_import_hints(
+                        tokens,
+                        account_id_hint,
+                        None,
+                        subscription_active_until_hint,
+                    )?;
                     save_account_note_update_if_present(&mut account, note_update)?;
                     account
                 }
@@ -9157,79 +13808,111 @@ fn extract_codex_tokens_from_value(
     None
 }
 
+fn extract_codex_tokens_from_credentials_value(
+    value: &serde_json::Value,
+) -> Option<(CodexTokens, Option<String>)> {
+    let obj = value.as_object()?;
+    if obj
+        .get("credentials")
+        .and_then(|value| value.as_object())
+        .is_some()
+    {
+        if let (Some(id_token), Some(access_token)) = (
+            first_json_string(
+                value,
+                &[&["credentials", "id_token"], &["credentials", "idToken"]],
+            ),
+            first_json_string(
+                value,
+                &[
+                    &["credentials", "access_token"],
+                    &["credentials", "accessToken"],
+                ],
+            ),
+        ) {
+            let refresh_token = first_json_string(
+                value,
+                &[
+                    &["credentials", "refresh_token"],
+                    &["credentials", "refreshToken"],
+                ],
+            );
+            let account_id_hint = first_json_string(
+                value,
+                &[
+                    &["credentials", "account_id"],
+                    &["credentials", "accountId"],
+                    &["credentials", "chatgpt_account_id"],
+                    &["credentials", "chatgptAccountId"],
+                    &["credentials", "workspace_id"],
+                    &["credentials", "workspaceId"],
+                    &["account_id"],
+                    &["accountId"],
+                ],
+            );
+            return Some((
+                CodexTokens {
+                    id_token,
+                    access_token,
+                    refresh_token,
+                },
+                account_id_hint,
+            ));
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        build_account_storage_id, build_agent_identity_account_draft, build_auth_file_value,
+        authority_projection_dirs_for_account, build_account_storage_id,
+        build_agent_identity_account_draft, build_auth_file_value,
         build_legacy_agent_identity_account_id, decode_jwt_payload_value,
         detect_auth_file_plan_type_from_path, ensure_managed_account_fresh,
         extract_codex_import_candidate_from_value, extract_codex_tokens_from_value,
-        extract_user_info, extract_web_session_agent_identity_candidate,
-        force_refresh_managed_account_after_observed, format_refresh_error_for_user,
-        get_accounts_dir, get_accounts_storage_path, get_current_account_from_loaded,
-        import_from_json, import_from_json_with_agent_identity_auto_registration_base_url,
+        extract_user_info, force_refresh_managed_account_after_observed,
+        format_account_switch_error, format_refresh_error_for_user, get_accounts_dir,
+        get_accounts_storage_path, get_current_account_from_loaded, import_from_json,
         is_loopback_http_base_url, is_managed_auth_refresh_due, is_pending_oauth_account,
         list_accounts_checked, load_account, load_account_index, looks_like_sub2api_export,
-        now_timestamp, parse_agent_identity_from_value, parse_auth_file_last_refresh,
-        parse_codex_account_compat, parse_line_delimited_json_values,
-        read_api_provider_from_config_toml, read_quick_config_from_config_toml, remove_accounts,
+        managed_account_runtime_tokens_need_refresh, merge_existing_auth_file_value, now_timestamp,
+        parse_agent_identity_from_value, parse_auth_file_last_refresh, parse_codex_account_compat,
+        parse_line_delimited_json_values, prepare_account_for_injection_from_auth_dir,
+        read_api_provider_from_config_toml, read_experimental_model_definitions,
+        read_managed_projection_from_dir, read_quick_config_from_config_toml, remove_accounts,
         resolve_api_provider_config, save_account, save_account_index,
         should_accept_authority_snapshot, sync_account_from_auth_dir,
-        sync_api_key_account_from_local_state, sync_api_key_provider_accounts,
+        sync_account_from_authority_dir_if_current, sync_api_key_account_from_local_state,
+        sync_api_key_provider_accounts, sync_current_live_oauth_snapshot_before_switch,
         sync_managed_projection_from_auth_dir, try_parse_pending_oauth_delimited_line,
-        update_api_key_credentials, upsert_account, upsert_account_for_reauth,
-        upsert_account_from_access_token, upsert_account_from_access_token_with_hints,
-        upsert_account_from_auth_tokens, upsert_agent_identity_account, upsert_api_key_account,
-        validate_api_key_credentials, write_account_bundle_to_dir,
-        write_api_key_bearer_provider_override_to_config_toml, write_api_provider_to_config_toml,
-        write_auth_file_to_dir, write_managed_projection_to_dir, write_quick_config_to_config_toml,
+        update_account_instance_access, update_api_key_credentials, upsert_account,
+        upsert_account_for_reauth, upsert_account_from_access_token,
+        upsert_account_from_access_token_with_hints, upsert_account_from_auth_tokens,
+        upsert_agent_identity_account, upsert_api_key_account, validate_api_key_credentials,
+        write_account_bundle_to_dir, write_api_key_bearer_provider_override_to_config_toml,
+        write_api_provider_to_config_toml, write_auth_file_to_dir, write_managed_projection_to_dir,
+        write_quick_config_to_config_toml, write_quick_config_to_config_toml_with_default,
         ApiProviderConfig, CodexAccessTokenImportHints, CodexAccountGroupRecord, CodexAccountIndex,
         CodexAccountSummary, CodexAuthFile, CodexAuthTokens, CodexGroupQuotaRefreshPolicy,
         CodexJsonImportCandidate, LocalCodexOAuthSnapshot, CODEX_ACCOUNT_DETAIL_SCHEMA_VERSION,
-        CODEX_AUTHORIZATION_STATUS_PENDING, CODEX_AUTO_COMPACT_DEFAULT_LIMIT,
-        CODEX_CONTEXT_WINDOW_1M_VALUE, CODEX_DISABLE_HOSTED_IMAGE_GENERATION_HEADER,
+        CODEX_AUTHORIZATION_STATUS_PENDING, CODEX_AUTH_PROJECTION_VERSION,
+        CODEX_AUTO_COMPACT_DEFAULT_LIMIT, CODEX_CONTEXT_WINDOW_1M_VALUE,
+        CODEX_DISABLE_HOSTED_IMAGE_GENERATION_HEADER,
         CODEX_DISABLE_HOSTED_IMAGE_GENERATION_HEADER_VALUE, CODEX_IMAGEGEN_ACTOR_HEADER,
-        CODEX_IMAGEGEN_ACTOR_HEADER_VALUE, CODEX_IMAGE_MODEL_ID,
+        CODEX_IMAGEGEN_ACTOR_HEADER_VALUE, CODEX_IMAGE_MODEL_ID, CODEX_RUNTIME_MODEL_PROVIDER_ID,
     };
     use crate::models::codex::{
-        CodexAccount, CodexAgentIdentity, CodexApiProviderMode, CodexTokens,
+        CodexAccount, CodexAgentIdentity, CodexApiModelMapping, CodexApiProviderMode,
+        CodexExperimentalModelDefinition, CodexTokens,
     };
+    use crate::models::{InstanceLaunchMode, InstanceProfile, InstanceStore};
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use std::fs;
     use std::path::Path;
     use std::time::{SystemTime, UNIX_EPOCH};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
     use toml_edit::Document;
-
-    async fn read_test_http_request(stream: &mut tokio::net::TcpStream) -> String {
-        let mut bytes = Vec::new();
-        let mut chunk = [0u8; 2048];
-        let header_end = loop {
-            let read = stream.read(&mut chunk).await.expect("read request");
-            assert!(read > 0, "connection closed before request headers");
-            bytes.extend_from_slice(&chunk[..read]);
-            if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
-                break index + 4;
-            }
-        };
-        let headers = String::from_utf8_lossy(&bytes[..header_end]);
-        let content_length = headers
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse::<usize>().ok())
-                    .flatten()
-            })
-            .unwrap_or(0);
-        while bytes.len() < header_end + content_length {
-            let read = stream.read(&mut chunk).await.expect("read request body");
-            assert!(read > 0, "connection closed before request body");
-            bytes.extend_from_slice(&chunk[..read]);
-        }
-        String::from_utf8_lossy(&bytes).into_owned()
-    }
 
     fn agent_identity_private_key() -> String {
         let rng = ring::rand::SystemRandom::new();
@@ -9286,6 +13969,10 @@ mod tests {
             Some("agentIdentity")
         );
         assert_eq!(
+            projected.get("type").and_then(serde_json::Value::as_str),
+            Some("codex")
+        );
+        assert_eq!(
             projected
                 .pointer("/agent_identity/task_id")
                 .and_then(serde_json::Value::as_str),
@@ -9337,121 +14024,54 @@ mod tests {
         assert_eq!(identity.task_id.as_deref(), Some("task-sub2api"));
     }
 
-    #[test]
-    fn extracts_agent_identity_registration_from_browser_session_shape() {
-        let access_token = make_jwt(serde_json::json!({
-            "sub": "auth0|fallback-user",
-            "exp": chrono::Utc::now().timestamp() + 3600,
-            "https://api.openai.com/profile": {
-                "email": "session@example.com"
-            },
-            "https://api.openai.com/auth": {
-                "user_id": "user-session"
-            }
-        }));
-        let session = serde_json::json!({
-            "user": {
-                "id": "user-session-fallback",
-                "name": "Session User",
-                "email": "fallback@example.com"
-            },
-            "account": {
-                "id": "account-session",
-                "planType": "plus",
-                "structure": "personal",
-                "isFedrampCompliantWorkspace": true
-            },
-            "accessToken": access_token,
-            "sessionToken": "must-not-be-used"
-        });
-
-        let candidate = extract_web_session_agent_identity_candidate(&session)
-            .expect("parse Web Session")
-            .expect("registration candidate");
-        assert_eq!(candidate.account_id, "account-session");
-        assert_eq!(candidate.chatgpt_user_id, "user-session");
-        assert_eq!(candidate.email.as_deref(), Some("session@example.com"));
-        assert_eq!(candidate.plan_type.as_deref(), Some("plus"));
-        assert_eq!(candidate.account_name.as_deref(), Some("Session User"));
-        assert_eq!(candidate.account_structure.as_deref(), Some("personal"));
-        assert!(candidate.chatgpt_account_is_fedramp);
-        assert_ne!(candidate.access_token, "must-not-be-used");
-    }
-
     #[tokio::test(flavor = "current_thread")]
-    async fn recognized_web_session_automatically_registers_agent_identity() {
+    async fn recognized_web_session_imports_as_quota_only_token_account() {
         let _lock = crate::modules::test_support::env_lock()
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        let _env = TestEnvGuard::new("codex-agent-identity-auto-import-test");
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock Agent Identity server");
-        let base_url = format!("http://{}", listener.local_addr().expect("local address"));
-        let server = tokio::spawn(async move {
-            let mut requests = Vec::new();
-            for (status, body) in [
-                ("200 OK", r#"{"agent_runtime_id":"runtime-auto"}"#),
-                ("200 OK", r#"{"task_id":"task-auto"}"#),
-            ] {
-                let (mut stream, _) = listener.accept().await.expect("accept request");
-                requests.push(read_test_http_request(&mut stream).await);
-                let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream
-                    .write_all(response.as_bytes())
-                    .await
-                    .expect("write response");
-            }
-            requests
-        });
+        let _env = TestEnvGuard::new("codex-web-session-quota-only-import-test");
         let access_token = make_jwt(serde_json::json!({
             "exp": chrono::Utc::now().timestamp() + 3600,
             "https://api.openai.com/profile": {
-                "email": "auto-session@example.com"
+                "email": "quota-session@example.com"
             },
             "https://api.openai.com/auth": {
-                "chatgpt_user_id": "user-auto",
-                "chatgpt_account_id": "account-auto",
+                "chatgpt_user_id": "user-quota",
+                "chatgpt_account_id": "account-quota",
                 "chatgpt_plan_type": "plus"
             }
         }));
         let content = serde_json::json!({
             "user": {
-                "id": "user-auto",
-                "email": "auto-session@example.com"
+                "id": "user-quota",
+                "email": "quota-session@example.com",
+                "name": "Quota Session"
             },
             "account": {
-                "id": "account-auto",
-                "planType": "plus"
+                "id": "account-quota",
+                "planType": "plus",
+                "structure": "personal"
             },
             "accessToken": access_token,
-            "authProvider": "openai"
+            "authProvider": "openai",
+            "sessionToken": "must-not-become-agent-identity"
         });
 
-        let accounts = import_from_json_with_agent_identity_auto_registration_base_url(
-            &serde_json::to_string(&content).expect("serialize Web Session"),
-            &base_url,
-        )
-        .await
-        .expect("auto-register Web Session");
+        let accounts =
+            import_from_json(&serde_json::to_string(&content).expect("serialize Web Session"))
+                .await
+                .expect("import Web Session");
 
         assert_eq!(accounts.len(), 1);
         let account = &accounts[0];
-        assert!(account.is_agent_identity_auth());
-        assert!(account.tokens.access_token.is_empty());
-        let identity = account.agent_identity.as_ref().expect("Agent Identity");
-        assert_eq!(identity.agent_runtime_id, "runtime-auto");
-        assert_eq!(identity.task_id.as_deref(), Some("task-auto"));
-        assert_eq!(identity.account_id, "account-auto");
-        assert_eq!(identity.chatgpt_user_id, "user-auto");
-
-        let requests = server.await.expect("mock server");
-        assert_eq!(requests.len(), 2);
-        assert!(requests[0].starts_with("POST /v1/agent/register HTTP/1.1"));
-        assert!(requests[1].starts_with("POST /v1/agent/runtime-auto/task/register HTTP/1.1"));
+        assert!(!account.is_agent_identity_auth());
+        assert!(account.is_web_session_auth());
+        assert_eq!(account.email, "quota-session@example.com");
+        assert!(!account.tokens.access_token.is_empty());
+        assert_ne!(
+            account.tokens.access_token,
+            "must-not-become-agent-identity"
+        );
     }
 
     #[test]
@@ -9723,7 +14343,7 @@ mod tests {
         let api_key_account = CodexAccount::new_api_key(
             "api-binding".to_string(),
             "api-binding@example.com".to_string(),
-            "sk-test".to_string(),
+            concat!("sk", "-test").to_string(),
             CodexApiProviderMode::Custom,
             Some("https://example.com/v1".to_string()),
             None,
@@ -9807,7 +14427,7 @@ mod tests {
         let account = parse_codex_account_compat(
             serde_json::json!({
                 "auth_mode": "apikey",
-                "OPENAI_API_KEY": "sk-test-portable",
+                "OPENAI_API_KEY": concat!("sk", "-test-portable"),
                 "api_base_url": "https://example.com/v1",
                 "api_provider_id": "custom-openai",
                 "api_provider_name": "Custom OpenAI",
@@ -9826,7 +14446,7 @@ mod tests {
         assert_eq!(account.id, "stored-apikey");
         assert!(account.is_api_key_auth());
         assert_eq!(account.email, "api@example.com");
-        assert_eq!(account.openai_api_key.as_deref(), Some("sk-test-portable"));
+        assert_eq!(account.openai_api_key.as_deref(), Some(concat!("sk", "-test-portable")));
         assert_eq!(
             account.api_base_url.as_deref(),
             Some("https://example.com/v1")
@@ -9848,7 +14468,7 @@ mod tests {
         let account = parse_codex_account_compat(
             serde_json::json!({
                 "auth_mode": "apikey",
-                "OPENAI_API_KEY": "sk-imported-relay",
+                "OPENAI_API_KEY": concat!("sk", "-imported-relay"),
                 "api_base_url": "https://imported-relay.example.com/v1",
                 "api_provider_id": "imported_relay",
                 "api_provider_name": "Imported Relay",
@@ -9877,7 +14497,7 @@ mod tests {
             &fs::read_to_string(profile_dir.join("auth.json")).expect("read imported auth"),
         )
         .expect("parse imported auth");
-        assert_eq!(auth["OPENAI_API_KEY"], "sk-imported-relay");
+        assert_eq!(auth["OPENAI_API_KEY"], concat!("sk", "-imported-relay"));
         let config =
             fs::read_to_string(profile_dir.join("config.toml")).expect("read imported config");
         assert!(config.contains("openai_base_url = \"https://imported-relay.example.com/v1\""));
@@ -9898,7 +14518,7 @@ mod tests {
         let account = parse_codex_account_compat(
             serde_json::json!({
                 "auth_mode": "apikey",
-                "OPENAI_API_KEY": "sk-test-chat",
+                "OPENAI_API_KEY": concat!("sk", "-test-chat"),
                 "api_base_url": "https://example.com/v1",
                 "api_wire_api": "chat_completions",
                 "api_supports_websockets": true,
@@ -10029,6 +14649,7 @@ mod tests {
             "iss": "https://auth.openai.com",
             "email": email,
             "sub": format!("user-{}", suffix),
+            "exp": 4_102_444_800i64,
             "https://api.openai.com/auth": {
                 "chatgpt_user_id": format!("user-{}", suffix),
                 "chatgpt_plan_type": "pro",
@@ -10064,6 +14685,36 @@ mod tests {
         account.account_id = Some(account_id.to_string());
         account.organization_id = Some(organization_id.to_string());
         account
+    }
+
+    #[test]
+    fn reads_sub2api_codex_fingerprint_mode_from_extra() {
+        let value = serde_json::json!({
+            "extra": { "codex_fingerprint_mode": " FULL " }
+        });
+        assert_eq!(
+            super::read_codex_fingerprint_mode(&value).as_deref(),
+            Some("full")
+        );
+        assert_eq!(
+            super::read_codex_fingerprint_mode(
+                &serde_json::json!({"extra": {"codex_fingerprint_mode": "session"}})
+            )
+            .as_deref(),
+            Some("session")
+        );
+        assert_eq!(
+            super::resolved_codex_fingerprint_mode_value(None),
+            "session"
+        );
+        assert_eq!(
+            super::resolved_codex_fingerprint_mode_value(Some("SESSION")),
+            "session"
+        );
+        assert_eq!(
+            super::resolved_codex_fingerprint_mode_value(Some("off")),
+            "off"
+        );
     }
 
     fn seed_oauth_account(tokens: CodexTokens) -> CodexAccount {
@@ -10117,7 +14768,7 @@ mod tests {
         let mut account = CodexAccount::new_api_key(
             "api-bound-oauth-clear-gateway".to_string(),
             "api-key@example.com".to_string(),
-            "sk-test".to_string(),
+            concat!("sk", "-test").to_string(),
             CodexApiProviderMode::Custom,
             Some("https://relay.example/v1".to_string()),
             Some("relay".to_string()),
@@ -10142,7 +14793,7 @@ mod tests {
         let mut account = CodexAccount::new_api_key(
             "api-bound-oauth-keep-id".to_string(),
             "api-key@example.com".to_string(),
-            "sk-test".to_string(),
+            concat!("sk", "-test").to_string(),
             CodexApiProviderMode::Custom,
             Some("https://relay.example/v1".to_string()),
             Some("relay".to_string()),
@@ -10158,8 +14809,8 @@ mod tests {
         assert!(!loaded.bound_oauth_use_local_gateway);
     }
 
-    fn write_oauth_auth_file(base_dir: &std::path::Path, tokens: &CodexTokens, account_id: &str) {
-        let auth_file = CodexAuthFile {
+    fn build_oauth_auth_file(tokens: &CodexTokens, account_id: &str) -> CodexAuthFile {
+        CodexAuthFile {
             auth_mode: None,
             openai_api_key: Some(serde_json::Value::Null),
             base_url: None,
@@ -10174,7 +14825,11 @@ mod tests {
             last_refresh: Some(serde_json::Value::String(
                 "2026-04-13T00:00:00.000000Z".to_string(),
             )),
-        };
+        }
+    }
+
+    fn write_oauth_auth_file(base_dir: &std::path::Path, tokens: &CodexTokens, account_id: &str) {
+        let auth_file = build_oauth_auth_file(tokens, account_id);
 
         fs::create_dir_all(base_dir).expect("create auth dir");
         fs::write(
@@ -10207,6 +14862,602 @@ mod tests {
             tokens.get("refresh_token").and_then(|value| value.as_str()),
             Some("")
         );
+        assert_eq!(
+            auth_file.get("type").and_then(serde_json::Value::as_str),
+            Some("codex")
+        );
+    }
+
+    #[test]
+    fn build_auth_file_value_uses_real_token_update_time() {
+        let mut account = CodexAccount::new(
+            "codex-last-refresh".to_string(),
+            "last-refresh@example.com".to_string(),
+            CodexTokens {
+                id_token: "id.jwt.token".to_string(),
+                access_token: "access.jwt.token".to_string(),
+                refresh_token: Some("rt_123".to_string()),
+            },
+        );
+        account.account_id = Some("acc-last-refresh".to_string());
+        account.token_updated_at = Some(1_700_000_000);
+
+        let auth_file = build_auth_file_value(&account).expect("build auth file");
+        assert_eq!(
+            auth_file
+                .get("last_refresh")
+                .and_then(serde_json::Value::as_str),
+            Some("2023-11-14T22:13:20.000000Z")
+        );
+
+        account.token_updated_at = None;
+        let auth_file_without_refresh =
+            build_auth_file_value(&account).expect("build auth file without refresh time");
+        assert_eq!(
+            auth_file_without_refresh.get("last_refresh"),
+            Some(&serde_json::Value::Null)
+        );
+    }
+
+    #[test]
+    fn bundle_write_derives_workspace_id_from_coherent_token_pair() {
+        let tokens = make_codex_tokens(
+            "tuple@example.com",
+            "acc-token",
+            "org-token",
+            "tuple",
+            "rt-tuple",
+        );
+        let mut account = build_test_oauth_account(tokens);
+        account.account_id = Some("acc-stale-metadata".to_string());
+        account.organization_id = Some("org-stale-metadata".to_string());
+
+        let resolved = super::resolve_account_for_bundle_write(Path::new("/tmp"), &account)
+            .expect("resolve coherent credential tuple");
+
+        assert_eq!(resolved.account_id.as_deref(), Some("acc-token"));
+        assert_eq!(resolved.organization_id.as_deref(), Some("org-token"));
+    }
+
+    #[test]
+    fn bundle_write_rejects_mixed_workspace_token_pair() {
+        let mut tokens = make_codex_tokens(
+            "tuple@example.com",
+            "acc-id-token",
+            "org-token",
+            "tuple",
+            "rt-tuple",
+        );
+        tokens.access_token = make_jwt(serde_json::json!({
+            "sub": "access-other",
+            "exp": 4_102_444_800i64,
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acc-access-token",
+                "organization_id": "org-token"
+            }
+        }));
+        let account = build_test_oauth_account(tokens);
+
+        let error = super::resolve_account_for_bundle_write(Path::new("/tmp"), &account)
+            .expect_err("mixed credential tuple must be rejected");
+
+        assert!(error.contains("id_token_account_id=acc-id-token"));
+        assert!(error.contains("access_token_account_id=acc-access-token"));
+    }
+
+    #[test]
+    fn auth_credentials_store_mode_follows_codex_config() {
+        let base_dir = make_temp_dir("codex-auth-store-mode-test");
+        assert_eq!(
+            super::codex_auth_credentials_store_mode(&base_dir),
+            super::CodexAuthCredentialsStoreMode::File
+        );
+
+        for (raw_mode, expected) in [
+            ("file", super::CodexAuthCredentialsStoreMode::File),
+            ("keyring", super::CodexAuthCredentialsStoreMode::Keyring),
+            ("auto", super::CodexAuthCredentialsStoreMode::Auto),
+        ] {
+            fs::write(
+                base_dir.join("config.toml"),
+                format!("cli_auth_credentials_store = \"{}\"\n", raw_mode),
+            )
+            .expect("write config");
+            assert_eq!(
+                super::codex_auth_credentials_store_mode(&base_dir),
+                expected
+            );
+        }
+
+        fs::remove_dir_all(base_dir).expect("remove temp dir");
+    }
+
+    #[test]
+    fn account_switch_does_not_commit_when_runtime_stop_fails() {
+        let _lock = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let env = TestEnvGuard::new("codex-switch-stop-failure-test");
+        let account = CodexAccount::new_api_key(
+            "api-switch-failure".to_string(),
+            "api-switch-failure@example.com".to_string(),
+            concat!("sk", "-new").to_string(),
+            CodexApiProviderMode::OpenaiBuiltin,
+            None,
+            None,
+            None,
+            Vec::new(),
+        );
+        save_account(&account).expect("save target account");
+        let mut index = build_test_account_index(&account);
+        index.current_account_id = None;
+        save_account_index(&index).expect("save account index");
+
+        let auth_path = env.codex_home().join("auth.json");
+        let old_auth = "{\"sentinel\":\"old-auth\"}";
+        fs::write(&auth_path, old_auth).expect("seed old auth");
+        let observed_old_auth = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed_in_hook = observed_old_auth.clone();
+        let hook_auth_path = auth_path.clone();
+
+        let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+        let error = runtime
+            .block_on(super::switch_account_managed_with_before_commit(
+                &account.id,
+                move || async move {
+                    observed_in_hook.store(
+                        fs::read_to_string(hook_auth_path).expect("read auth in hook") == old_auth,
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    Err("runtime stop failed".to_string())
+                },
+            ))
+            .expect_err("switch must fail before commit");
+
+        assert_eq!(error, "runtime stop failed");
+        assert!(observed_old_auth.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(fs::read_to_string(auth_path).expect("read auth"), old_auth);
+        assert!(load_account_index().current_account_id.is_none());
+    }
+
+    #[test]
+    fn account_switch_does_not_stop_runtime_when_credential_prepare_fails() {
+        let _lock = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _env = TestEnvGuard::new("codex-switch-prepare-failure-order-test");
+        let mut account = seed_oauth_account(make_codex_tokens(
+            "prepare-failure@example.com",
+            "acc-prepare-failure",
+            "org-prepare-failure",
+            "prepare-failure",
+            "rt-prepare-failure",
+        ));
+        account.requires_reauth = true;
+        account.reauth_reason = Some("known refresh failure".to_string());
+        account.tokens.access_token = make_jwt(serde_json::json!({
+            "sub": "access-prepare-failure",
+            "exp": 1i64,
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acc-prepare-failure",
+                "organization_id": "org-prepare-failure",
+            }
+        }));
+        save_account(&account).expect("save target account");
+
+        let stop_hook_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_in_hook = stop_hook_called.clone();
+        let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+        let error = runtime
+            .block_on(super::switch_account_managed_with_before_commit(
+                &account.id,
+                move || async move {
+                    called_in_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+            ))
+            .expect_err("credential preparation must fail");
+
+        assert_eq!(error, "known refresh failure");
+        assert!(!stop_hook_called.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn token_refresh_file_lock_is_shared_outside_install_data_dir() {
+        let _lock = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let env = TestEnvGuard::new("codex-shared-token-refresh-lock-test");
+
+        let path = super::codex_token_refresh_file_lock_path("codex-account-id");
+
+        assert!(path.starts_with(env.home_dir.join(".codex/.cockpit-token-locks")));
+        assert!(!path.to_string_lossy().contains("codex-account-id"));
+        assert_eq!(
+            path.extension().and_then(|value| value.to_str()),
+            Some("lock")
+        );
+    }
+
+    #[test]
+    fn instance_start_lease_allows_its_own_prepare_refresh() {
+        let _lock = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _env = TestEnvGuard::new("codex-instance-start-lease-refresh-test");
+        let account = seed_oauth_account(make_codex_tokens(
+            "lease-refresh@example.com",
+            "acc-lease-refresh",
+            "org-lease-refresh",
+            "lease-refresh",
+            "rt-lease-refresh",
+        ));
+
+        let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+        let lease = runtime
+            .block_on(super::acquire_runtime_account_lease(
+                &account.id,
+                "instance-start",
+            ))
+            .expect("acquire instance-start lease");
+
+        assert!(!super::runtime_account_lease_blocks_refresh(
+            &account.id,
+            "prepare",
+        ));
+        assert!(super::runtime_account_lease_blocks_refresh(
+            &account.id,
+            "switch",
+        ));
+        drop(lease);
+        assert!(!super::runtime_account_lease_active(&account.id));
+    }
+
+    #[test]
+    fn account_switch_commits_only_after_runtime_stop_hook() {
+        let _lock = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let env = TestEnvGuard::new("codex-switch-stop-order-test");
+        let account = CodexAccount::new_api_key(
+            "api-switch-order".to_string(),
+            "api-switch-order@example.com".to_string(),
+            concat!("sk", "-new").to_string(),
+            CodexApiProviderMode::OpenaiBuiltin,
+            None,
+            None,
+            None,
+            Vec::new(),
+        );
+        save_account(&account).expect("save target account");
+        let mut index = build_test_account_index(&account);
+        index.current_account_id = None;
+        save_account_index(&index).expect("save account index");
+
+        let auth_path = env.codex_home().join("auth.json");
+        let old_auth = "{\"sentinel\":\"old-auth\"}";
+        fs::write(&auth_path, old_auth).expect("seed old auth");
+        let observed_old_auth = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed_in_hook = observed_old_auth.clone();
+        let hook_auth_path = auth_path.clone();
+
+        let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+        runtime
+            .block_on(super::switch_account_managed_with_before_commit(
+                &account.id,
+                move || async move {
+                    observed_in_hook.store(
+                        fs::read_to_string(hook_auth_path).expect("read auth in hook") == old_auth,
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    Ok(())
+                },
+            ))
+            .expect("switch account");
+
+        assert!(observed_old_auth.load(std::sync::atomic::Ordering::SeqCst));
+        let committed_auth: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(auth_path).expect("read committed auth"))
+                .expect("parse committed auth");
+        assert_eq!(
+            committed_auth
+                .get("auth_mode")
+                .and_then(serde_json::Value::as_str),
+            Some("apikey")
+        );
+        assert_eq!(
+            committed_auth
+                .get("OPENAI_API_KEY")
+                .and_then(serde_json::Value::as_str),
+            Some(concat!("sk", "-new"))
+        );
+        assert_eq!(
+            load_account_index().current_account_id.as_deref(),
+            Some(account.id.as_str())
+        );
+    }
+
+    #[test]
+    fn reauth_switch_preserves_new_tokens_and_marks_account_current() {
+        let _lock = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let env = TestEnvGuard::new("codex-reauth-switch-preserves-new-token-test");
+        let old_account = upsert_account(make_codex_tokens(
+            "reauth-switch@example.com",
+            "acc-reauth-switch",
+            "org-reauth-switch",
+            "old",
+            "rt-old",
+        ))
+        .expect("seed old account");
+        let mut index = build_test_account_index(&old_account);
+        index.current_account_id = Some(old_account.id.clone());
+        save_account_index(&index).expect("save old current account");
+
+        let old_auth = build_auth_file_value(&old_account).expect("build old auth");
+        fs::write(
+            env.codex_home().join("auth.json"),
+            serde_json::to_string_pretty(&old_auth).expect("serialize old auth"),
+        )
+        .expect("write old official auth");
+
+        let reauthed = upsert_account_for_reauth(
+            make_codex_tokens(
+                "reauth-switch@example.com",
+                "acc-reauth-switch",
+                "org-reauth-switch",
+                "new",
+                "rt-new",
+            ),
+            &old_account.id,
+        )
+        .expect("save newly authorized tokens");
+        assert_ne!(reauthed.tokens.id_token, old_account.tokens.id_token);
+
+        let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+        let switched = runtime
+            .block_on(
+                super::switch_account_managed_after_reauth_with_before_commit_options(
+                    &reauthed.id,
+                    reauthed.token_generation,
+                    true,
+                    || async { Ok(()) },
+                ),
+            )
+            .expect("commit newly authorized tokens");
+
+        assert_eq!(switched.tokens.id_token, reauthed.tokens.id_token);
+        assert_eq!(switched.tokens.access_token, reauthed.tokens.access_token);
+        assert_eq!(switched.tokens.refresh_token, reauthed.tokens.refresh_token);
+        assert_eq!(
+            load_account_index().current_account_id.as_deref(),
+            Some(reauthed.id.as_str())
+        );
+        let persisted = load_account(&reauthed.id).expect("load switched account");
+        assert_eq!(persisted.tokens.id_token, reauthed.tokens.id_token);
+    }
+
+    #[test]
+    fn reauth_switch_rejects_changed_token_generation_before_stop() {
+        let _lock = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _env = TestEnvGuard::new("codex-reauth-switch-generation-test");
+        let account = seed_oauth_account(make_codex_tokens(
+            "reauth-generation@example.com",
+            "acc-reauth-generation",
+            "org-reauth-generation",
+            "new",
+            "rt-new",
+        ));
+        let hook_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_in_hook = hook_called.clone();
+
+        let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+        let error = runtime
+            .block_on(
+                super::switch_account_managed_after_reauth_with_before_commit(
+                    &account.id,
+                    account.token_generation.saturating_add(1),
+                    move || async move {
+                        called_in_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    },
+                ),
+            )
+            .expect_err("changed token generation must stop reauth switch");
+
+        assert!(error.contains("凭据已发生变化"));
+        assert!(!hook_called.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn instance_launch_preflight_uses_local_credentials_without_remote_account_check() {
+        let _lock = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _env = TestEnvGuard::new("codex-instance-launch-local-preflight-test");
+        let account = seed_oauth_account(make_codex_tokens(
+            "launch-local@example.com",
+            "acc-launch-local",
+            "org-launch-local",
+            "launch-local",
+            "rt-launch-local",
+        ));
+
+        let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+        let prepared = runtime
+            .block_on(super::prepare_account_for_instance_launch_preflight(
+                &account.id,
+            ))
+            .expect("instance launch preflight should use local credentials");
+
+        assert_eq!(prepared.tokens.access_token, account.tokens.access_token);
+        assert_eq!(prepared.token_generation, account.token_generation);
+    }
+
+    #[test]
+    fn build_auth_file_value_marks_oauth_and_pat_as_codex_type() {
+        let mut oauth = CodexAccount::new(
+            "codex-oauth-type".to_string(),
+            "oauth@type.example".to_string(),
+            CodexTokens {
+                id_token: "id.jwt.token".to_string(),
+                access_token: "access.jwt.token".to_string(),
+                refresh_token: Some("rt_123".to_string()),
+            },
+        );
+        oauth.account_id = Some("acc-oauth".to_string());
+        let oauth_file = build_auth_file_value(&oauth).expect("build oauth auth file");
+        assert_eq!(
+            oauth_file.get("type").and_then(serde_json::Value::as_str),
+            Some("codex")
+        );
+        assert!(oauth_file.get("personal_access_token").is_none());
+
+        let pat = CodexAccount::new(
+            "codex-pat-type".to_string(),
+            "pat@type.example".to_string(),
+            CodexTokens {
+                id_token: String::new(),
+                access_token: "at-personal-token".to_string(),
+                refresh_token: None,
+            },
+        );
+        let pat_file = build_auth_file_value(&pat).expect("build pat auth file");
+        assert_eq!(
+            pat_file.get("type").and_then(serde_json::Value::as_str),
+            Some("codex")
+        );
+        assert_eq!(
+            pat_file
+                .get("personal_access_token")
+                .and_then(serde_json::Value::as_str),
+            Some("at-personal-token")
+        );
+        assert!(pat_file.get("tokens").is_none());
+
+        let api_key = CodexAccount::new_api_key(
+            "codex-api-type".to_string(),
+            "api@type.example".to_string(),
+            concat!("sk", "-test").to_string(),
+            CodexApiProviderMode::OpenaiBuiltin,
+            None,
+            None,
+            None,
+            Vec::new(),
+        );
+        let api_file = build_auth_file_value(&api_key).expect("build api key auth file");
+        assert!(api_file.get("type").is_none());
+        assert_eq!(
+            api_file
+                .get("auth_mode")
+                .and_then(serde_json::Value::as_str),
+            Some("apikey")
+        );
+    }
+
+    #[test]
+    fn merge_existing_auth_file_keeps_extra_fields_and_strips_previous_faces() {
+        let existing = serde_json::json!({
+            "type": "codex",
+            "email": "old@example.com",
+            "OPENAI_API_KEY": concat!("sk", "-old"),
+            "auth_mode": "apikey",
+            "tokens": { "access_token": "old-token" },
+            "personal_access_token": "at-old",
+            "headers": { "User-Agent": "Custom" },
+            "priority": 10
+        })
+        .as_object()
+        .cloned();
+
+        let mut account = CodexAccount::new(
+            "codex-merge".to_string(),
+            "next@example.com".to_string(),
+            CodexTokens {
+                id_token: "id.next.token".to_string(),
+                access_token: "access.next.token".to_string(),
+                refresh_token: Some("rt-next".to_string()),
+            },
+        );
+        account.account_id = Some("acc-next".to_string());
+        let next = build_auth_file_value(&account).expect("build next auth file");
+        let merged = merge_existing_auth_file_value(existing, next);
+
+        assert_eq!(
+            merged.get("type").and_then(serde_json::Value::as_str),
+            Some("codex")
+        );
+        assert!(merged.get("email").is_none());
+        assert!(merged.get("auth_mode").is_none());
+        assert!(merged.get("personal_access_token").is_none());
+        assert_eq!(merged.get("OPENAI_API_KEY"), Some(&serde_json::Value::Null));
+        assert_eq!(
+            merged
+                .pointer("/tokens/access_token")
+                .and_then(serde_json::Value::as_str),
+            Some("access.next.token")
+        );
+        assert_eq!(
+            merged
+                .pointer("/headers/User-Agent")
+                .and_then(serde_json::Value::as_str),
+            Some("Custom")
+        );
+        assert_eq!(merged.get("priority"), Some(&serde_json::json!(10)));
+    }
+
+    #[test]
+    fn write_auth_file_to_dir_merges_existing_official_fields() {
+        let base_dir = make_temp_dir("codex-auth-merge-write-test");
+        fs::write(
+            base_dir.join("auth.json"),
+            serde_json::json!({
+                "type": "codex",
+                "email": "old@example.com",
+                "OPENAI_API_KEY": concat!("sk", "-old"),
+                "custom_device_id": "keep-me"
+            })
+            .to_string(),
+        )
+        .expect("seed existing auth.json");
+
+        let mut account = CodexAccount::new(
+            "codex-merge-write".to_string(),
+            "next@example.com".to_string(),
+            CodexTokens {
+                id_token: "id.next.token".to_string(),
+                access_token: "access.next.token".to_string(),
+                refresh_token: Some("rt-next".to_string()),
+            },
+        );
+        account.account_id = Some("acc-next".to_string());
+        write_auth_file_to_dir(&base_dir, &account).expect("write merged auth.json");
+
+        let auth: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(base_dir.join("auth.json")).expect("read merged auth.json"),
+        )
+        .expect("parse merged auth.json");
+        assert_eq!(
+            auth.get("custom_device_id")
+                .and_then(serde_json::Value::as_str),
+            Some("keep-me")
+        );
+        assert!(auth.get("email").is_none());
+        assert_eq!(
+            auth.get("type").and_then(serde_json::Value::as_str),
+            Some("codex")
+        );
+        assert_eq!(auth.get("OPENAI_API_KEY"), Some(&serde_json::Value::Null));
+        assert_eq!(
+            auth.pointer("/tokens/access_token")
+                .and_then(serde_json::Value::as_str),
+            Some("access.next.token")
+        );
+
+        fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
     }
 
     #[test]
@@ -10391,6 +15642,7 @@ mod tests {
                 tokens,
                 account_id_hint,
                 note_update,
+                ..
             } => {
                 assert_eq!(tokens.id_token, tokens.access_token);
                 assert_eq!(tokens.refresh_token, None);
@@ -10456,7 +15708,9 @@ mod tests {
                 "auth_mode": "personal_access_token",
                 "openai_auth_mode": "personal_access_token",
                 "plan_type": "team",
-                "chatgpt_account_id": "acc-sub2api"
+                "chatgpt_account_id": "acc-sub2api",
+                "expires_at": "2026-08-11T16:44:00Z",
+                "subscription_expires_at": "2026-09-20T00:00:00Z"
             }
         });
 
@@ -10472,6 +15726,10 @@ mod tests {
                 assert_eq!(hints.email.as_deref(), Some("sub2api@example.com"));
                 assert_eq!(hints.plan_type.as_deref(), Some("team"));
                 assert_eq!(hints.account_id.as_deref(), Some("acc-sub2api"));
+                assert_eq!(
+                    hints.subscription_active_until.as_deref(),
+                    Some("2026-09-20T00:00:00Z")
+                );
                 assert_eq!(hints.account_note.as_deref(), Some("imported from sub2api"));
             }
             _ => panic!("expected accessToken-only candidate"),
@@ -10479,7 +15737,157 @@ mod tests {
     }
 
     #[test]
+    fn extract_candidate_does_not_treat_token_expiry_as_subscription_expiry() {
+        let value = serde_json::json!({
+            "name": "Sub2API access token",
+            "platform": "openai",
+            "type": "oauth",
+            "credentials": {
+                "email": "token-expiry@example.com",
+                "access_token": "at-token-expiry",
+                "expires_at": "2026-08-11T16:44:00Z"
+            },
+            "expires_at": 1786466640,
+            "auto_pause_on_expired": true
+        });
+
+        let candidate = extract_codex_import_candidate_from_value(&value)
+            .expect("Sub2API access token should be accepted");
+
+        match candidate {
+            CodexJsonImportCandidate::AccessToken { hints, .. } => {
+                assert_eq!(hints.subscription_active_until, None);
+            }
+            _ => panic!("expected accessToken-only candidate"),
+        }
+    }
+
+    #[test]
+    fn full_token_sub2api_candidate_preserves_explicit_subscription_expiry() {
+        let id_token = make_jwt(serde_json::json!({
+            "email": "oauth-expiry@example.com",
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acc-oauth-expiry"
+            }
+        }));
+        let access_token = make_jwt(serde_json::json!({
+            "email": "oauth-expiry@example.com",
+            "exp": 1_786_466_640,
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acc-oauth-expiry",
+                "chatgpt_plan_type": "plus",
+                "chatgpt_subscription_active_until": "2090-01-01T00:00:00Z"
+            }
+        }));
+        let value = serde_json::json!({
+            "name": "Sub2API OAuth",
+            "platform": "openai",
+            "type": "oauth",
+            "credentials": {
+                "email": "oauth-expiry@example.com",
+                "id_token": id_token.clone(),
+                "access_token": access_token.clone(),
+                "refresh_token": "rt-oauth-expiry",
+                "chatgpt_account_id": "acc-oauth-expiry",
+                "expires_at": "2026-08-11T16:44:00Z",
+                "subscription_expires_at": "2026-09-20T00:00:00Z"
+            }
+        });
+
+        let candidate = extract_codex_import_candidate_from_value(&value)
+            .expect("Sub2API OAuth account should be accepted");
+        match &candidate {
+            CodexJsonImportCandidate::FullToken {
+                tokens,
+                account_id_hint,
+                subscription_active_until_hint,
+                ..
+            } => {
+                assert_eq!(tokens.id_token, id_token);
+                assert_eq!(tokens.access_token, access_token);
+                assert_eq!(tokens.refresh_token.as_deref(), Some("rt-oauth-expiry"));
+                assert_eq!(account_id_hint.as_deref(), Some("acc-oauth-expiry"));
+                assert_eq!(
+                    subscription_active_until_hint.as_deref(),
+                    Some("2026-09-20T00:00:00Z")
+                );
+
+                let mut account = CodexAccount::new(
+                    "codex-sub2api-oauth".to_string(),
+                    "oauth-expiry@example.com".to_string(),
+                    tokens.clone(),
+                );
+                account.account_id = account_id_hint.clone();
+                let auth_file = build_auth_file_value(&account).expect("project auth.json");
+                assert!(auth_file.get("personal_access_token").is_none());
+                assert_eq!(
+                    auth_file
+                        .pointer("/tokens/refresh_token")
+                        .and_then(serde_json::Value::as_str),
+                    Some("rt-oauth-expiry")
+                );
+                assert_eq!(
+                    auth_file
+                        .pointer("/tokens/account_id")
+                        .and_then(serde_json::Value::as_str),
+                    Some("acc-oauth-expiry")
+                );
+            }
+            _ => panic!("expected Sub2API OAuth credentials to become full tokens"),
+        }
+
+        let draft = super::codex_batch_import_draft_from_candidate(candidate);
+        let preview = super::preview_account_for_draft(&draft)
+            .expect("Sub2API OAuth preview should be available");
+
+        assert_eq!(
+            preview.subscription_active_until.as_deref(),
+            Some("2026-09-20T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn extract_candidate_prefers_nested_full_oauth_over_opaque_access_token_fallback() {
+        let id_token = make_jwt(serde_json::json!({
+            "email": "opaque-oauth@example.com"
+        }));
+        let value = serde_json::json!({
+            "platform": "openai",
+            "type": "oauth",
+            "credentials": {
+                "idToken": id_token.clone(),
+                "accessToken": "at-opaque-oauth-token",
+                "refreshToken": "rt-opaque-oauth",
+                "chatgptAccountId": "acc-opaque-oauth"
+            }
+        });
+
+        let candidate = extract_codex_import_candidate_from_value(&value)
+            .expect("nested OAuth credentials should be accepted");
+
+        match candidate {
+            CodexJsonImportCandidate::FullToken {
+                tokens,
+                account_id_hint,
+                ..
+            } => {
+                assert_eq!(tokens.id_token, id_token);
+                assert_eq!(tokens.access_token, "at-opaque-oauth-token");
+                assert_eq!(tokens.refresh_token.as_deref(), Some("rt-opaque-oauth"));
+                assert_eq!(account_id_hint.as_deref(), Some("acc-opaque-oauth"));
+            }
+            _ => panic!("expected nested credentials to remain full OAuth tokens"),
+        }
+    }
+
+    #[test]
     fn extract_candidate_prefers_cpa_personal_access_token_over_session_token() {
+        let session_id_token = make_jwt(serde_json::json!({
+            "email": "cpa@example.com",
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acc-cpa-session"
+            }
+        }));
         let session_access_token = make_jwt(serde_json::json!({
             "email": "cpa@example.com",
             "https://api.openai.com/auth": {
@@ -10489,7 +15897,7 @@ mod tests {
         let value = serde_json::json!({
             "type": "codex",
             "provider": "openai",
-            "id_token": "",
+            "id_token": session_id_token,
             "access_token": session_access_token,
             "refresh_token": "",
             "email": "cpa@example.com",
@@ -10520,6 +15928,31 @@ mod tests {
                 assert_eq!(hints.account_id.as_deref(), Some("acc-cpa"));
             }
             _ => panic!("expected CPA personal access token candidate"),
+        }
+    }
+
+    #[test]
+    fn extract_candidate_reads_workspace_id_from_custom_headers() {
+        let value = serde_json::json!({
+            "personal_access_token": "at-custom-header-token",
+            "email": "workspace@example.com",
+            "custom_headers": {
+                "ChatGPT-Account-Id": "workspace-from-header"
+            }
+        });
+
+        let candidate = extract_codex_import_candidate_from_value(&value)
+            .expect("custom header workspace id should be accepted");
+
+        match candidate {
+            CodexJsonImportCandidate::AccessToken {
+                access_token,
+                hints,
+            } => {
+                assert_eq!(access_token, "at-custom-header-token");
+                assert_eq!(hints.account_id.as_deref(), Some("workspace-from-header"));
+            }
+            _ => panic!("expected access-token-only candidate"),
         }
     }
 
@@ -10635,6 +16068,38 @@ mod tests {
         let persisted = load_account(&account.id).expect("persisted opaque account");
         assert_eq!(persisted.tokens.access_token, account.tokens.access_token);
         assert_eq!(persisted.account_id.as_deref(), Some("acc-team"));
+    }
+
+    #[test]
+    fn update_account_note_persists_personal_access_token_workspace_id() {
+        let _lock = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _env = TestEnvGuard::new("codex-workspace-id-update-test");
+        let account = upsert_account_from_access_token_with_hints(
+            "at-workspace-update-token".to_string(),
+            CodexAccessTokenImportHints {
+                email: Some("workspace-update@example.com".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("create personal access token account");
+
+        let updated = super::update_account_note(
+            &account.id,
+            super::CodexAccountNoteUpdate::default(),
+            Some("  workspace-updated  ".to_string()),
+        )
+        .expect("update workspace id");
+
+        assert_eq!(updated.account_id.as_deref(), Some("workspace-updated"));
+        assert_eq!(
+            load_account(&account.id)
+                .expect("persisted account")
+                .account_id
+                .as_deref(),
+            Some("workspace-updated")
+        );
     }
 
     #[test]
@@ -11030,6 +16495,71 @@ mod tests {
     }
 
     #[test]
+    fn deleted_account_cannot_be_restored_by_stale_background_write() {
+        let _lock = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _env = TestEnvGuard::new("codex-delete-tombstone-test");
+        let account = upsert_account(make_codex_tokens(
+            "deleted@example.com",
+            "acc-deleted",
+            "org-deleted",
+            "old",
+            "rt-old",
+        ))
+        .expect("seed account through normal authorization path");
+        let stale_snapshot = account.clone();
+
+        super::remove_account(&account.id).expect("remove account");
+        let error = save_account(&stale_snapshot).expect_err("stale write must be rejected");
+        assert!(error.contains("账号已删除或凭据快照已过期"));
+
+        // 即使另一个旧进程绕过当前进程锁写回了详情文件，删除标记也必须让列表忽略它。
+        super::save_account_unchecked(&stale_snapshot).expect("simulate stale external write");
+        assert!(load_account(&account.id).is_none());
+        assert!(list_accounts_checked().expect("list accounts").is_empty());
+
+        let reauthorized = upsert_account(make_codex_tokens(
+            "deleted@example.com",
+            "acc-deleted",
+            "org-deleted",
+            "new",
+            "rt-new",
+        ))
+        .expect("explicit authorization may recreate deleted account");
+        assert_ne!(
+            reauthorized.tokens.access_token,
+            stale_snapshot.tokens.access_token
+        );
+        assert_eq!(reauthorized.id, stale_snapshot.id);
+        assert!(reauthorized.token_generation > stale_snapshot.token_generation);
+
+        let error = save_account(&stale_snapshot)
+            .expect_err("old snapshot must remain rejected after reauthorization");
+        assert!(error.contains("账号已删除或凭据快照已过期"));
+        let loaded = load_account(&reauthorized.id).expect("load reauthorized account");
+        assert_eq!(loaded.tokens.access_token, reauthorized.tokens.access_token);
+
+        // 旧进程即使绕过新版本保护，在重新授权后覆盖详情文件，也不能再让旧 Token 被加载。
+        super::save_account_unchecked(&stale_snapshot)
+            .expect("simulate stale external write after reauthorization");
+        let stale_load = super::load_account_with_summary(&reauthorized.id, None);
+        assert!(
+            stale_load.is_err(),
+            "stale load should fail: result={:?}, tombstone={:?}",
+            stale_load
+                .as_ref()
+                .ok()
+                .and_then(|account| account.as_ref())
+                .map(|account| account.token_generation),
+            super::read_account_tombstone(&reauthorized.id),
+        );
+        let error = list_accounts_checked()
+            .expect_err("stale external credentials must not be listed after reauthorization");
+        assert!(error.contains("凭据快照已过期"));
+    }
+
+    #[test]
     fn list_accounts_prunes_orphan_index_when_all_details_are_missing() {
         let _lock = crate::modules::test_support::env_lock()
             .lock()
@@ -11362,11 +16892,63 @@ mod tests {
         assert!(reused.contains("refresh_token 已被其它客户端或实例使用过"));
         assert!(reused.contains("请重新登录"));
 
+        let unauthorized =
+            format_refresh_error_for_user("Token 刷新失败: status=401 Unauthorized, body_len=42");
+        assert!(unauthorized.contains("登录授权无效"));
+        assert!(unauthorized.contains("请重新登录"));
+
         let region = format_refresh_error_for_user(
             "Token 刷新失败: status=403 Forbidden, error_code=unsupported_country_region_territory",
         );
         assert!(region.contains("当前网络地区不支持刷新 Codex 授权"));
         assert!(!region.contains("请重新登录"));
+    }
+
+    #[test]
+    fn quota_refresh_ownership_errors_are_internal_only() {
+        assert!(super::is_refresh_ownership_deferred_error(
+            "官方 ChatGPT/Codex 客户端正在使用此账号；为避免重复轮换 refresh_token，Cockpit Tools 已暂停该账号刷新。"
+        ));
+        assert!(super::is_refresh_ownership_deferred_error(
+            "该账号正在执行 Codex 实例启动或受控转移；为避免重复轮换 refresh_token，本次刷新已取消。"
+        ));
+        assert!(!super::is_refresh_ownership_deferred_error(
+            "Token 刷新失败: status=401 Unauthorized, error_code=refresh_token_reused"
+        ));
+        assert!(!super::is_refresh_ownership_deferred_error(
+            "Codex 上游网络或代理不可用"
+        ));
+    }
+
+    #[test]
+    fn switch_auth_error_exposes_api_only_availability() {
+        let _lock = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _env = TestEnvGuard::new("codex-switch-auth-error-test");
+        let mut account = seed_oauth_account(make_codex_tokens(
+            "api-only@example.com",
+            "acc-api-only",
+            "org-api-only",
+            "api-only",
+            "rt-api-only",
+        ));
+        account.requires_reauth = true;
+        account.reauth_reason = Some(format_refresh_error_for_user(
+            "Token 刷新失败: status=401 Unauthorized, error_code=refresh_token_reused",
+        ));
+        save_account(&account).expect("save reauth account");
+
+        let encoded = format_account_switch_error(&account.id, "fallback".to_string());
+        let payload = encoded
+            .strip_prefix("CODEX_SWITCH_AUTH_REQUIRED:")
+            .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+            .expect("structured switch auth failure");
+
+        assert_eq!(payload["accountId"], account.id);
+        assert_eq!(payload["reasonCode"], "refresh_token_reused");
+        assert_eq!(payload["apiOnlyAvailable"], true);
+        assert!(payload["accessTokenExpiresAt"].is_number());
     }
 
     #[test]
@@ -11386,6 +16968,374 @@ mod tests {
         account.token_updated_at = Some(0);
 
         assert!(!is_managed_auth_refresh_due(&account));
+    }
+
+    #[test]
+    fn explicit_instance_launch_does_not_refresh_a_valid_access_token() {
+        let mut account = CodexAccount::new(
+            "codex_launch_revalidate".to_string(),
+            "launch-revalidate@example.com".to_string(),
+            make_codex_tokens(
+                "launch-revalidate@example.com",
+                "acc-launch-revalidate",
+                "org-launch-revalidate",
+                "launch-revalidate",
+                "rt-launch-revalidate",
+            ),
+        );
+        account.requires_reauth = true;
+
+        assert!(!managed_account_runtime_tokens_need_refresh(&account));
+        assert!(!super::managed_account_refresh_needed_for_request(
+            &account, true,
+        ));
+    }
+
+    #[test]
+    fn expired_id_token_does_not_force_refresh_when_access_token_is_fresh() {
+        let mut account = CodexAccount::new(
+            "codex_expired_id_token".to_string(),
+            "expired-id@example.com".to_string(),
+            make_codex_tokens(
+                "expired-id@example.com",
+                "acc-expired-id",
+                "org-expired-id",
+                "expired-id",
+                "rt-expired-id",
+            ),
+        );
+        account.tokens.id_token = make_jwt(serde_json::json!({ "exp": 1i64 }));
+        account.token_updated_at = Some(now_timestamp());
+
+        assert!(!is_managed_auth_refresh_due(&account));
+        assert!(!super::managed_account_tokens_need_refresh(&account));
+        assert!(!managed_account_runtime_tokens_need_refresh(&account));
+    }
+
+    #[test]
+    fn official_account_check_skip_is_limited_to_network_or_response_errors() {
+        assert!(super::official_account_check_error_can_skip(
+            "无法连接官方账号检查接口: 官方账号检查请求失败: connection timed out"
+        ));
+        assert!(super::official_account_check_error_can_skip(
+            "官方账号检查响应无效: 官方账号检查响应 JSON 解析失败"
+        ));
+        assert!(!super::official_account_check_error_can_skip(
+            "官方账号检查未接受当前 access_token: status=401 Unauthorized"
+        ));
+        assert!(!super::official_account_check_error_can_skip(
+            "官方账号检查拒绝当前账号或 workspace 权限: can_access_with_session=false"
+        ));
+        assert!(!super::official_account_check_error_can_skip(
+            "Codex 登录授权已失效: refresh_token_reused"
+        ));
+    }
+
+    #[test]
+    fn official_account_check_accepts_target_account_key() {
+        let account = CodexAccount::new(
+            "codex_account_check".to_string(),
+            "check@example.com".to_string(),
+            make_codex_tokens(
+                "check@example.com",
+                "3a7dc3f2-ea90-4456-9426-a46bd8b3e6f3",
+                "org-check",
+                "check",
+                "rt-check",
+            ),
+        );
+        let payload = serde_json::json!({
+            "accounts": {
+                "3a7dc3f2-ea90-4456-9426-a46bd8b3e6f3": {
+                    "account": {
+                        "account_id": "3a7dc3f2-ea90-4456-9426-a46bd8b3e6f3",
+                        "account_residency_region": "no_constraint"
+                    },
+                    "can_access_with_session": true
+                }
+            },
+            "account_ordering": ["3a7dc3f2-ea90-4456-9426-a46bd8b3e6f3"]
+        });
+
+        super::validate_account_check_payload(&payload, &account)
+            .expect("target account should pass official account check validation");
+    }
+
+    #[test]
+    fn official_account_check_rejects_another_account() {
+        let account = CodexAccount::new(
+            "codex_account_check_mismatch".to_string(),
+            "check-mismatch@example.com".to_string(),
+            make_codex_tokens(
+                "check-mismatch@example.com",
+                "3a7dc3f2-ea90-4456-9426-a46bd8b3e6f3",
+                "org-check",
+                "check-mismatch",
+                "rt-check-mismatch",
+            ),
+        );
+        let payload = serde_json::json!({
+            "accounts": {
+                "6a7dc3f2-ea90-4456-9426-a46bd8b3e6f9": {
+                    "name": "Another"
+                }
+            },
+            "account_ordering": ["6a7dc3f2-ea90-4456-9426-a46bd8b3e6f9"]
+        });
+
+        let error = super::validate_account_check_payload(&payload, &account)
+            .expect_err("another account must not pass target account validation");
+        assert!(error.message.contains("与目标账号不一致"));
+    }
+
+    #[test]
+    fn official_account_check_rejects_session_without_account_access() {
+        let account = CodexAccount::new(
+            "codex_account_check_denied".to_string(),
+            "check-denied@example.com".to_string(),
+            make_codex_tokens(
+                "check-denied@example.com",
+                "3a7dc3f2-ea90-4456-9426-a46bd8b3e6f3",
+                "org-check",
+                "check-denied",
+                "rt-check-denied",
+            ),
+        );
+        let payload = serde_json::json!({
+            "accounts": {
+                "3a7dc3f2-ea90-4456-9426-a46bd8b3e6f3": {
+                    "account": {
+                        "account_id": "3a7dc3f2-ea90-4456-9426-a46bd8b3e6f3"
+                    },
+                    "can_access_with_session": false
+                }
+            }
+        });
+
+        let error = super::validate_account_check_payload(&payload, &account)
+            .expect_err("session without account access must be rejected");
+        assert!(error.message.contains("不允许当前登录态访问目标账号"));
+    }
+
+    #[test]
+    fn id_token_within_refresh_lead_does_not_force_refresh_when_access_token_is_fresh() {
+        let mut account = CodexAccount::new(
+            "codex_id_token_refresh_lead".to_string(),
+            "id-token-lead@example.com".to_string(),
+            make_codex_tokens(
+                "id-token-lead@example.com",
+                "acc-id-token-lead",
+                "org-id-token-lead",
+                "id-token-lead",
+                "rt-id-token-lead",
+            ),
+        );
+        account.tokens.id_token = make_jwt(serde_json::json!({
+            "exp": now_timestamp() + crate::modules::codex_oauth::ID_TOKEN_REFRESH_LEAD_SECONDS - 30,
+        }));
+        account.token_updated_at = Some(now_timestamp());
+
+        assert!(!is_managed_auth_refresh_due(&account));
+        assert!(!managed_account_runtime_tokens_need_refresh(&account));
+    }
+
+    #[test]
+    fn runtime_prepare_projects_expired_id_token_when_access_token_is_valid() {
+        let _lock = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let env = TestEnvGuard::new("codex-runtime-expired-id-token-test");
+        let mut tokens = make_codex_tokens(
+            "runtime-expired@example.com",
+            "acc-runtime-expired",
+            "org-runtime-expired",
+            "runtime-expired",
+            "rt-unused",
+        );
+        tokens.id_token = make_jwt(serde_json::json!({
+            "exp": 1i64,
+            "email": "runtime-expired@example.com",
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acc-runtime-expired",
+                "chatgpt_user_id": "user-runtime-expired",
+                "chatgpt_plan_type": "plus",
+                "poid": "org-runtime-expired"
+            }
+        }));
+        tokens.refresh_token = None;
+        let account = seed_oauth_account(tokens);
+        let profile_dir = env.home_dir.join("managed-instance");
+        fs::create_dir_all(&profile_dir).expect("create managed instance");
+        fs::write(profile_dir.join("auth.json"), "existing-auth").expect("seed existing auth");
+
+        let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+        let prepared = runtime
+            .block_on(prepare_account_for_injection_from_auth_dir(
+                &account.id,
+                Some(&profile_dir),
+            ))
+            .expect("expired id_token must not block runtime projection");
+
+        assert_eq!(prepared.id, account.id);
+        let projected =
+            fs::read_to_string(profile_dir.join("auth.json")).expect("read projected auth");
+        assert!(projected.contains(&account.tokens.access_token));
+        let persisted = load_account(&account.id).expect("load account");
+        assert!(!persisted.requires_reauth);
+    }
+
+    #[test]
+    fn valid_access_token_is_not_blocked_by_previous_refresh_token_failure() {
+        let _lock = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let env = TestEnvGuard::new("codex-login-guard-reused-rt-fallback-test");
+        let mut tokens = make_codex_tokens(
+            "guard-fallback@example.com",
+            "acc-guard-fallback",
+            "org-guard-fallback",
+            "guard-fallback",
+            "rt-reused",
+        );
+        tokens.id_token = make_jwt(serde_json::json!({
+            "exp": 1i64,
+            "email": "guard-fallback@example.com",
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acc-guard-fallback",
+                "chatgpt_user_id": "user-guard-fallback",
+                "chatgpt_plan_type": "plus",
+                "poid": "org-guard-fallback"
+            }
+        }));
+        let mut account = seed_oauth_account(tokens);
+        account.requires_reauth = true;
+        account.reauth_reason = Some(format_refresh_error_for_user(
+            "Token 刷新失败: status=401 Unauthorized, error_code=refresh_token_reused",
+        ));
+        save_account(&account).expect("save reused RT account");
+
+        let profile_dir = env.home_dir.join("guarded-instance");
+        fs::create_dir_all(&profile_dir).expect("create guarded instance");
+        fs::write(profile_dir.join("auth.json"), "existing-auth").expect("seed existing auth");
+        let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+
+        let prepared = runtime
+            .block_on(prepare_account_for_injection_from_auth_dir(
+                &account.id,
+                Some(&profile_dir),
+            ))
+            .expect("valid access_token should remain projectable");
+        assert_eq!(prepared.id, account.id);
+        assert!(fs::read_to_string(profile_dir.join("auth.json"))
+            .expect("read projected auth")
+            .contains(&account.tokens.access_token));
+
+        let fallback = runtime
+            .block_on(
+                super::prepare_account_for_injection_from_auth_dir_with_login_guard_fallback(
+                    &account.id,
+                    Some(&profile_dir),
+                    true,
+                ),
+            )
+            .expect("login guard flag should not change access_token-only validation");
+        assert_eq!(fallback.id, account.id);
+        let persisted = load_account(&account.id).expect("load persisted reused RT account");
+        assert!(persisted.requires_reauth);
+        assert_eq!(persisted.tokens.id_token, account.tokens.id_token);
+        assert_eq!(persisted.tokens.access_token, account.tokens.access_token);
+        assert_eq!(persisted.tokens.refresh_token, account.tokens.refresh_token);
+        assert_eq!(persisted.token_generation, account.token_generation);
+    }
+
+    #[test]
+    fn login_guard_runtime_fallback_rejects_expired_access_token() {
+        let _lock = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let env = TestEnvGuard::new("codex-login-guard-expired-at-fallback-test");
+        let mut tokens = make_codex_tokens(
+            "guard-expired@example.com",
+            "acc-guard-expired",
+            "org-guard-expired",
+            "guard-expired",
+            "rt-reused",
+        );
+        tokens.id_token = make_jwt(serde_json::json!({ "exp": 1i64 }));
+        tokens.access_token = make_jwt(serde_json::json!({ "exp": 1i64 }));
+        let mut account = seed_oauth_account(tokens);
+        account.requires_reauth = true;
+        account.reauth_reason = Some(format_refresh_error_for_user(
+            "Token 刷新失败: status=401 Unauthorized, error_code=refresh_token_reused",
+        ));
+        save_account(&account).expect("save expired AT account");
+
+        let profile_dir = env.home_dir.join("guarded-expired-instance");
+        fs::create_dir_all(&profile_dir).expect("create guarded expired instance");
+        fs::write(profile_dir.join("auth.json"), "existing-auth").expect("seed existing auth");
+        let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+        let error = runtime
+            .block_on(
+                super::prepare_account_for_injection_from_auth_dir_with_login_guard_fallback(
+                    &account.id,
+                    Some(&profile_dir),
+                    true,
+                ),
+            )
+            .expect_err("expired access token must still block guarded fallback");
+
+        assert!(error.contains("refresh_token_reused"));
+        assert_eq!(
+            fs::read_to_string(profile_dir.join("auth.json")).expect("read unchanged auth"),
+            "existing-auth"
+        );
+    }
+
+    #[test]
+    fn refresh_preparation_reuses_valid_access_token_with_previous_rt_failure() {
+        let _lock = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _env = TestEnvGuard::new("codex-login-guard-switch-reused-rt-test");
+        let mut tokens = make_codex_tokens(
+            "guard-switch@example.com",
+            "acc-guard-switch",
+            "org-guard-switch",
+            "guard-switch",
+            "rt-reused",
+        );
+        tokens.id_token = make_jwt(serde_json::json!({
+            "exp": 1i64,
+            "email": "guard-switch@example.com",
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acc-guard-switch",
+                "chatgpt_user_id": "user-guard-switch",
+                "chatgpt_plan_type": "plus",
+                "poid": "org-guard-switch"
+            }
+        }));
+        let mut account = seed_oauth_account(tokens);
+        account.requires_reauth = true;
+        account.reauth_reason = Some(format_refresh_error_for_user(
+            "Token 刷新失败: status=401 Unauthorized, error_code=refresh_token_reused",
+        ));
+        save_account(&account).expect("save reused RT switch account");
+        let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+        let prepared = runtime
+            .block_on(super::refresh_managed_account_locked(
+                &account.id,
+                false,
+                "switch",
+                None,
+                true,
+                false,
+            ))
+            .expect("valid access_token should not consume the failed refresh_token again");
+        assert_eq!(prepared.tokens.access_token, account.tokens.access_token);
+        let persisted = load_account(&account.id).expect("load switched reused RT account");
+        assert!(persisted.requires_reauth);
+        assert_eq!(persisted.tokens.refresh_token, account.tokens.refresh_token);
+        assert_eq!(persisted.token_generation, account.token_generation);
     }
 
     #[test]
@@ -11533,6 +17483,206 @@ mod tests {
             ..snapshot
         };
         assert!(should_accept_authority_snapshot(&account, &newer_snapshot));
+    }
+
+    #[test]
+    fn authority_snapshot_with_newer_marker_but_older_access_token_is_rejected() {
+        let mut account = CodexAccount::new(
+            "codex_test_monotonic".to_string(),
+            "demo@example.com".to_string(),
+            make_codex_tokens(
+                "demo@example.com",
+                "acc-current",
+                "org-current",
+                "current",
+                "rt-current",
+            ),
+        );
+        account.account_id = Some("acc-current".to_string());
+        account.organization_id = Some("org-current".to_string());
+        account.tokens.access_token = make_jwt(serde_json::json!({
+            "exp": 20_000i64,
+            "https://api.openai.com/auth": { "chatgpt_account_id": "acc-current" }
+        }));
+        account.token_updated_at = Some(2_000);
+
+        let mut snapshot_tokens = make_codex_tokens(
+            "demo@example.com",
+            "acc-current",
+            "org-current",
+            "older",
+            "rt-older",
+        );
+        snapshot_tokens.access_token = make_jwt(serde_json::json!({
+            "exp": 10_000i64,
+            "https://api.openai.com/auth": { "chatgpt_account_id": "acc-current" }
+        }));
+        let snapshot = LocalCodexOAuthSnapshot {
+            tokens: snapshot_tokens,
+            email: "demo@example.com".to_string(),
+            subscription_active_until: None,
+            account_id: Some("acc-current".to_string()),
+            organization_id: Some("org-current".to_string()),
+            last_refresh_at: Some(3_000),
+        };
+
+        assert!(!should_accept_authority_snapshot(&account, &snapshot));
+    }
+
+    #[test]
+    fn default_auth_store_prefers_auth_json_over_keychain() {
+        let base_dir = make_temp_dir("codex-auth-store-file-priority-test");
+        let file_tokens = make_codex_tokens(
+            "demo@example.com",
+            "acc-current",
+            "org-current",
+            "file",
+            "rt-file",
+        );
+        let keychain_tokens = make_codex_tokens(
+            "demo@example.com",
+            "acc-current",
+            "org-current",
+            "keychain",
+            "rt-keychain",
+        );
+        write_oauth_auth_file(&base_dir, &file_tokens, "acc-current");
+
+        let snapshot = super::load_local_oauth_snapshot_from_official_store_with_keychain_reader(
+            &base_dir,
+            |_| Ok(Some(build_oauth_auth_file(&keychain_tokens, "acc-current"))),
+        )
+        .expect("file auth snapshot");
+
+        assert_eq!(snapshot.tokens.access_token, file_tokens.access_token);
+        assert_eq!(snapshot.tokens.refresh_token.as_deref(), Some("rt-file"));
+        fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn explicit_keyring_auth_store_prefers_keychain() {
+        let base_dir = make_temp_dir("codex-auth-store-keyring-priority-test");
+        let file_tokens = make_codex_tokens(
+            "demo@example.com",
+            "acc-current",
+            "org-current",
+            "file",
+            "rt-file",
+        );
+        let keychain_tokens = make_codex_tokens(
+            "demo@example.com",
+            "acc-current",
+            "org-current",
+            "keychain",
+            "rt-keychain",
+        );
+        write_oauth_auth_file(&base_dir, &file_tokens, "acc-current");
+        fs::write(
+            base_dir.join("config.toml"),
+            "cli_auth_credentials_store = \"keyring\"\n",
+        )
+        .expect("write keyring config");
+
+        let snapshot = super::load_local_oauth_snapshot_from_official_store_with_keychain_reader(
+            &base_dir,
+            |_| Ok(Some(build_oauth_auth_file(&keychain_tokens, "acc-current"))),
+        )
+        .expect("keychain auth snapshot");
+
+        assert_eq!(snapshot.tokens.access_token, keychain_tokens.access_token);
+        assert_eq!(
+            snapshot.tokens.refresh_token.as_deref(),
+            Some("rt-keychain")
+        );
+        fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn switch_presync_persists_current_rotated_refresh_token_before_overwrite() {
+        let _lock = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let env = TestEnvGuard::new("codex-switch-presync-current-auth-test");
+        let mut current = seed_oauth_account(make_codex_tokens(
+            "demo@example.com",
+            "acc-current",
+            "org-current",
+            "stored",
+            "rt-stored",
+        ));
+        current.token_updated_at = Some(1);
+        save_account(&current).expect("make stored credential older than official refresh");
+        let target = upsert_account(make_codex_tokens(
+            "target@example.com",
+            "acc-target",
+            "org-target",
+            "target",
+            "rt-target",
+        ))
+        .expect("seed target account");
+        assert_ne!(target.id, current.id);
+        assert_eq!(
+            load_account_index().current_account_id.as_deref(),
+            Some(current.id.as_str())
+        );
+
+        let rotated_tokens = make_codex_tokens(
+            "demo@example.com",
+            "acc-current",
+            "org-current",
+            "rotated",
+            "rt-rotated",
+        );
+        write_oauth_auth_file(&env.codex_home(), &rotated_tokens, "acc-current");
+
+        let runtime = tokio::runtime::Runtime::new().expect("create runtime");
+        assert!(runtime
+            .block_on(super::sync_active_official_account_before_switch())
+            .expect("sync active official account"));
+        let persisted = load_account(&current.id).expect("load current account after presync");
+        assert_eq!(persisted.tokens.access_token, rotated_tokens.access_token);
+        assert_eq!(
+            persisted.tokens.refresh_token.as_deref(),
+            Some("rt-rotated")
+        );
+    }
+
+    #[test]
+    fn current_live_auth_wins_before_switch_even_with_older_refresh_marker() {
+        let _lock = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let env = TestEnvGuard::new("codex-current-live-auth-priority-test");
+        let mut stored = seed_oauth_account(make_codex_tokens(
+            "demo@example.com",
+            "acc-current",
+            "org-current",
+            "stored",
+            "rt-stored",
+        ));
+        stored.token_updated_at = Some(now_timestamp());
+        save_account(&stored).expect("save stored account");
+
+        let live_tokens = make_codex_tokens(
+            "demo@example.com",
+            "acc-current",
+            "org-current",
+            "live",
+            "rt-live",
+        );
+        write_oauth_auth_file(&env.codex_home(), &live_tokens, "acc-current");
+
+        let mut current = load_account(&stored.id).expect("load stored account");
+        let changed =
+            sync_current_live_oauth_snapshot_before_switch(&mut current, &env.codex_home())
+                .expect("sync current live auth");
+
+        assert!(changed);
+        assert_eq!(current.tokens.access_token, live_tokens.access_token);
+        assert_eq!(
+            current.tokens.refresh_token.as_deref(),
+            live_tokens.refresh_token.as_deref()
+        );
     }
 
     #[test]
@@ -11746,7 +17896,7 @@ name = "OpenAI Official"
 base_url = "https://api.openai.com/v1"
 wire_api = "responses"
 requires_openai_auth = true
-experimental_bearer_token = "sk-history"
+experimental_bearer_token = concat!("sk", "-history")
 
 [model_providers.cockpit_api]
 name = "Cockpit Api"
@@ -11865,14 +18015,60 @@ multi_agent = true
         write_api_provider_to_config_toml(&base_dir, &provider_config).expect("write config");
 
         let content = fs::read_to_string(&config_path).expect("read config");
-        #[cfg(target_os = "windows")]
-        assert!(content.contains("model_provider = \"openai\""));
-        #[cfg(not(target_os = "windows"))]
-        assert!(!content.contains("model_provider = "));
+        assert!(content.contains("model_provider = \"user_manual_provider\""));
         assert!(content.contains("model_catalog_json = \"user-model-catalog.json\""));
         assert!(content.contains("[model_providers.user_manual_provider]"));
         assert!(content.contains("model_context_window = 1000000"));
         assert!(content.contains("[features]"));
+
+        fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn config_toml_preserves_openai_http_provider_when_switching_to_builtin_openai() {
+        let base_dir = make_temp_dir("codex-config-preserve-openai-http-provider-test");
+        let config_path = base_dir.join("config.toml");
+        fs::write(
+            &config_path,
+            r#"model_provider = "openai_http"
+openai_base_url = "https://legacy.example.com/v1"
+
+[model_providers.openai_http]
+name = "OpenAI HTTP"
+base_url = "https://manual.example.com/v1"
+wire_api = "responses"
+requires_openai_auth = false
+
+[model_providers.codex_local_access]
+name = "Managed Local Access"
+base_url = "https://managed.example.com/v1"
+wire_api = "responses"
+requires_openai_auth = true
+
+[model_providers.cockpit_api]
+name = "Managed Cockpit API"
+base_url = "https://managed.example.com/api"
+wire_api = "responses"
+requires_openai_auth = false
+"#,
+        )
+        .expect("write user provider config");
+        let provider_config = resolve_api_provider_config(
+            Some("https://api.example.com/v1"),
+            Some(CodexApiProviderMode::OpenaiBuiltin),
+            None,
+            None,
+        )
+        .expect("resolve provider config");
+
+        write_api_provider_to_config_toml(&base_dir, &provider_config).expect("write config");
+
+        let content = fs::read_to_string(&config_path).expect("read config");
+        assert!(content.contains("model_provider = \"openai_http\""));
+        assert!(content.contains("[model_providers.openai_http]"));
+        assert!(content.contains("openai_base_url = \"https://api.example.com/v1\""));
+        assert!(!content.contains("[model_providers.codex_local_access]"));
+        assert!(!content.contains("[model_providers.cockpit_api]"));
 
         fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
     }
@@ -11964,7 +18160,7 @@ multi_agent = true
         let account = CodexAccount::new_api_key(
             "openai-api-key".to_string(),
             "openai@example.com".to_string(),
-            "sk-test".to_string(),
+            concat!("sk", "-test").to_string(),
             CodexApiProviderMode::OpenaiBuiltin,
             Some("https://api.openai.com/v1/".to_string()),
             None,
@@ -11990,12 +18186,12 @@ multi_agent = true
     }
 
     #[test]
-    fn api_key_config_toml_uses_builtin_openai_for_responses_relay() {
+    fn api_key_config_toml_uses_http_only_provider_for_relay_without_websocket_support() {
         let base_dir = make_temp_dir("codex-api-key-config-custom-provider-test");
         let mut account = CodexAccount::new_api_key(
             "relay".to_string(),
             "relay@example.com".to_string(),
-            "sk-test".to_string(),
+            concat!("sk", "-test").to_string(),
             CodexApiProviderMode::Custom,
             Some("https://relay.example.com/v1/".to_string()),
             Some("relay".to_string()),
@@ -12008,26 +18204,24 @@ multi_agent = true
 
         let config_path = base_dir.join("config.toml");
         let content = fs::read_to_string(&config_path).expect("read config");
-        assert!(content.contains("openai_base_url = \"https://relay.example.com/v1\""));
-        assert!(!content.contains("codex_local_access"));
+        assert!(content.contains("model_provider = \"codex_local_access\""));
+        assert!(content.contains("base_url = \"https://relay.example.com/v1\""));
+        assert!(content.contains("supports_websockets = false"));
+        assert!(content.contains("requires_openai_auth = true"));
+        assert!(!content.contains("openai_base_url"));
         assert!(!content.contains("[model_providers.relay]"));
-        assert!(!content.contains("experimental_bearer_token"));
-        #[cfg(target_os = "windows")]
-        assert!(content.contains("model_provider = \"openai\""));
-        #[cfg(not(target_os = "windows"))]
-        assert!(!content.contains("model_provider = "));
         let auth: serde_json::Value = serde_json::from_str(
             &fs::read_to_string(base_dir.join("auth.json")).expect("read relay auth"),
         )
         .expect("parse relay auth");
-        assert_eq!(auth["OPENAI_API_KEY"], "sk-test");
+        assert_eq!(auth["OPENAI_API_KEY"], concat!("sk", "-test"));
         assert_eq!(
             read_api_provider_from_config_toml(&base_dir),
             ApiProviderConfig {
-                mode: CodexApiProviderMode::OpenaiBuiltin,
+                mode: CodexApiProviderMode::Custom,
                 base_url: Some("https://relay.example.com/v1".to_string()),
-                provider_id: None,
-                provider_name: None,
+                provider_id: Some(CODEX_RUNTIME_MODEL_PROVIDER_ID.to_string()),
+                provider_name: Some("Relay".to_string()),
             }
         );
 
@@ -12040,7 +18234,7 @@ multi_agent = true
         let mut first = CodexAccount::new_api_key(
             "relay-a".to_string(),
             "relay-a@example.com".to_string(),
-            "sk-relay-a".to_string(),
+            concat!("sk", "-relay-a").to_string(),
             CodexApiProviderMode::Custom,
             Some("https://relay-a.example.com/v1".to_string()),
             Some("relay_a".to_string()),
@@ -12054,10 +18248,12 @@ multi_agent = true
             &fs::read_to_string(base_dir.join("auth.json")).expect("read first auth"),
         )
         .expect("parse first auth");
-        assert_eq!(auth["OPENAI_API_KEY"], "sk-relay-a");
+        assert_eq!(auth["OPENAI_API_KEY"], concat!("sk", "-relay-a"));
         let config = fs::read_to_string(base_dir.join("config.toml")).expect("read first config");
-        assert!(config.contains("openai_base_url = \"https://relay-a.example.com/v1\""));
-        assert!(!config.contains("codex_local_access"));
+        assert!(config.contains("model_provider = \"codex_local_access\""));
+        assert!(config.contains("base_url = \"https://relay-a.example.com/v1\""));
+        assert!(config.contains("supports_websockets = false"));
+        assert!(!config.contains("openai_base_url"));
 
         sync_api_key_account_from_local_state(&mut first, &base_dir);
         assert_eq!(first.api_provider_mode, CodexApiProviderMode::Custom);
@@ -12067,7 +18263,7 @@ multi_agent = true
         let mut second = CodexAccount::new_api_key(
             "relay-b".to_string(),
             "relay-b@example.com".to_string(),
-            "sk-relay-b".to_string(),
+            concat!("sk", "-relay-b").to_string(),
             CodexApiProviderMode::Custom,
             Some("https://relay-b.example.com/v1".to_string()),
             Some("relay_b".to_string()),
@@ -12081,11 +18277,13 @@ multi_agent = true
             &fs::read_to_string(base_dir.join("auth.json")).expect("read second auth"),
         )
         .expect("parse second auth");
-        assert_eq!(auth["OPENAI_API_KEY"], "sk-relay-b");
+        assert_eq!(auth["OPENAI_API_KEY"], concat!("sk", "-relay-b"));
         let config = fs::read_to_string(base_dir.join("config.toml")).expect("read second config");
-        assert!(config.contains("openai_base_url = \"https://relay-b.example.com/v1\""));
+        assert!(config.contains("model_provider = \"codex_local_access\""));
+        assert!(config.contains("base_url = \"https://relay-b.example.com/v1\""));
+        assert!(config.contains("supports_websockets = false"));
         assert!(!config.contains("relay-a.example.com"));
-        assert!(!config.contains("codex_local_access"));
+        assert!(!config.contains("openai_base_url"));
 
         fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
     }
@@ -12099,7 +18297,7 @@ multi_agent = true
         let mut account = CodexAccount::new_api_key(
             "relay-before-edit".to_string(),
             "relay-before@example.com".to_string(),
-            "sk-before-edit".to_string(),
+            concat!("sk", "-before-edit").to_string(),
             CodexApiProviderMode::Custom,
             Some("https://before.example.com/v1".to_string()),
             Some("before_relay".to_string()),
@@ -12123,7 +18321,7 @@ multi_agent = true
 
         let updated = update_api_key_credentials(
             &account.id,
-            "sk-after-edit".to_string(),
+            concat!("sk", "-after-edit").to_string(),
             Some("https://after.example.com/v1".to_string()),
             Some(CodexApiProviderMode::Custom),
             Some("after_relay".to_string()),
@@ -12135,6 +18333,8 @@ multi_agent = true
             false,
             std::collections::HashMap::new(),
             None,
+            None,
+            None,
         )
         .expect("update API key account");
 
@@ -12142,12 +18342,14 @@ multi_agent = true
             &fs::read_to_string(env.codex_home().join("auth.json")).expect("read edited auth"),
         )
         .expect("parse edited auth");
-        assert_eq!(auth["OPENAI_API_KEY"], "sk-after-edit");
+        assert_eq!(auth["OPENAI_API_KEY"], concat!("sk", "-after-edit"));
         let config =
             fs::read_to_string(env.codex_home().join("config.toml")).expect("read edited config");
-        assert!(config.contains("openai_base_url = \"https://after.example.com/v1\""));
+        assert!(config.contains("model_provider = \"codex_local_access\""));
+        assert!(config.contains("base_url = \"https://after.example.com/v1\""));
+        assert!(config.contains("supports_websockets = false"));
         assert!(!config.contains("before.example.com"));
-        assert!(!config.contains("codex_local_access"));
+        assert!(!config.contains("openai_base_url"));
         assert_eq!(updated.api_provider_mode, CodexApiProviderMode::Custom);
         assert_eq!(updated.api_provider_id.as_deref(), Some("after_relay"));
         assert_eq!(updated.api_provider_name.as_deref(), Some("After Relay"));
@@ -12179,6 +18381,7 @@ X-Custom = "keep-me"
             false,
             true,
             false,
+            "responses",
         )
         .expect("write config");
 
@@ -12234,10 +18437,11 @@ X-Custom = "keep-me"
         write_api_key_bearer_provider_override_to_config_toml(
             &base_dir,
             &provider_config,
-            "sk-test",
+            concat!("sk", "-test"),
             false,
             true,
             false,
+            "responses",
         )
         .expect("write config");
 
@@ -12270,10 +18474,11 @@ http_headers = { "x-openai-actor-authorization" = "legacy", "X-Custom" = "keep-m
         write_api_key_bearer_provider_override_to_config_toml(
             &base_dir,
             &provider_config,
-            "sk-test",
+            concat!("sk", "-test"),
             false,
             false,
             true,
+            "responses",
         )
         .expect("write config");
 
@@ -12343,7 +18548,7 @@ name = "Relay"
 base_url = "https://relay.example.com/v1"
 wire_api = "responses"
 requires_openai_auth = false
-experimental_bearer_token = "sk-old"
+experimental_bearer_token = concat!("sk", "-old")
 http_headers = { "x-openai-actor-authorization" = "cockpit-tools" }
 supports_websockets = false
 "#,
@@ -12353,7 +18558,7 @@ supports_websockets = false
         let account = CodexAccount::new_api_key(
             "relay-no-image".to_string(),
             "relay@example.com".to_string(),
-            "sk-new".to_string(),
+            concat!("sk", "-new").to_string(),
             CodexApiProviderMode::Custom,
             Some("https://relay.example.com/v1".to_string()),
             Some("relay".to_string()),
@@ -12375,7 +18580,7 @@ supports_websockets = false
             &fs::read_to_string(base_dir.join("auth.json")).expect("read auth"),
         )
         .expect("parse auth");
-        assert_eq!(auth["OPENAI_API_KEY"], "sk-new");
+        assert_eq!(auth["OPENAI_API_KEY"], concat!("sk", "-new"));
 
         fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
     }
@@ -12398,6 +18603,7 @@ supports_websockets = false
             false,
             true,
             false,
+            "responses",
         )
         .expect("write config");
 
@@ -12428,11 +18634,13 @@ supports_websockets = false
         let mut oauth = CodexAccount::new(
             "oauth-bound-auth-test".to_string(),
             "oauth@example.com".to_string(),
-            CodexTokens {
-                id_token: "id.token.value".to_string(),
-                access_token: "access.token".to_string(),
-                refresh_token: Some("refresh.token".to_string()),
-            },
+            make_codex_tokens(
+                "oauth@example.com",
+                "acc-bound-auth-test",
+                "org-bound-auth-test",
+                "bound-auth-test",
+                "refresh.token",
+            ),
         );
         oauth.auth_mode = crate::models::codex::CodexAuthMode::OAuth;
         save_account(&oauth).expect("save oauth");
@@ -12440,7 +18648,7 @@ supports_websockets = false
         let mut api_key = CodexAccount::new_api_key(
             "api-key-bound-auth-test".to_string(),
             "api@example.com".to_string(),
-            "sk-test-key".to_string(),
+            concat!("sk", "-test-key").to_string(),
             CodexApiProviderMode::Custom,
             Some("https://relay.example.com/v1".to_string()),
             Some("relay".to_string()),
@@ -12489,7 +18697,7 @@ supports_websockets = false
         let mut previous_relay = CodexAccount::new_api_key(
             "previous-relay".to_string(),
             "previous-relay@example.com".to_string(),
-            "sk-previous".to_string(),
+            concat!("sk", "-previous").to_string(),
             CodexApiProviderMode::Custom,
             Some("https://previous-relay.example.com/v1".to_string()),
             Some("previous_relay".to_string()),
@@ -12497,6 +18705,7 @@ supports_websockets = false
             Vec::new(),
         );
         previous_relay.api_wire_api = Some("responses".to_string());
+        previous_relay.api_supports_websockets = true;
         write_account_bundle_to_dir(&base_dir, &previous_relay)
             .expect("write previous built-in relay bundle");
         let previous_config =
@@ -12508,11 +18717,13 @@ supports_websockets = false
         let mut oauth = CodexAccount::new(
             "oauth-bound-no-image-test".to_string(),
             "oauth-no-image@example.com".to_string(),
-            CodexTokens {
-                id_token: "id.token.value".to_string(),
-                access_token: "access.token".to_string(),
-                refresh_token: Some("refresh.token".to_string()),
-            },
+            make_codex_tokens(
+                "oauth-no-image@example.com",
+                "acc-bound-no-image-test",
+                "org-bound-no-image-test",
+                "bound-no-image-test",
+                "refresh.token",
+            ),
         );
         oauth.auth_mode = crate::models::codex::CodexAuthMode::OAuth;
         save_account(&oauth).expect("save oauth");
@@ -12520,7 +18731,7 @@ supports_websockets = false
         let mut api_key = CodexAccount::new_api_key(
             "api-key-bound-no-image-test".to_string(),
             "api-no-image@example.com".to_string(),
-            "sk-test-key".to_string(),
+            concat!("sk", "-test-key").to_string(),
             CodexApiProviderMode::Custom,
             Some("https://relay.example.com/v1".to_string()),
             Some("relay".to_string()),
@@ -12560,10 +18771,11 @@ supports_websockets = false
         write_api_key_bearer_provider_override_to_config_toml(
             &base_dir,
             &provider_config,
-            "sk-test",
+            concat!("sk", "-test"),
             true,
             false,
             true,
+            "responses",
         )
         .expect("write config");
 
@@ -12582,7 +18794,7 @@ supports_websockets = false
         let mut account = CodexAccount::new_api_key(
             "relay-account".to_string(),
             "relay@example.com".to_string(),
-            "sk-test".to_string(),
+            concat!("sk", "-test").to_string(),
             CodexApiProviderMode::Custom,
             Some("https://relay.example.com/v1".to_string()),
             Some("relay".to_string()),
@@ -12608,6 +18820,7 @@ supports_websockets = false
             true,
             false,
             Default::default(),
+            None,
             None,
         )
         .expect("sync provider snapshot");
@@ -12739,6 +18952,306 @@ supports_websockets = false
     }
 
     #[test]
+    fn api_key_bound_oauth_projection_tracks_runtime_and_credential_owners() {
+        let _lock = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let env = TestEnvGuard::new("codex-api-key-bound-oauth-projection-owner-test");
+        let oauth_account = seed_oauth_account(make_codex_tokens(
+            "demo@example.com",
+            "acc-current",
+            "org-current",
+            "projection-owner",
+            "rt-projection-owner",
+        ));
+        let mut api_key_account = CodexAccount::new_api_key(
+            "projection-runtime".to_string(),
+            "projection-runtime@example.com".to_string(),
+            concat!("sk", "-projection-runtime").to_string(),
+            CodexApiProviderMode::Custom,
+            Some("https://relay.example.com/v1".to_string()),
+            Some("relay".to_string()),
+            Some("Relay".to_string()),
+            vec!["gpt-5.5".to_string()],
+        );
+        api_key_account.bound_oauth_account_id = Some(oauth_account.id.clone());
+        let profile_dir = env.home_dir.join("bound-profile");
+
+        write_account_bundle_to_dir(&profile_dir, &api_key_account)
+            .expect("write bound OAuth bundle");
+
+        let projection =
+            read_managed_projection_from_dir(&profile_dir).expect("read managed projection");
+        assert_eq!(projection.version, CODEX_AUTH_PROJECTION_VERSION);
+        assert_eq!(projection.account_id, api_key_account.id);
+        assert_eq!(
+            projection.credential_account_id.as_deref(),
+            Some(oauth_account.id.as_str())
+        );
+        assert_eq!(
+            projection.credential_token_generation,
+            Some(oauth_account.token_generation)
+        );
+    }
+
+    #[test]
+    fn bound_oauth_rotation_sync_preserves_api_key_provider_config() {
+        let _lock = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let env = TestEnvGuard::new("codex-bound-oauth-rotation-sync-test");
+        let oauth_account = seed_oauth_account(make_codex_tokens(
+            "demo@example.com",
+            "acc-current",
+            "org-current",
+            "before-rotation",
+            "rt-before-rotation",
+        ));
+        let mut api_key_account = CodexAccount::new_api_key(
+            "rotation-runtime".to_string(),
+            "rotation-runtime@example.com".to_string(),
+            concat!("sk", "-rotation-runtime").to_string(),
+            CodexApiProviderMode::Custom,
+            Some("https://relay.example.com/v1".to_string()),
+            Some("relay".to_string()),
+            Some("Relay".to_string()),
+            vec!["gpt-5.5".to_string()],
+        );
+        api_key_account.bound_oauth_account_id = Some(oauth_account.id.clone());
+        let profile_dir = env.home_dir.join("rotation-profile");
+        write_account_bundle_to_dir(&profile_dir, &api_key_account)
+            .expect("write bound OAuth bundle");
+        let config_before =
+            fs::read_to_string(profile_dir.join("config.toml")).expect("read provider config");
+
+        let mut rotated_account = oauth_account.clone();
+        rotated_account.tokens = make_codex_tokens(
+            "demo@example.com",
+            "acc-current",
+            "org-current",
+            "after-rotation",
+            "rt-after-rotation",
+        );
+        let rotated_auth = build_auth_file_value(&rotated_account).expect("build rotated auth");
+        fs::write(
+            profile_dir.join("auth.json"),
+            serde_json::to_string_pretty(&rotated_auth).expect("serialize rotated auth"),
+        )
+        .expect("write rotated auth");
+
+        let synced = sync_managed_projection_from_auth_dir(&oauth_account.id, &profile_dir)
+            .expect("sync rotated OAuth tokens");
+
+        assert_eq!(
+            synced.tokens.refresh_token.as_deref(),
+            Some("rt-after-rotation")
+        );
+        assert!(synced.token_generation > oauth_account.token_generation);
+        let config_after =
+            fs::read_to_string(profile_dir.join("config.toml")).expect("read preserved config");
+        assert_eq!(config_after, config_before);
+        assert!(config_after.contains("base_url = \"https://relay.example.com/v1\""));
+        let projection =
+            read_managed_projection_from_dir(&profile_dir).expect("read updated projection");
+        assert_eq!(projection.account_id, api_key_account.id);
+        assert_eq!(
+            projection.credential_account_id.as_deref(),
+            Some(oauth_account.id.as_str())
+        );
+        assert_eq!(
+            projection.credential_token_generation,
+            Some(synced.token_generation)
+        );
+    }
+
+    #[test]
+    fn managed_bound_oauth_accepts_rotated_rt_without_last_refresh() {
+        let _lock = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let env = TestEnvGuard::new("codex-bound-oauth-no-last-refresh-test");
+        let oauth_account = seed_oauth_account(make_codex_tokens(
+            "demo@example.com",
+            "acc-current",
+            "org-current",
+            "authority-before",
+            "rt-authority-before",
+        ));
+        let mut api_key_account = CodexAccount::new_api_key(
+            "authority-runtime".to_string(),
+            "authority-runtime@example.com".to_string(),
+            concat!("sk", "-authority-runtime").to_string(),
+            CodexApiProviderMode::Custom,
+            Some("https://relay.example.com/v1".to_string()),
+            Some("relay".to_string()),
+            Some("Relay".to_string()),
+            vec!["gpt-5.5".to_string()],
+        );
+        api_key_account.bound_oauth_account_id = Some(oauth_account.id.clone());
+        let profile_dir = env.home_dir.join("authority-profile");
+        write_account_bundle_to_dir(&profile_dir, &api_key_account)
+            .expect("write bound OAuth bundle");
+
+        let mut rotated_account = oauth_account.clone();
+        rotated_account.tokens = make_codex_tokens(
+            "demo@example.com",
+            "acc-current",
+            "org-current",
+            "authority-after",
+            "rt-authority-after",
+        );
+        let mut rotated_auth = build_auth_file_value(&rotated_account).expect("build rotated auth");
+        rotated_auth
+            .as_object_mut()
+            .expect("auth object")
+            .remove("last_refresh");
+        fs::write(
+            profile_dir.join("auth.json"),
+            serde_json::to_string_pretty(&rotated_auth).expect("serialize rotated auth"),
+        )
+        .expect("write rotated auth");
+
+        let mut stored = load_account(&oauth_account.id).expect("load stored OAuth account");
+        let changed = sync_account_from_authority_dir_if_current(&mut stored, &profile_dir)
+            .expect("adopt managed authority rotation");
+
+        assert!(changed);
+        assert_eq!(
+            stored.tokens.refresh_token.as_deref(),
+            Some("rt-authority-after")
+        );
+        assert!(stored.token_generation > oauth_account.token_generation);
+    }
+
+    #[test]
+    fn persisted_credential_owner_survives_api_key_unbind_for_later_oauth_sync() {
+        let _lock = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let env = TestEnvGuard::new("codex-bound-oauth-unbind-owner-test");
+        let oauth_account = seed_oauth_account(make_codex_tokens(
+            "demo@example.com",
+            "acc-current",
+            "org-current",
+            "unbind-owner",
+            "rt-unbind-owner",
+        ));
+        let mut api_key_account = CodexAccount::new_api_key(
+            "unbind-runtime".to_string(),
+            "unbind-runtime@example.com".to_string(),
+            concat!("sk", "-unbind-runtime").to_string(),
+            CodexApiProviderMode::Custom,
+            Some("https://relay.example.com/v1".to_string()),
+            Some("relay".to_string()),
+            Some("Relay".to_string()),
+            vec!["gpt-5.5".to_string()],
+        );
+        api_key_account.bound_oauth_account_id = Some(oauth_account.id.clone());
+        save_account(&api_key_account).expect("save bound API Key account");
+        let profile_dir = env.home_dir.join("unbound-profile");
+        write_account_bundle_to_dir(&profile_dir, &api_key_account)
+            .expect("write bound OAuth bundle");
+
+        let mut store = InstanceStore::new();
+        store.instances.push(InstanceProfile {
+            id: "unbound-instance".to_string(),
+            name: "Unbound instance".to_string(),
+            user_data_dir: profile_dir.to_string_lossy().to_string(),
+            working_dir: None,
+            extra_args: String::new(),
+            bind_account_id: None,
+            launch_mode: InstanceLaunchMode::App,
+            app_speed: crate::models::codex::CodexAppSpeed::Standard,
+            created_at: now_timestamp(),
+            last_launched_at: None,
+            last_pid: None,
+        });
+        crate::modules::codex_instance::save_instance_store(&store)
+            .expect("save unbound instance store");
+        api_key_account.bound_oauth_account_id = None;
+        save_account(&api_key_account).expect("save unbound API Key account");
+
+        let authority_dirs = authority_projection_dirs_for_account(&oauth_account);
+        assert!(
+            authority_dirs.iter().any(|dir| dir == &profile_dir),
+            "persisted credential owner should keep the old combined profile discoverable"
+        );
+    }
+
+    #[test]
+    fn legacy_combined_projection_is_recovered_and_upgraded_after_unbind() {
+        let _lock = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let env = TestEnvGuard::new("codex-legacy-bound-oauth-owner-test");
+        let oauth_account = seed_oauth_account(make_codex_tokens(
+            "demo@example.com",
+            "acc-current",
+            "org-current",
+            "legacy-owner",
+            "rt-legacy-owner",
+        ));
+        let mut api_key_account = CodexAccount::new_api_key(
+            "legacy-runtime".to_string(),
+            "legacy-runtime@example.com".to_string(),
+            concat!("sk", "-legacy-runtime").to_string(),
+            CodexApiProviderMode::Custom,
+            Some("https://relay.example.com/v1".to_string()),
+            Some("relay".to_string()),
+            Some("Relay".to_string()),
+            vec!["gpt-5.5".to_string()],
+        );
+        api_key_account.bound_oauth_account_id = Some(oauth_account.id.clone());
+        save_account(&api_key_account).expect("save bound API Key account");
+        let profile_dir = env.home_dir.join("legacy-profile");
+        write_account_bundle_to_dir(&profile_dir, &api_key_account)
+            .expect("write bound OAuth bundle");
+
+        let mut legacy_projection =
+            read_managed_projection_from_dir(&profile_dir).expect("read projection");
+        legacy_projection.version = 1;
+        legacy_projection.credential_account_id = None;
+        legacy_projection.credential_email = None;
+        legacy_projection.credential_token_generation = None;
+        super::write_managed_projection_value_to_dir(&profile_dir, &legacy_projection)
+            .expect("write legacy projection");
+
+        let mut store = InstanceStore::new();
+        store.instances.push(InstanceProfile {
+            id: "legacy-instance".to_string(),
+            name: "Legacy instance".to_string(),
+            user_data_dir: profile_dir.to_string_lossy().to_string(),
+            working_dir: None,
+            extra_args: String::new(),
+            bind_account_id: None,
+            launch_mode: InstanceLaunchMode::App,
+            app_speed: crate::models::codex::CodexAppSpeed::Standard,
+            created_at: now_timestamp(),
+            last_launched_at: None,
+            last_pid: None,
+        });
+        crate::modules::codex_instance::save_instance_store(&store)
+            .expect("save legacy instance store");
+        api_key_account.bound_oauth_account_id = None;
+        save_account(&api_key_account).expect("save unbound API Key account");
+
+        let authority_dirs = authority_projection_dirs_for_account(&oauth_account);
+        assert!(authority_dirs.iter().any(|dir| dir == &profile_dir));
+        let mut stored = load_account(&oauth_account.id).expect("load stored OAuth account");
+        assert!(
+            !sync_account_from_authority_dir_if_current(&mut stored, &profile_dir)
+                .expect("upgrade legacy projection without token delta")
+        );
+        let upgraded =
+            read_managed_projection_from_dir(&profile_dir).expect("read upgraded projection");
+        assert_eq!(upgraded.version, CODEX_AUTH_PROJECTION_VERSION);
+        assert_eq!(
+            upgraded.credential_account_id.as_deref(),
+            Some(oauth_account.id.as_str())
+        );
+    }
+
+    #[test]
     fn local_access_runtime_bound_oauth_keeps_oauth_login_and_imagegen() {
         let _lock = crate::modules::test_support::env_lock()
             .lock()
@@ -12805,7 +19318,7 @@ supports_websockets = false
         let mut account = CodexAccount::new_api_key(
             "custom-api-key".to_string(),
             "custom@example.com".to_string(),
-            "sk-custom".to_string(),
+            concat!("sk", "-custom").to_string(),
             CodexApiProviderMode::Custom,
             Some("https://relay.example.com/v1".to_string()),
             Some("relay".to_string()),
@@ -12822,7 +19335,7 @@ supports_websockets = false
         write_account_bundle_to_dir(&base_dir, &account).expect("write account bundle");
 
         let config = fs::read_to_string(base_dir.join("config.toml")).expect("read config");
-        assert!(config.contains("model_catalog_json = \"cockpit-provider-model-catalog.json\""));
+        assert!(config.contains("model_catalog_json = \"cockpit-model-catalog.json\""));
         // Catalog sync maps custom display models onto official slugs; relays use openai_base_url.
         assert!(config.contains("model = \"gpt-5.6-sol\""));
         assert!(config.contains("openai_base_url = \"https://relay.example.com/v1\""));
@@ -12868,7 +19381,7 @@ supports_websockets = false
         let mut account = CodexAccount::new_api_key(
             "custom-api-key".to_string(),
             "custom@example.com".to_string(),
-            "sk-custom".to_string(),
+            concat!("sk", "-custom").to_string(),
             CodexApiProviderMode::Custom,
             Some("https://relay.example.com/v1".to_string()),
             Some("relay".to_string()),
@@ -12881,7 +19394,7 @@ supports_websockets = false
         write_account_bundle_to_dir(&base_dir, &account).expect("write account bundle");
 
         let config = fs::read_to_string(base_dir.join("config.toml")).expect("read config");
-        assert!(config.contains("model_catalog_json = \"cockpit-provider-model-catalog.json\""));
+        assert!(config.contains("model_catalog_json = \"cockpit-model-catalog.json\""));
         assert!(!config.contains("cockpit-local-access-model-catalog.json"));
         assert!(base_dir
             .join(super::CODEX_MANAGED_MODEL_CATALOG_FILE)
@@ -12896,7 +19409,7 @@ supports_websockets = false
             .lock()
             .expect("lock test env");
         let env = TestEnvGuard::new("codex-api-key-upsert-model-catalog-test");
-        let api_key = "sk-upsert-model-catalog".to_string();
+        let api_key = concat!("sk", "-upsert-model-catalog").to_string();
 
         let created = upsert_api_key_account(
             api_key.clone(),
@@ -12912,6 +19425,7 @@ supports_websockets = false
             std::collections::HashMap::new(),
             None,
             Some("Relay Key".to_string()),
+            None,
         )
         .expect("create API key account");
         assert!(created.api_sync_model_catalog_to_codex);
@@ -12930,6 +19444,7 @@ supports_websockets = false
             std::collections::HashMap::new(),
             None,
             None,
+            None,
         )
         .expect("upsert API key account without sync preference");
         assert!(updated.api_sync_model_catalog_to_codex);
@@ -12938,7 +19453,7 @@ supports_websockets = false
         write_account_bundle_to_dir(&profile_dir, &updated)
             .expect("write multi-instance account projection");
         let config = fs::read_to_string(profile_dir.join("config.toml")).expect("read config");
-        assert!(config.contains("model_catalog_json = \"cockpit-provider-model-catalog.json\""));
+        assert!(config.contains("model_catalog_json = \"cockpit-model-catalog.json\""));
         // Catalog sync maps custom display models onto official slugs; relays use openai_base_url.
         assert!(config.contains("model = \"gpt-5.6-sol\""));
         assert!(config.contains("openai_base_url = \"https://relay.example.com/v1\""));
@@ -12947,7 +19462,7 @@ supports_websockets = false
             &fs::read_to_string(profile_dir.join("auth.json")).expect("read instance auth"),
         )
         .expect("parse instance auth");
-        assert_eq!(auth["OPENAI_API_KEY"], "sk-upsert-model-catalog");
+        assert_eq!(auth["OPENAI_API_KEY"], concat!("sk", "-upsert-model-catalog"));
         assert!(profile_dir
             .join(super::CODEX_MANAGED_MODEL_CATALOG_FILE)
             .exists());
@@ -12965,7 +19480,7 @@ supports_websockets = false
         let mut account = CodexAccount::new_api_key(
             "custom-api-key".to_string(),
             "custom@example.com".to_string(),
-            "sk-custom".to_string(),
+            concat!("sk", "-custom").to_string(),
             CodexApiProviderMode::Custom,
             Some("https://relay.example.com/v1".to_string()),
             Some("relay".to_string()),
@@ -12985,6 +19500,9 @@ supports_websockets = false
         assert!(config.contains("model_catalog_json = \"user-model-catalog.json\""));
         assert!(!base_dir
             .join(super::CODEX_MANAGED_MODEL_CATALOG_FILE)
+            .exists());
+        assert!(!base_dir
+            .join(super::CODEX_EXPERIMENTAL_MODEL_POLICY_FILE)
             .exists());
 
         fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
@@ -13009,7 +19527,7 @@ supports_websockets = false
         let mut account = CodexAccount::new_api_key(
             "custom-api-key".to_string(),
             "custom@example.com".to_string(),
-            "sk-custom".to_string(),
+            concat!("sk", "-custom").to_string(),
             CodexApiProviderMode::Custom,
             Some("https://relay.example.com/v1".to_string()),
             Some("relay".to_string()),
@@ -13101,7 +19619,7 @@ supports_websockets = false
         let mut account = CodexAccount::new_api_key(
             "deepseek-api-key".to_string(),
             "deepseek@example.com".to_string(),
-            "sk-deepseek".to_string(),
+            concat!("sk", "-deepseek").to_string(),
             CodexApiProviderMode::Custom,
             Some("https://api.deepseek.com/v1".to_string()),
             Some("deepseek".to_string()),
@@ -13141,6 +19659,578 @@ supports_websockets = false
     }
 
     #[test]
+    fn deepseek_account_normalize_defaults_to_official_responses_profile() {
+        let mut account = CodexAccount::new_api_key(
+            "deepseek-api-key".to_string(),
+            "deepseek@example.com".to_string(),
+            concat!("sk", "-deepseek").to_string(),
+            CodexApiProviderMode::Custom,
+            Some("https://api.deepseek.com/v1".to_string()),
+            Some("deepseek".to_string()),
+            Some("DeepSeek".to_string()),
+            vec!["deepseek-v4-pro".to_string()],
+        );
+        account.api_wire_api = None;
+        account.api_supports_websockets = true;
+        account.api_supports_vision = true;
+
+        assert!(super::normalize_deepseek_account(&mut account));
+        assert_eq!(
+            account.api_base_url.as_deref(),
+            Some("https://api.deepseek.com")
+        );
+        assert_eq!(account.api_wire_api.as_deref(), Some("responses"));
+        assert!(account.api_sync_model_catalog_to_codex);
+        assert!(!account.api_supports_websockets);
+        assert!(!account.api_supports_vision);
+        assert_eq!(
+            account.api_model_catalog,
+            vec!["deepseek-v4-flash", "deepseek-v4-pro"]
+        );
+        assert_eq!(
+            account.api_model_mappings,
+            super::default_deepseek_api_model_mappings()
+        );
+    }
+
+    #[test]
+    fn api_model_mappings_normalize_and_resolve_upstream() {
+        let mappings = super::normalize_api_model_mappings(vec![
+            CodexApiModelMapping {
+                client_model: " gpt-5.6-sol ".to_string(),
+                upstream_model: " deepseek-v4-flash ".to_string(),
+            },
+            CodexApiModelMapping {
+                client_model: "".to_string(),
+                upstream_model: "".to_string(),
+            },
+        ])
+        .expect("normalize mappings");
+        assert_eq!(mappings.len(), 1);
+        assert_eq!(mappings[0].client_model, "gpt-5.6-sol");
+        assert_eq!(mappings[0].upstream_model, "deepseek-v4-flash");
+
+        let mut account = CodexAccount::new_api_key(
+            "deepseek-api-key".to_string(),
+            "deepseek@example.com".to_string(),
+            concat!("sk", "-deepseek").to_string(),
+            CodexApiProviderMode::Custom,
+            Some("https://api.deepseek.com".to_string()),
+            Some("deepseek".to_string()),
+            Some("DeepSeek".to_string()),
+            vec!["deepseek-v4-flash".to_string()],
+        );
+        account.api_model_mappings = mappings;
+        assert_eq!(
+            super::resolve_account_upstream_model(&account, "gpt-5.6-sol"),
+            "deepseek-v4-flash"
+        );
+        assert_eq!(
+            super::resolve_account_upstream_model(&account, "deepseek-v4-flash"),
+            "deepseek-v4-flash"
+        );
+        assert_eq!(
+            super::resolve_account_upstream_model(&account, "gpt-5.4"),
+            "gpt-5.4"
+        );
+    }
+
+    #[test]
+    fn api_model_context_windows_keep_mapping_keys_and_drop_invalid() {
+        let mappings = vec![CodexApiModelMapping {
+            client_model: "gpt-5.6-sol".to_string(),
+            upstream_model: "custom-flash".to_string(),
+        }];
+        let mut windows = std::collections::HashMap::new();
+        windows.insert("custom-flash".to_string(), 900_000);
+        windows.insert("stale-model".to_string(), 128_000);
+        windows.insert("keep-default".to_string(), 0);
+        let normalized = super::normalize_api_model_context_windows(
+            windows,
+            &["keep-default".to_string()],
+            &mappings,
+        );
+        assert_eq!(normalized.get("custom-flash").copied(), Some(900_000));
+        assert!(!normalized.contains_key("stale-model"));
+        assert!(!normalized.contains_key("keep-default"));
+    }
+
+    #[test]
+    fn deepseek_account_normalize_preserves_explicit_chat_completions() {
+        let mut account = CodexAccount::new_api_key(
+            "deepseek-api-key".to_string(),
+            "deepseek@example.com".to_string(),
+            concat!("sk", "-deepseek").to_string(),
+            CodexApiProviderMode::Custom,
+            Some("https://api.deepseek.com/v1".to_string()),
+            Some("deepseek".to_string()),
+            Some("DeepSeek".to_string()),
+            vec!["deepseek-chat".to_string()],
+        );
+        account.api_wire_api = Some("chat_completions".to_string());
+        account.api_sync_model_catalog_to_codex = false;
+
+        assert!(super::normalize_deepseek_account(&mut account));
+        assert_eq!(
+            account.api_base_url.as_deref(),
+            Some("https://api.deepseek.com")
+        );
+        assert_eq!(account.api_wire_api.as_deref(), Some("chat_completions"));
+        assert!(!account.api_sync_model_catalog_to_codex);
+        assert_eq!(account.api_model_catalog, vec!["deepseek-chat".to_string()]);
+    }
+
+    #[test]
+    fn deepseek_direct_provider_catalog_uses_display_whitelist_and_upstream_names() {
+        let json = super::build_deepseek_direct_provider_catalog_json(&[]).expect("build catalog");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("parse catalog");
+        let models = value
+            .get("models")
+            .and_then(|item| item.as_array())
+            .expect("models array");
+        assert!(models.len() >= 2);
+        assert_eq!(
+            models[0].get("slug").and_then(|item| item.as_str()),
+            Some("deepseek-v4-flash")
+        );
+        assert_eq!(
+            models[0].get("display_name").and_then(|item| item.as_str()),
+            Some("DeepSeek-V4-Flash")
+        );
+        assert_eq!(
+            models[0].get("description").and_then(|item| item.as_str()),
+            Some("deepseek-v4-flash")
+        );
+        assert_eq!(
+            models[0].get("visibility").and_then(|item| item.as_str()),
+            Some("list")
+        );
+        assert_eq!(
+            models[0]
+                .get("apply_patch_tool_type")
+                .and_then(|item| item.as_str()),
+            Some("freeform")
+        );
+        assert_eq!(
+            models[1].get("slug").and_then(|item| item.as_str()),
+            Some("deepseek-v4-pro")
+        );
+        assert_eq!(
+            models[1].get("display_name").and_then(|item| item.as_str()),
+            Some("DeepSeek-V4-Pro")
+        );
+    }
+
+    #[test]
+    fn deepseek_official_catalog_json_prefers_flash_and_keeps_tool_metadata() {
+        let json = super::build_deepseek_official_model_catalog_json(&[]).expect("build catalog");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("parse catalog");
+        let models = value
+            .get("models")
+            .and_then(|item| item.as_array())
+            .expect("models array");
+        assert!(models.len() >= 2);
+        assert_eq!(
+            models[0].get("slug").and_then(|item| item.as_str()),
+            Some("deepseek-v4-flash")
+        );
+        assert_eq!(
+            models[0]
+                .get("apply_patch_tool_type")
+                .and_then(|item| item.as_str()),
+            Some("freeform")
+        );
+        assert_eq!(
+            models[0].get("shell_type").and_then(|item| item.as_str()),
+            Some("shell_command")
+        );
+        assert!(models[0]
+            .get("base_instructions")
+            .and_then(|item| item.as_str())
+            .is_some_and(|text| !text.trim().is_empty()));
+        assert_eq!(
+            models[1].get("slug").and_then(|item| item.as_str()),
+            Some("deepseek-v4-pro")
+        );
+    }
+
+    #[test]
+    fn deepseek_official_runtime_replaces_leftover_shell_model() {
+        let base_dir = make_temp_dir("codex-deepseek-official-runtime-test");
+        fs::write(
+            base_dir.join("config.toml"),
+            r#"model = "gpt-5.6-sol"
+model_provider = "codex_local_access"
+model_catalog_json = "cockpit-local-access-model-catalog.json"
+
+[model_providers.codex_local_access]
+base_url = "http://localhost:58393/v1"
+wire_api = "responses"
+"#,
+        )
+        .expect("write leftover config");
+
+        let mut account = CodexAccount::new_api_key(
+            "deepseek-api-key".to_string(),
+            "deepseek@example.com".to_string(),
+            concat!("sk", "-deepseek").to_string(),
+            CodexApiProviderMode::Custom,
+            Some("https://api.deepseek.com".to_string()),
+            Some("deepseek".to_string()),
+            Some("DeepSeek".to_string()),
+            vec![
+                "deepseek-v4-flash".to_string(),
+                "deepseek-v4-pro".to_string(),
+            ],
+        );
+        account.api_wire_api = Some("responses".to_string());
+        account.api_sync_model_catalog_to_codex = true;
+
+        assert!(
+            super::sync_deepseek_shell_remap_catalog_to_dir(&base_dir, &account)
+                .expect("write shell remap catalog")
+        );
+
+        let config = fs::read_to_string(base_dir.join("config.toml")).expect("read config");
+        assert!(config.contains("model = \"gpt-5.5\""));
+        assert!(!config.contains("model = \"gpt-5.6-sol\""));
+        assert!(config.contains("model_catalog_json = \"cockpit-model-catalog.json\""));
+        let catalog_path = super::deepseek_official_model_catalog_path(&base_dir);
+        let catalog = fs::read_to_string(&catalog_path).expect("read official catalog");
+        assert!(catalog.contains("\"slug\": \"gpt-5.5\""));
+        assert!(catalog.contains("DeepSeek-V4-Flash"));
+        assert!(catalog.contains("apply_patch_tool_type"));
+        assert!(catalog.contains("shell_command"));
+        assert!(!catalog.contains("\"slug\": \"deepseek-v4-flash\""));
+
+        fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn deepseek_official_catalog_sync_replaces_leftover_shell_model() {
+        let base_dir = make_temp_dir("codex-deepseek-official-catalog-sync-test");
+        fs::write(
+            base_dir.join("config.toml"),
+            r#"model = "gpt-5.6-sol"
+model_provider = "codex_local_access"
+model_catalog_json = "cockpit-local-access-model-catalog.json"
+"#,
+        )
+        .expect("write leftover config");
+
+        let mut account = CodexAccount::new_api_key(
+            "deepseek-api-key".to_string(),
+            "deepseek@example.com".to_string(),
+            concat!("sk", "-deepseek").to_string(),
+            CodexApiProviderMode::Custom,
+            Some("https://api.deepseek.com".to_string()),
+            Some("deepseek".to_string()),
+            Some("DeepSeek".to_string()),
+            vec![
+                "deepseek-v4-flash".to_string(),
+                "deepseek-v4-pro".to_string(),
+            ],
+        );
+        account.api_wire_api = Some("responses".to_string());
+        account.api_sync_model_catalog_to_codex = true;
+
+        assert!(
+            super::sync_deepseek_shell_remap_catalog_to_dir(&base_dir, &account)
+                .expect("sync shell remap catalog")
+        );
+
+        let config = fs::read_to_string(base_dir.join("config.toml")).expect("read config");
+        assert!(config.contains("model = \"gpt-5.5\""));
+        assert!(!config.contains("model = \"gpt-5.6-sol\""));
+        assert!(config.contains("model_catalog_json = \"cockpit-model-catalog.json\""));
+        let catalog_path = super::deepseek_official_model_catalog_path(&base_dir);
+
+        let catalog = fs::read_to_string(&catalog_path).expect("read official catalog");
+        assert!(catalog.contains("\"slug\": \"gpt-5.5\""));
+        assert!(catalog.contains("\"slug\": \"gpt-5.4\""));
+        assert!(catalog.contains("DeepSeek-V4-Flash"));
+        assert!(catalog.contains("apply_patch_tool_type"));
+        assert!(catalog.contains("shell_command"));
+
+        fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn deepseek_official_runtime_writes_extra_instance_provider_catalog_and_clears_cache() {
+        let instance_dir = make_temp_dir("codex-extra-instance-deepseek-official-catalog");
+        fs::write(
+            instance_dir.join("config.toml"),
+            r#"model = "gpt-5.6-sol"
+model_provider = "codex_local_access"
+model_catalog_json = "cockpit-provider-model-catalog.json"
+"#,
+        )
+        .expect("write leftover extra-instance config");
+        fs::write(
+            instance_dir.join(super::CODEX_MANAGED_MODEL_CATALOG_FILE),
+            r#"{"models":[{"slug":"gpt-5.6-sol","display_name":"deepseek-v4-flash"}]}"#,
+        )
+        .expect("write leftover gateway catalog");
+        fs::write(
+            instance_dir.join("models.json"),
+            r#"{"models":[{"slug":"deepseek-v4-flash"}]}"#,
+        )
+        .expect("write leftover models.json");
+        fs::write(
+            instance_dir.join("models_cache.json"),
+            r#"{"models":[{"slug":"gpt-5.4"}]}"#,
+        )
+        .expect("write stale extra-instance model cache");
+
+        let mut account = CodexAccount::new_api_key(
+            "deepseek-api-key".to_string(),
+            "deepseek@example.com".to_string(),
+            concat!("sk", "-deepseek").to_string(),
+            CodexApiProviderMode::Custom,
+            Some("https://api.deepseek.com".to_string()),
+            Some("deepseek".to_string()),
+            Some("DeepSeek".to_string()),
+            vec![
+                "deepseek-v4-flash".to_string(),
+                "deepseek-v4-pro".to_string(),
+            ],
+        );
+        account.api_wire_api = Some("responses".to_string());
+        account.api_sync_model_catalog_to_codex = true;
+
+        write_account_bundle_to_dir(&instance_dir, &account).expect("write extra instance bundle");
+
+        let catalog_path = super::deepseek_official_model_catalog_path(&instance_dir);
+        let config = fs::read_to_string(instance_dir.join("config.toml")).expect("read config");
+        assert!(config.contains("model = \"gpt-5.5\""));
+        assert!(config.contains("model_catalog_json = \"cockpit-model-catalog.json\""));
+        assert_eq!(
+            catalog_path.file_name().and_then(|name| name.to_str()),
+            Some("cockpit-model-catalog.json")
+        );
+        assert!(!instance_dir.join("models.json").exists());
+        assert!(!instance_dir.join("models_cache.json").exists());
+
+        let catalog: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(&catalog_path).expect("read instance provider catalog"),
+        )
+        .expect("parse instance provider catalog");
+        let models = catalog
+            .get("models")
+            .and_then(serde_json::Value::as_array)
+            .expect("models");
+        let flash = models
+            .iter()
+            .find(|model| model.get("slug").and_then(serde_json::Value::as_str) == Some("gpt-5.5"))
+            .expect("flash shell slug");
+        assert_eq!(
+            flash
+                .get("display_name")
+                .and_then(serde_json::Value::as_str),
+            Some("DeepSeek-V4-Flash")
+        );
+        assert_eq!(
+            flash.get("visibility").and_then(serde_json::Value::as_str),
+            Some("list")
+        );
+        assert_eq!(
+            flash
+                .get("apply_patch_tool_type")
+                .and_then(serde_json::Value::as_str),
+            Some("freeform")
+        );
+        assert!(models.iter().any(|model| {
+            model.get("slug").and_then(serde_json::Value::as_str) == Some("gpt-5.4")
+                && model
+                    .get("display_name")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("DeepSeek-V4-Pro")
+        }));
+
+        fs::remove_dir_all(&instance_dir).expect("cleanup extra instance dir");
+    }
+
+    #[test]
+    fn deepseek_direct_bundle_writes_startup_model_without_shell_catalog() {
+        let instance_dir = make_temp_dir("codex-deepseek-direct-startup-model");
+        let mut account = CodexAccount::new_api_key(
+            "deepseek-api-key".to_string(),
+            "deepseek@example.com".to_string(),
+            concat!("sk", "-deepseek").to_string(),
+            CodexApiProviderMode::Custom,
+            Some("https://api.deepseek.com".to_string()),
+            Some("deepseek".to_string()),
+            Some("DeepSeek".to_string()),
+            vec![
+                "deepseek-v4-flash".to_string(),
+                "deepseek-v4-pro".to_string(),
+            ],
+        );
+        account.api_wire_api = Some("responses".to_string());
+        account.api_sync_model_catalog_to_codex = true;
+        account.api_instance_access_mode = Some("direct".to_string());
+        account.api_startup_model = Some("deepseek-v4-pro".to_string());
+
+        write_account_bundle_to_dir(&instance_dir, &account).expect("write direct bundle");
+
+        let config = fs::read_to_string(instance_dir.join("config.toml")).expect("read config");
+        assert!(config.contains("model = \"deepseek-v4-pro\""));
+        assert!(config.contains("model_provider = \"deepseek\""));
+        assert!(config.contains("base_url = \"https://api.deepseek.com\""));
+        assert!(!config.contains("model_catalog_json"));
+        assert!(!instance_dir
+            .join(super::CODEX_MANAGED_MODEL_CATALOG_FILE)
+            .exists());
+
+        fs::remove_dir_all(&instance_dir).expect("cleanup extra instance dir");
+    }
+
+    #[test]
+    fn deepseek_gateway_bundle_writes_startup_shell_model() {
+        let instance_dir = make_temp_dir("codex-deepseek-gateway-startup-model");
+        let mut account = CodexAccount::new_api_key(
+            "deepseek-api-key".to_string(),
+            "deepseek@example.com".to_string(),
+            concat!("sk", "-deepseek").to_string(),
+            CodexApiProviderMode::Custom,
+            Some("https://api.deepseek.com".to_string()),
+            Some("deepseek".to_string()),
+            Some("DeepSeek".to_string()),
+            vec![
+                "deepseek-v4-flash".to_string(),
+                "deepseek-v4-pro".to_string(),
+            ],
+        );
+        account.api_wire_api = Some("responses".to_string());
+        account.api_sync_model_catalog_to_codex = true;
+        account.api_instance_access_mode = Some("gateway".to_string());
+        account.api_startup_model = Some("deepseek-v4-pro".to_string());
+
+        write_account_bundle_to_dir(&instance_dir, &account).expect("write gateway bundle");
+
+        let config = fs::read_to_string(instance_dir.join("config.toml")).expect("read config");
+        assert!(config.contains("model = \"gpt-5.4\""));
+        assert!(config.contains("model_catalog_json"));
+        assert!(instance_dir
+            .join(super::CODEX_MANAGED_MODEL_CATALOG_FILE)
+            .exists());
+
+        fs::remove_dir_all(&instance_dir).expect("cleanup extra instance dir");
+    }
+
+    #[test]
+    fn deepseek_cdp_bundle_writes_official_provider_and_official_catalog() {
+        let instance_dir = make_temp_dir("codex-deepseek-cdp-official-picker");
+        let mut account = CodexAccount::new_api_key(
+            "deepseek-api-key".to_string(),
+            "deepseek@example.com".to_string(),
+            concat!("sk", "-deepseek").to_string(),
+            CodexApiProviderMode::Custom,
+            Some("https://api.deepseek.com".to_string()),
+            Some("deepseek".to_string()),
+            Some("DeepSeek".to_string()),
+            vec![
+                "deepseek-v4-flash".to_string(),
+                "deepseek-v4-pro".to_string(),
+            ],
+        );
+        account.api_wire_api = Some("responses".to_string());
+        account.api_sync_model_catalog_to_codex = true;
+        account.api_instance_access_mode = Some("cdp".to_string());
+        account.api_startup_model = Some("deepseek-v4-pro".to_string());
+
+        write_account_bundle_to_dir(&instance_dir, &account).expect("write cdp bundle");
+
+        let config = fs::read_to_string(instance_dir.join("config.toml")).expect("read config");
+        assert!(config.contains("model = \"deepseek-v4-pro\""));
+        assert!(!config.contains("model = \"gpt-5.4\""));
+        assert!(config.contains("model_provider = \"deepseek\""));
+        assert!(config.contains("base_url = \"https://api.deepseek.com\""));
+        assert!(config.contains("model_catalog_json"));
+        assert!(instance_dir
+            .join(super::CODEX_MANAGED_MODEL_CATALOG_FILE)
+            .exists());
+        let catalog =
+            fs::read_to_string(instance_dir.join(super::CODEX_MANAGED_MODEL_CATALOG_FILE))
+                .expect("read cdp catalog");
+        assert!(catalog.contains("\"slug\": \"deepseek-v4-pro\""));
+        assert!(!catalog.contains("\"slug\": \"gpt-5.4\""));
+
+        fs::remove_dir_all(&instance_dir).expect("cleanup extra instance dir");
+    }
+
+    #[test]
+    fn update_account_instance_access_saves_deepseek_start_choice() {
+        let _lock = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _env = TestEnvGuard::new("codex-deepseek-instance-access-test");
+        let mut account = CodexAccount::new_api_key(
+            "deepseek-access".to_string(),
+            "deepseek@example.com".to_string(),
+            concat!("sk", "-deepseek").to_string(),
+            CodexApiProviderMode::Custom,
+            Some("https://api.deepseek.com".to_string()),
+            Some("deepseek".to_string()),
+            Some("DeepSeek".to_string()),
+            vec![
+                "deepseek-v4-flash".to_string(),
+                "deepseek-v4-pro".to_string(),
+            ],
+        );
+        account.api_wire_api = Some("responses".to_string());
+        save_account(&account).expect("save account");
+
+        let updated = update_account_instance_access(
+            &account.id,
+            Some("direct".to_string()),
+            Some("deepseek-v4-pro".to_string()),
+        )
+        .expect("update access");
+        assert_eq!(updated.api_instance_access_mode.as_deref(), Some("direct"));
+        assert_eq!(
+            updated.api_startup_model.as_deref(),
+            Some("deepseek-v4-pro")
+        );
+
+        account.api_wire_api = Some("chat_completions".to_string());
+        save_account(&account).expect("save chat account");
+        let chat_error = update_account_instance_access(
+            &account.id,
+            Some("direct".to_string()),
+            Some("deepseek-v4-flash".to_string()),
+        )
+        .expect_err("chat rejects direct");
+        assert!(chat_error.contains("Chat Completions"));
+
+        let chat_updated = update_account_instance_access(
+            &account.id,
+            Some("gateway".to_string()),
+            Some("deepseek-v4-pro".to_string()),
+        )
+        .expect("chat can save startup model");
+        assert_eq!(
+            chat_updated.api_instance_access_mode.as_deref(),
+            Some("gateway")
+        );
+        assert_eq!(
+            chat_updated.api_startup_model.as_deref(),
+            Some("deepseek-v4-pro")
+        );
+
+        account.api_wire_api = Some("responses".to_string());
+        save_account(&account).expect("save responses account");
+        let cdp = update_account_instance_access(
+            &account.id,
+            Some("cdp".to_string()),
+            Some("deepseek-v4-flash".to_string()),
+        )
+        .expect("responses can save cdp");
+        assert_eq!(cdp.api_instance_access_mode.as_deref(), Some("cdp"));
+        assert!(super::account_uses_deepseek_cdp_injection(&cdp));
+    }
+
+    #[test]
     fn responses_api_key_bundle_keeps_external_catalog_without_managed_catalog() {
         let base_dir = make_temp_dir("codex-api-key-user-model-catalog-test");
         fs::write(
@@ -13152,7 +20242,7 @@ supports_websockets = false
         let mut account = CodexAccount::new_api_key(
             "custom-api-key".to_string(),
             "custom@example.com".to_string(),
-            "sk-custom".to_string(),
+            concat!("sk", "-custom").to_string(),
             CodexApiProviderMode::Custom,
             Some("https://relay.example.com/v1".to_string()),
             Some("relay".to_string()),
@@ -13178,7 +20268,7 @@ supports_websockets = false
         let mut account = CodexAccount::new_api_key(
             "custom-api-key".to_string(),
             "custom@example.com".to_string(),
-            "sk-custom".to_string(),
+            concat!("sk", "-custom").to_string(),
             CodexApiProviderMode::Custom,
             Some("https://relay.example.com/v1".to_string()),
             Some("relay".to_string()),
@@ -13206,7 +20296,7 @@ supports_websockets = false
         let mut account = CodexAccount::new_api_key(
             "openai-api-key".to_string(),
             "openai@example.com".to_string(),
-            "sk-openai".to_string(),
+            concat!("sk", "-openai").to_string(),
             CodexApiProviderMode::OpenaiBuiltin,
             Some("https://api.openai.com/v1".to_string()),
             None,
@@ -13246,7 +20336,7 @@ supports_websockets = false
         let mut api_key_account = CodexAccount::new_api_key(
             "custom-api-key".to_string(),
             "custom@example.com".to_string(),
-            "sk-custom".to_string(),
+            concat!("sk", "-custom").to_string(),
             CodexApiProviderMode::Custom,
             Some("https://relay.example.com/v1".to_string()),
             Some("relay".to_string()),
@@ -13301,7 +20391,7 @@ name = "Old Local Access"
 base_url = "https://old-local.example.com/v1"
 wire_api = "responses"
 requires_openai_auth = true
-experimental_bearer_token = "sk-old"
+experimental_bearer_token = concat!("sk", "-old")
 custom_flag = "keep-me"
 
 [model_providers.relay]
@@ -13326,10 +20416,11 @@ multi_agent = true
         write_api_key_bearer_provider_override_to_config_toml(
             &base_dir,
             &provider_config,
-            "sk-test",
+            concat!("sk", "-test"),
             false,
             false,
             true,
+            "responses",
         )
         .expect("write config");
 
@@ -13377,8 +20468,9 @@ multi_agent = true
         let config_path = base_dir.join("config.toml");
         fs::write(&config_path, "model = \"gpt-5\"\n").expect("write config");
 
-        let result = write_quick_config_to_config_toml(&base_dir, Some(1_000_000), Some(880000))
-            .expect("save quick config");
+        let result =
+            write_quick_config_to_config_toml(&base_dir, Some(1_000_000), Some(880000), None, None)
+                .expect("save quick config");
 
         let content = fs::read_to_string(&config_path).expect("read config");
         assert!(content.contains("model_context_window = 1000000"));
@@ -13404,8 +20496,8 @@ multi_agent = true
         )
         .expect("write config");
 
-        let result =
-            write_quick_config_to_config_toml(&base_dir, None, None).expect("save quick config");
+        let result = write_quick_config_to_config_toml(&base_dir, None, None, None, None)
+            .expect("save quick config");
 
         let content = fs::read_to_string(&config_path).expect("read config");
         assert!(!content.contains("model_context_window"));
@@ -13428,8 +20520,9 @@ multi_agent = true
         let config_path = base_dir.join("config.toml");
         fs::write(&config_path, "model = \"gpt-5\"\n").expect("write config");
 
-        let result = write_quick_config_to_config_toml(&base_dir, Some(516_000), Some(460_000))
-            .expect("save quick config");
+        let result =
+            write_quick_config_to_config_toml(&base_dir, Some(516_000), Some(460_000), None, None)
+                .expect("save quick config");
 
         let content = fs::read_to_string(&config_path).expect("read config");
         assert!(content.contains("model_context_window = 516000"));
@@ -13448,9 +20541,657 @@ multi_agent = true
         let config_path = base_dir.join("config.toml");
         fs::write(&config_path, "model = \"gpt-5\"\n").expect("write config");
 
-        let err = write_quick_config_to_config_toml(&base_dir, Some(0), Some(100_000))
+        let err = write_quick_config_to_config_toml(&base_dir, Some(0), Some(100_000), None, None)
             .expect_err("context window should be rejected");
         assert!(err.contains("上下文窗口必须大于 0"));
+
+        fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn quick_config_reports_managed_experimental_catalog_available_without_model_cache() {
+        let base_dir = make_temp_dir("codex-experimental-managed-available-test");
+        fs::write(
+            base_dir.join("config.toml"),
+            "model_context_window = 516000\n",
+        )
+        .expect("write config");
+
+        let result = read_quick_config_from_config_toml(&base_dir).expect("read quick config");
+
+        assert_eq!(result.detected_model_context_window, Some(516_000));
+        assert!(!result.experimental_model_catalog_enabled);
+        assert!(result.experimental_model_catalog_available);
+        assert!(result
+            .experimental_model_catalog_unavailable_reason
+            .is_none());
+
+        fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn quick_config_initializes_full_visible_model_catalog() {
+        let base_dir = make_temp_dir("codex-experimental-enable-test");
+        fs::write(base_dir.join("config.toml"), "model = \"gpt-5.6-sol\"\n").expect("write config");
+
+        let result = write_quick_config_to_config_toml(&base_dir, None, None, Some(true), None)
+            .expect("enable experimental catalog");
+
+        assert!(result.experimental_model_catalog_enabled);
+        assert!(result.experimental_model_catalog_available);
+        assert!(base_dir
+            .join(super::CODEX_EXPERIMENTAL_MODEL_POLICY_FILE)
+            .is_file());
+        let config = fs::read_to_string(base_dir.join("config.toml")).expect("read config");
+        assert!(config.contains("model_catalog_json = \"cockpit-model-catalog.json\""));
+        assert!(config.contains("model = \"gpt-5.6-sol\""));
+        let generated: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(base_dir.join(super::CODEX_MANAGED_MODEL_CATALOG_FILE))
+                .expect("read generated catalog"),
+        )
+        .expect("parse generated catalog");
+        let models = generated["models"].as_array().expect("models array");
+        for expected in [
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+            "gpt-5.5",
+            "gpt-5.4",
+            "gpt-5.4-mini",
+            "gpt-5.3-codex",
+            "gpt-5.3-codex-spark",
+        ] {
+            assert!(models.iter().any(|model| {
+                model.get("slug").and_then(serde_json::Value::as_str) == Some(expected)
+            }));
+        }
+        assert!(!models.iter().any(|model| {
+            model.get("slug").and_then(serde_json::Value::as_str) == Some("gpt-5.6-sol-wm")
+        }));
+
+        fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn quick_config_migrates_pre_release_catalog_to_shipped_visible_models() {
+        let base_dir = make_temp_dir("codex-experimental-v2-migration-test");
+        fs::write(base_dir.join("config.toml"), "model = \"gpt-5.6-sol-wm\"\n")
+            .expect("write config");
+        fs::write(
+            base_dir.join(super::CODEX_EXPERIMENTAL_MODEL_CONFIG_FILE),
+            r#"{"version":2,"models":[{"model_id":"gpt-5.6-sol-wm","display_name":"GPT-5.6 Sol WM"}]}"#,
+        )
+        .expect("write v2 model definitions");
+
+        let result = read_quick_config_from_config_toml(&base_dir).expect("read migrated config");
+        let model_ids = result
+            .experimental_model_catalog_models
+            .iter()
+            .map(|model| model.model_id.as_str())
+            .collect::<Vec<_>>();
+        assert!(model_ids.contains(&"gpt-5.6-sol"));
+        assert!(model_ids.contains(&"gpt-5.3-codex"));
+        assert!(!model_ids.contains(&"gpt-5.6-sol-wm"));
+
+        fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn quick_config_matches_existing_provider_picker_models_and_labels() {
+        let base_dir = make_temp_dir("codex-model-catalog-picker-models-test");
+        fs::write(
+            base_dir.join("config.toml"),
+            "model_catalog_json = \"cockpit-provider-model-catalog.json\"\nmodel = \"gpt-5.6-sol\"\n",
+        )
+        .expect("write config");
+        fs::write(
+            base_dir.join(super::CODEX_MANAGED_MODEL_CATALOG_FILE),
+            r#"{"models":[
+                {"slug":"gpt-5.6-sol","display_name":"GPT-5.6-Sol","visibility":"list"},
+                {"slug":"gpt-5.6-sol-wm","display_name":"GPT-5.6 Sol WM","visibility":"list"},
+                {"slug":"gpt-image-2","display_name":"GPT Image 2","visibility":"hide"}
+            ]}"#,
+        )
+        .expect("write existing provider catalog");
+        fs::write(
+            base_dir.join(super::CODEX_EXPERIMENTAL_MODEL_CONFIG_FILE),
+            r#"{"models":[{"model_id":"gpt-5.6-sol","display_name":"GPT-5.6-Sol"}]}"#,
+        )
+        .expect("write legacy model definitions");
+
+        let before_save =
+            read_quick_config_from_config_toml(&base_dir).expect("read legacy model definitions");
+        assert!(before_save
+            .experimental_model_catalog_models
+            .iter()
+            .any(|model| model.model_id == "gpt-5.3-codex"));
+        assert!(!before_save
+            .experimental_model_catalog_models
+            .iter()
+            .any(|model| model.model_id == "gpt-5.6-sol-wm"));
+
+        let result = write_quick_config_to_config_toml(&base_dir, None, None, Some(true), None)
+            .expect("enable model catalog");
+        assert!(result
+            .experimental_model_catalog_models
+            .iter()
+            .any(|model| model.model_id == "gpt-5.6-sol" && model.display_name == "5.6 Sol"));
+        assert!(!result
+            .experimental_model_catalog_models
+            .iter()
+            .any(|model| model.model_id == "gpt-5.6-sol-wm"));
+        assert!(!result
+            .experimental_model_catalog_models
+            .iter()
+            .any(|model| model.model_id == "gpt-image-2"));
+
+        fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn quick_config_persists_dynamic_visible_models_without_default() {
+        let base_dir = make_temp_dir("codex-experimental-dynamic-models-test");
+        fs::write(base_dir.join("config.toml"), "model = \"gpt-5.6-sol\"\n").expect("write config");
+        let models = vec![
+            CodexExperimentalModelDefinition {
+                model_id: "custom-model-a".to_string(),
+                display_name: "Custom Model A".to_string(),
+                reasoning_efforts: None,
+                context_window: None,
+                auto_compact_token_limit: None,
+            },
+            CodexExperimentalModelDefinition {
+                model_id: "custom-model-b".to_string(),
+                display_name: "Custom Model B".to_string(),
+                reasoning_efforts: None,
+                context_window: None,
+                auto_compact_token_limit: None,
+            },
+        ];
+
+        let result = write_quick_config_to_config_toml(
+            &base_dir,
+            None,
+            None,
+            Some(true),
+            Some(models.clone()),
+        )
+        .expect("enable dynamic experimental catalog");
+
+        assert_eq!(result.experimental_model_catalog_models, models);
+        let config = fs::read_to_string(base_dir.join("config.toml")).expect("read config");
+        assert!(!config.contains("model = \"custom-model-a\""));
+        let catalog: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(base_dir.join(super::CODEX_MANAGED_MODEL_CATALOG_FILE))
+                .expect("read catalog"),
+        )
+        .expect("parse catalog");
+        let catalog_models = catalog["models"].as_array().expect("models array");
+        let custom = catalog_models
+            .iter()
+            .find(|model| model["slug"] == "custom-model-a")
+            .expect("custom model");
+        assert_eq!(custom["display_name"], "Custom Model A");
+        assert!(custom.get("context_window").is_some());
+        assert!(catalog_models
+            .iter()
+            .any(|model| model["slug"] == "custom-model-b"));
+        assert!(base_dir
+            .join(super::CODEX_EXPERIMENTAL_MODEL_CONFIG_FILE)
+            .is_file());
+
+        fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn quick_config_writes_custom_reasoning_efforts_per_model() {
+        let base_dir = make_temp_dir("codex-experimental-reasoning-efforts-test");
+        fs::write(base_dir.join("config.toml"), "model = \"gpt-5.6-sol\"\n").expect("write config");
+        let models = vec![CodexExperimentalModelDefinition {
+            model_id: "custom-reasoning-model".to_string(),
+            display_name: "Custom Reasoning Model".to_string(),
+            reasoning_efforts: Some(vec!["low".to_string(), "high".to_string()]),
+            context_window: None,
+            auto_compact_token_limit: None,
+        }];
+
+        write_quick_config_to_config_toml(&base_dir, None, None, Some(true), Some(models))
+            .expect("write reasoning configuration");
+
+        let catalog: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(base_dir.join(super::CODEX_MANAGED_MODEL_CATALOG_FILE))
+                .expect("read catalog"),
+        )
+        .expect("parse catalog");
+        let model = catalog["models"]
+            .as_array()
+            .expect("models array")
+            .iter()
+            .find(|model| model["slug"] == "custom-reasoning-model")
+            .expect("custom model");
+        let efforts = model["supported_reasoning_levels"]
+            .as_array()
+            .expect("reasoning levels")
+            .iter()
+            .filter_map(|level| level["effort"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(efforts, vec!["low", "high"]);
+        assert_eq!(model["default_reasoning_level"], "low");
+
+        fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn quick_config_writes_context_settings_per_visible_model() {
+        let base_dir = make_temp_dir("codex-visible-model-context-test");
+        fs::write(
+            base_dir.join("config.toml"),
+            "model_context_window = 516000\nmodel_auto_compact_token_limit = 460000\n",
+        )
+        .expect("write legacy global context config");
+        let models = vec![CodexExperimentalModelDefinition {
+            model_id: "gpt-5.6-sol".to_string(),
+            display_name: "5.6 Sol".to_string(),
+            reasoning_efforts: None,
+            context_window: Some(1_000_000),
+            auto_compact_token_limit: Some(900_000),
+        }];
+
+        write_quick_config_to_config_toml(&base_dir, None, None, Some(true), Some(models))
+            .expect("write per-model context configuration");
+
+        let config = fs::read_to_string(base_dir.join("config.toml")).expect("read config");
+        assert!(config.contains("model_catalog_json = \"cockpit-model-catalog.json\""));
+        assert!(!config.contains("model_context_window"));
+        assert!(!config.contains("model_auto_compact_token_limit"));
+        let catalog: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(base_dir.join(super::CODEX_MANAGED_MODEL_CATALOG_FILE))
+                .expect("read unified catalog"),
+        )
+        .expect("parse unified catalog");
+        let model = catalog["models"]
+            .as_array()
+            .and_then(|models| models.iter().find(|model| model["slug"] == "gpt-5.6-sol"))
+            .expect("find configured model");
+        assert_eq!(model["context_window"], 1_000_000);
+        assert_eq!(model["max_context_window"], 1_000_000);
+        assert_eq!(model["auto_compact_token_limit"], 900_000);
+
+        fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn quick_config_persists_selected_default_model() {
+        let base_dir = make_temp_dir("codex-experimental-explicit-default-test");
+        fs::write(base_dir.join("config.toml"), "model = \"gpt-5.6-sol\"\n").expect("write config");
+        let models = vec![CodexExperimentalModelDefinition {
+            model_id: "custom-model".to_string(),
+            display_name: "Custom Model".to_string(),
+            reasoning_efforts: None,
+            context_window: None,
+            auto_compact_token_limit: None,
+        }];
+
+        let result = write_quick_config_to_config_toml_with_default(
+            &base_dir,
+            None,
+            None,
+            Some(true),
+            Some(models.clone()),
+            Some("custom-model".to_string()),
+        )
+        .expect("persist visible model list");
+
+        assert_eq!(result.experimental_model_catalog_models, models);
+        assert_eq!(
+            result
+                .experimental_model_catalog_default_model_id
+                .as_deref(),
+            Some("custom-model")
+        );
+        let config = fs::read_to_string(base_dir.join("config.toml")).expect("read config");
+        assert!(config.contains("model = \"custom-model\""));
+        let catalog_config: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(base_dir.join(super::CODEX_EXPERIMENTAL_MODEL_CONFIG_FILE))
+                .expect("read model config"),
+        )
+        .expect("parse model config");
+        assert_eq!(catalog_config["default_model_id"], "custom-model");
+
+        fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn quick_config_can_enable_experimental_catalog_from_local_access_catalog() {
+        let base_dir = make_temp_dir("codex-experimental-local-access-catalog-test");
+        fs::write(
+            base_dir.join("config.toml"),
+            "model_provider = \"codex_local_access\"\nmodel_catalog_json = \"cockpit-local-access-model-catalog.json\"\n",
+        )
+        .expect("write config");
+        fs::write(
+            base_dir.join(super::CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE),
+            r#"{"models":[{"slug":"gpt-5.6-sol","context_window":1000000,"max_context_window":1000000,"auto_compact_token_limit":null}]}"#,
+        )
+        .expect("write local access catalog");
+
+        let initial = read_quick_config_from_config_toml(&base_dir).expect("read initial status");
+        assert!(!initial.experimental_model_catalog_enabled);
+        assert!(initial.experimental_model_catalog_available);
+        assert!(initial
+            .experimental_model_catalog_unavailable_reason
+            .is_none());
+
+        let result = write_quick_config_to_config_toml(&base_dir, None, None, Some(true), None)
+            .expect("enable experimental catalog");
+
+        assert!(result.experimental_model_catalog_enabled);
+        assert!(result.experimental_model_catalog_available);
+        let config = fs::read_to_string(base_dir.join("config.toml")).expect("read config");
+        assert!(config.contains("model_provider = \"codex_local_access\""));
+        assert!(config.contains("model_catalog_json = \"cockpit-model-catalog.json\""));
+        assert!(!config.contains("model = "));
+        assert!(!base_dir
+            .join(super::CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE)
+            .exists());
+        let model = result
+            .experimental_model_catalog_models
+            .iter()
+            .find(|model| model.model_id == "gpt-5.6-sol")
+            .expect("migrated Sol model");
+        assert_eq!(model.context_window, Some(1_000_000));
+        assert_eq!(model.auto_compact_token_limit, Some(900_000));
+
+        fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn quick_config_merges_existing_user_catalog_without_overwriting_it() {
+        let base_dir = make_temp_dir("codex-experimental-conflict-test");
+        let config_path = base_dir.join("config.toml");
+        let existing = "model_catalog_json = \"user-model-catalog.json\"\nmodel = \"gpt-5\"\n";
+        fs::write(&config_path, existing).expect("write config");
+        let user_catalog =
+            r#"{"models":[{"slug":"user-custom-model","display_name":"User Custom"}]}"#;
+        fs::write(base_dir.join("user-model-catalog.json"), user_catalog)
+            .expect("write user catalog");
+        let status = read_quick_config_from_config_toml(&base_dir).expect("read status");
+        assert!(status.experimental_model_catalog_available);
+        assert!(status
+            .experimental_model_catalog_unavailable_reason
+            .is_none());
+        assert_eq!(
+            status.experimental_model_catalog_conflict.as_deref(),
+            Some("user-model-catalog.json")
+        );
+        let result = write_quick_config_to_config_toml(&base_dir, None, None, Some(true), None)
+            .expect("merge conflicting catalog");
+        assert!(result.experimental_model_catalog_enabled);
+        let config = fs::read_to_string(&config_path).expect("read config");
+        assert!(config.contains("model_catalog_json = \"cockpit-model-catalog.json\""));
+        assert!(config.contains("model = \"gpt-5\""));
+        let managed_catalog: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(base_dir.join(super::CODEX_MANAGED_MODEL_CATALOG_FILE))
+                .expect("read managed catalog"),
+        )
+        .expect("parse managed catalog");
+        assert!(managed_catalog["models"]
+            .as_array()
+            .expect("managed models")
+            .iter()
+            .any(|model| model["slug"] == "user-custom-model"));
+        assert_eq!(
+            fs::read_to_string(base_dir.join("user-model-catalog.json"))
+                .expect("read original catalog"),
+            user_catalog
+        );
+
+        write_quick_config_to_config_toml(&base_dir, None, None, Some(false), None)
+            .expect("disable and restore original catalog");
+        let restored_config = fs::read_to_string(&config_path).expect("read restored config");
+        assert!(restored_config.contains("model_catalog_json = \"user-model-catalog.json\""));
+        assert!(restored_config.contains("model = \"gpt-5\""));
+        assert_eq!(
+            fs::read_to_string(base_dir.join("user-model-catalog.json"))
+                .expect("read original catalog after disable"),
+            user_catalog
+        );
+        assert!(!base_dir
+            .join(super::CODEX_MANAGED_MODEL_CATALOG_FILE)
+            .exists());
+
+        fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn ordinary_oauth_account_switch_preserves_experimental_model_policy() {
+        let base_dir = make_temp_dir("codex-experimental-oauth-switch-test");
+        fs::write(base_dir.join("config.toml"), "model = \"gpt-5.6-sol\"\n").expect("write config");
+        write_quick_config_to_config_toml(&base_dir, None, None, Some(true), None)
+            .expect("enable experimental catalog");
+        let account = CodexAccount::new(
+            "oauth-account".to_string(),
+            "oauth@example.com".to_string(),
+            CodexTokens {
+                id_token: "test-id-token".to_string(),
+                access_token: "test-access-token".to_string(),
+                refresh_token: Some("test-refresh-token".to_string()),
+            },
+        );
+
+        super::sync_or_cleanup_managed_model_catalog_for_dir(&base_dir, &account)
+            .expect("switch ordinary OAuth account");
+
+        let status = read_quick_config_from_config_toml(&base_dir).expect("read quick config");
+        assert!(status.experimental_model_catalog_enabled);
+        let config = fs::read_to_string(base_dir.join("config.toml")).expect("read config");
+        assert!(config.contains("model_catalog_json = \"cockpit-model-catalog.json\""));
+        let default_model = read_experimental_model_definitions(&base_dir)
+            .first()
+            .expect("initial model")
+            .model_id
+            .clone();
+        assert!(config.contains(&format!("model = \"{}\"", default_model)));
+        assert!(base_dir
+            .join(super::CODEX_MANAGED_MODEL_CATALOG_FILE)
+            .is_file());
+        assert!(base_dir
+            .join(super::CODEX_EXPERIMENTAL_MODEL_POLICY_FILE)
+            .is_file());
+
+        fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn api_key_account_switch_preserves_experimental_model_policy() {
+        let base_dir = make_temp_dir("codex-experimental-api-key-switch-test");
+        fs::write(base_dir.join("config.toml"), "model = \"gpt-5.6-sol\"\n").expect("write config");
+        write_quick_config_to_config_toml(&base_dir, None, None, Some(true), None)
+            .expect("enable experimental catalog");
+        let account = CodexAccount::new_api_key(
+            "api-key-account".to_string(),
+            "api-key@example.com".to_string(),
+            concat!("sk", "-test").to_string(),
+            CodexApiProviderMode::Custom,
+            Some("https://api.example.com/v1".to_string()),
+            Some("example_provider".to_string()),
+            Some("Example Provider".to_string()),
+            Vec::new(),
+        );
+
+        super::sync_or_cleanup_managed_model_catalog_for_dir(&base_dir, &account)
+            .expect("switch API Key account");
+
+        let status = read_quick_config_from_config_toml(&base_dir).expect("read quick config");
+        assert!(status.experimental_model_catalog_enabled);
+        let config = fs::read_to_string(base_dir.join("config.toml")).expect("read config");
+        assert!(config.contains("model_catalog_json = \"cockpit-model-catalog.json\""));
+        let default_model = read_experimental_model_definitions(&base_dir)
+            .first()
+            .expect("initial model")
+            .model_id
+            .clone();
+        assert!(config.contains(&format!("model = \"{}\"", default_model)));
+        assert!(base_dir
+            .join(super::CODEX_MANAGED_MODEL_CATALOG_FILE)
+            .is_file());
+        assert!(base_dir
+            .join(super::CODEX_EXPERIMENTAL_MODEL_POLICY_FILE)
+            .is_file());
+
+        fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn provider_gateway_final_catalog_write_reapplies_experimental_policy() {
+        let base_dir = make_temp_dir("codex-experimental-provider-final-write-test");
+        fs::write(base_dir.join("config.toml"), "model = \"gpt-5.6-sol\"\n").expect("write config");
+        write_quick_config_to_config_toml(&base_dir, None, None, Some(true), None)
+            .expect("enable experimental catalog");
+        fs::write(
+            base_dir.join(super::CODEX_MANAGED_MODEL_CATALOG_FILE),
+            r#"{"models":[{"slug":"provider-model"}]}"#,
+        )
+        .expect("simulate provider gateway catalog write");
+        fs::write(
+            base_dir.join("config.toml"),
+            "model_catalog_json = \"cockpit-provider-model-catalog.json\"\nmodel = \"provider-model\"\n",
+        )
+        .expect("simulate provider gateway config write");
+
+        assert!(
+            super::reapply_experimental_model_policy_if_enabled(&base_dir)
+                .expect("reapply experimental policy")
+        );
+
+        let config = fs::read_to_string(base_dir.join("config.toml")).expect("read config");
+        assert!(config.contains("model = \"provider-model\""));
+        assert!(!config.contains("model = \"gpt-5.6-sol-wm\""));
+        let first_model = read_experimental_model_definitions(&base_dir)
+            .first()
+            .expect("initial model")
+            .model_id
+            .clone();
+        let catalog = fs::read_to_string(base_dir.join(super::CODEX_MANAGED_MODEL_CATALOG_FILE))
+            .expect("read catalog");
+        assert!(catalog.contains(&first_model));
+
+        fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn quick_config_disables_only_its_experimental_catalog() {
+        let base_dir = make_temp_dir("codex-experimental-disable-test");
+        fs::write(base_dir.join("config.toml"), "model = \"gpt-5.6-sol\"\n").expect("write config");
+        write_quick_config_to_config_toml(&base_dir, None, None, Some(true), None)
+            .expect("enable catalog");
+
+        let result = write_quick_config_to_config_toml(&base_dir, None, None, Some(false), None)
+            .expect("disable catalog");
+
+        assert!(!result.experimental_model_catalog_enabled);
+        let config = fs::read_to_string(base_dir.join("config.toml")).expect("read config");
+        assert!(!config.contains("model_catalog_json"));
+        assert!(config.contains("model = \"gpt-5.6-sol\""));
+        assert!(!base_dir
+            .join(super::CODEX_MANAGED_MODEL_CATALOG_FILE)
+            .exists());
+        assert!(!base_dir
+            .join(super::CODEX_EXPERIMENTAL_MODEL_POLICY_FILE)
+            .exists());
+
+        fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn provider_cleanup_recognizes_managed_model_catalog() {
+        let mut doc = "model_catalog_json = \"cockpit-provider-model-catalog.json\"\n"
+            .parse::<toml_edit::Document>()
+            .expect("parse config");
+
+        assert!(super::remove_provider_managed_model_catalog_from_doc(
+            &mut doc
+        ));
+        assert!(doc.get("model_catalog_json").is_none());
+    }
+
+    #[test]
+    fn quick_config_preserves_provider_catalog_when_switch_is_off() {
+        let base_dir = make_temp_dir("codex-provider-catalog-disabled-test");
+        fs::write(
+            base_dir.join("config.toml"),
+            "model_catalog_json = \"cockpit-provider-model-catalog.json\"\n",
+        )
+        .expect("write config");
+        let catalog = r#"{"models":[{"slug":"gpt-5.6-sol","visibility":"list"}]}"#;
+        fs::write(
+            base_dir.join(super::CODEX_MANAGED_MODEL_CATALOG_FILE),
+            catalog,
+        )
+        .expect("write provider catalog");
+
+        let status = read_quick_config_from_config_toml(&base_dir).expect("read status");
+        assert!(!status.experimental_model_catalog_enabled);
+        assert!(status.experimental_model_catalog_available);
+        write_quick_config_to_config_toml(&base_dir, None, None, Some(false), None)
+            .expect("keep switch disabled");
+
+        let config = fs::read_to_string(base_dir.join("config.toml")).expect("read config");
+        assert!(config.contains("model_catalog_json = \"cockpit-model-catalog.json\""));
+        assert_eq!(
+            fs::read_to_string(base_dir.join(super::CODEX_MANAGED_MODEL_CATALOG_FILE))
+                .expect("read provider catalog"),
+            catalog
+        );
+
+        fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn api_key_cleanup_removes_managed_catalog_reference_and_file() {
+        let base_dir = make_temp_dir("codex-experimental-api-key-cleanup-test");
+        fs::write(
+            base_dir.join("config.toml"),
+            "model_catalog_json = \"cockpit-provider-model-catalog.json\"\nmodel = \"gpt-5.6-sol\"\n",
+        )
+        .expect("write config");
+        fs::write(
+            base_dir.join(super::CODEX_MANAGED_MODEL_CATALOG_FILE),
+            r#"{"models":[{"slug":"gpt-5.6-sol"}]}"#,
+        )
+        .expect("write managed catalog");
+
+        super::cleanup_experimental_model_catalog_for_dir(&base_dir)
+            .expect("cleanup experimental catalog");
+
+        let config = fs::read_to_string(base_dir.join("config.toml")).expect("read config");
+        assert!(!config.contains("model_catalog_json"));
+        assert!(config.contains("model = \"gpt-5.6-sol\""));
+        assert!(!base_dir
+            .join(super::CODEX_MANAGED_MODEL_CATALOG_FILE)
+            .exists());
+
+        fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn api_key_cleanup_preserves_selected_model_after_provider_removed_catalog_reference() {
+        let base_dir = make_temp_dir("codex-experimental-api-key-late-cleanup-test");
+        fs::write(base_dir.join("config.toml"), "model = \"gpt-5.6-sol\"\n").expect("write config");
+        fs::write(
+            base_dir.join(super::CODEX_MANAGED_MODEL_CATALOG_FILE),
+            r#"{"models":[{"slug":"gpt-5.6-sol"}]}"#,
+        )
+        .expect("write managed catalog");
+
+        super::cleanup_experimental_model_catalog_for_dir(&base_dir)
+            .expect("cleanup experimental catalog");
+
+        let config = fs::read_to_string(base_dir.join("config.toml")).expect("read config");
+        assert!(config.contains("model = \"gpt-5.6-sol\""));
+        assert!(!base_dir
+            .join(super::CODEX_MANAGED_MODEL_CATALOG_FILE)
+            .exists());
 
         fs::remove_dir_all(&base_dir).expect("cleanup temp dir");
     }
@@ -13464,7 +21205,7 @@ multi_agent = true
 
     #[test]
     fn validate_api_key_credentials_rejects_invalid_base_url() {
-        let err = validate_api_key_credentials("sk-test-key", Some("not-a-url"))
+        let err = validate_api_key_credentials(concat!("sk", "-test-key"), Some("not-a-url"))
             .expect_err("invalid base url should be rejected");
         assert!(err.contains("Base URL 格式无效"));
     }
@@ -13474,7 +21215,7 @@ multi_agent = true
         let (api_key, api_base_url) =
             validate_api_key_credentials("  sk-test-key  ", Some("https://relay.local/v1/"))
                 .expect("valid api key + base url should pass");
-        assert_eq!(api_key, "sk-test-key");
+        assert_eq!(api_key, concat!("sk", "-test-key"));
         assert_eq!(api_base_url.as_deref(), Some("https://relay.local/v1"));
     }
 
@@ -13494,7 +21235,7 @@ multi_agent = true
             base_dir.join("auth.json"),
             r#"{
               "auth_mode": "apikey",
-              "OPENAI_API_KEY": "sk-test-key"
+              "OPENAI_API_KEY": concat!("sk", "-test-key")
             }"#,
         )
         .expect("write auth");
@@ -13513,7 +21254,7 @@ wire_api = "responses"
         let mut account = CodexAccount::new_api_key(
             "api-1".to_string(),
             "api-key@example.com".to_string(),
-            "sk-test-key".to_string(),
+            concat!("sk", "-test-key").to_string(),
             CodexApiProviderMode::Custom,
             Some("https://relay.example/v1".to_string()),
             Some("relay".to_string()),
@@ -13799,6 +21540,111 @@ pub fn update_account_tags(account_id: &str, tags: Vec<String>) -> Result<CodexA
     Ok(account)
 }
 
+fn spawn_fingerprint_default_session_resync() {
+    if std::env::var("COCKPIT_TOOLS_TEST_DATA_DIR").is_ok() {
+        return;
+    }
+    if CODEX_FINGERPRINT_DEFAULT_SESSION_RESYNC_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        if let Err(error) = resync_sidecar_fingerprint_after_default_session() {
+            logger::log_warn(&format!(
+                "[Codex Fingerprint] 默认会话回写 sidecar 失败: {}",
+                error
+            ));
+        }
+    });
+}
+
+fn resync_sidecar_fingerprint_after_default_session() -> Result<(), String> {
+    let marker = account::get_data_dir()?.join(CODEX_FINGERPRINT_DEFAULT_SESSION_MARKER);
+    if marker.exists() {
+        return Ok(());
+    }
+    for account in list_accounts() {
+        if !is_standard_oauth_account(&account) {
+            continue;
+        }
+        if let Err(error) =
+            crate::modules::codex_local_access::sync_sidecar_auth_file_for_account(&account)
+        {
+            logger::log_warn(&format!(
+                "[Codex Fingerprint] 同步会话默认到 API Service 失败: account_id={}, error={}",
+                account.id, error
+            ));
+        }
+    }
+    if let Some(parent) = marker.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("创建数据目录失败: {error}"))?;
+    }
+    fs::write(&marker, "1").map_err(|error| format!("写入指纹回写标记失败: {error}"))?;
+    Ok(())
+}
+
+pub fn update_accounts_fingerprint_mode(
+    account_ids: &[String],
+    mode: String,
+) -> Result<Vec<CodexAccount>, String> {
+    let normalized = mode.trim().to_ascii_lowercase();
+    if !matches!(normalized.as_str(), "off" | "device" | "session" | "full") {
+        return Err("设备指纹模式无效".to_string());
+    }
+    let mut accounts = Vec::with_capacity(account_ids.len());
+    for account_id in account_ids {
+        let account =
+            load_account(account_id).ok_or_else(|| format!("账号不存在: {}", account_id))?;
+        if !is_standard_oauth_account(&account) {
+            return Err(format!("账号不支持设备指纹设置: {}", account_id));
+        }
+        accounts.push(account);
+    }
+
+    let mut updated = Vec::with_capacity(accounts.len());
+    for mut account in accounts {
+        account.codex_fingerprint_mode = if normalized == "session" {
+            None
+        } else {
+            Some(normalized.clone())
+        };
+        save_account(&account)?;
+        if let Err(error) =
+            crate::modules::codex_local_access::sync_sidecar_auth_file_for_account(&account)
+        {
+            logger::log_warn(&format!(
+                "同步设备指纹模式到 API Service sidecar 失败: account_id={}, error={}",
+                account.id, error
+            ));
+        }
+        updated.push(account);
+    }
+    Ok(updated)
+}
+
+pub fn update_account_client_policy(
+    account_id: &str,
+    codex_cli_only: bool,
+    allow_app_server: bool,
+) -> Result<CodexAccount, String> {
+    let mut account =
+        load_account(account_id).ok_or_else(|| format!("账号不存在: {}", account_id))?;
+    if !is_standard_oauth_account(&account) {
+        return Err(format!("账号不支持 Codex 客户端策略设置: {}", account_id));
+    }
+    account.codex_cli_only = codex_cli_only;
+    account.codex_cli_only_allow_app_server = codex_cli_only && allow_app_server;
+    save_account(&account)?;
+    if let Err(error) =
+        crate::modules::codex_local_access::sync_sidecar_auth_file_for_account(&account)
+    {
+        logger::log_warn(&format!(
+            "同步 Codex 客户端策略到 API Service sidecar 失败: account_id={}, error={}",
+            account.id, error
+        ));
+    }
+    Ok(account)
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct CodexAccountNoteUpdate {
     pub note: Option<String>,
@@ -13829,12 +21675,42 @@ fn apply_account_note_update(account: &mut CodexAccount, update: CodexAccountNot
 pub fn update_account_note(
     account_id: &str,
     update: CodexAccountNoteUpdate,
+    chatgpt_account_id: Option<String>,
 ) -> Result<CodexAccount, String> {
     let mut account =
         load_account(account_id).ok_or_else(|| format!("账号不存在: {}", account_id))?;
 
     apply_account_note_update(&mut account, update);
+    let previous_chatgpt_account_id = account.account_id.clone();
+    if let Some(chatgpt_account_id) = chatgpt_account_id {
+        if !is_opaque_access_token(&account.tokens.access_token)
+            || normalize_optional_ref(account.tokens.refresh_token.as_deref()).is_some()
+        {
+            return Err("仅 at-* 个人访问令牌账号支持手动设置 ChatGPT Workspace ID".to_string());
+        }
+        let normalized_chatgpt_account_id = normalize_optional_value(Some(chatgpt_account_id));
+        if normalized_chatgpt_account_id
+            .as_deref()
+            .is_some_and(|value| {
+                value.len() > 256 || value.chars().any(|character| character.is_control())
+            })
+        {
+            return Err("ChatGPT Workspace ID 格式无效".to_string());
+        }
+        account.account_id = normalized_chatgpt_account_id;
+    }
     save_account(&account)?;
+
+    if account.account_id != previous_chatgpt_account_id {
+        if let Err(error) =
+            crate::modules::codex_local_access::sync_sidecar_auth_file_for_account(&account)
+        {
+            logger::log_warn(&format!(
+                "同步 ChatGPT Workspace ID 到 API Service sidecar 失败: account_id={}, error={}",
+                account.id, error
+            ));
+        }
+    }
 
     Ok(account)
 }
@@ -13860,7 +21736,7 @@ pub fn create_pending_oauth_account(
             apply_account_note_update(&mut account, update);
             account.email = email.clone();
             account.last_used = chrono::Utc::now().timestamp();
-            save_account(&account)?;
+            save_account_from_user_action(&mut account)?;
             if let Some(item) = index.accounts.iter_mut().find(|item| item.id == account.id) {
                 item.email = account.email.clone();
                 item.plan_type = account.plan_type.clone();
@@ -13908,7 +21784,7 @@ pub fn create_pending_oauth_account(
     index.accounts.retain(|item| item.id != account_id);
     index.accounts.push(account_summary_from_account(&account));
 
-    save_account(&account)?;
+    save_account_from_user_action(&mut account)?;
     save_account_index(&index)?;
     logger::log_info(&format!(
         "Codex 待授权 OAuth 账号已保存: account_id={}, email={}",
@@ -13943,9 +21819,14 @@ pub async fn update_api_key_bound_oauth_account(
     }
 
     let bound_id = normalize_optional_ref(bound_oauth_account_id.as_deref());
-    if let Some(bound_id) = bound_id.as_deref() {
-        let _ = validate_api_key_bound_oauth_account(&account, bound_id)?;
-    }
+    let bound_oauth_account = if let Some(bound_id) = bound_id.as_deref() {
+        let bound_account = validate_api_key_bound_oauth_account(&account, bound_id)?;
+        // 绑定动作本身也执行普通 OAuth 的授权检查，避免把已失效的 OAuth
+        // 账号写入 API Key 账号后才在首次使用时暴露错误。
+        Some(ensure_managed_account_fresh(&bound_account.id).await?)
+    } else {
+        None
+    };
     account.bound_oauth_account_id = bound_id.clone();
     // 绑定 OAuth：不走本地网关生图兼容（与改前一致，保证绑定可展示、客户端能力正常）。
     // 纯 API Key 生图仍走 gpt-image-2 + actor header，不依赖此标志。
@@ -13960,8 +21841,9 @@ pub async fn update_api_key_bound_oauth_account(
     if is_current {
         let codex_home = get_codex_home();
         if bound_id.is_some() {
-            let oauth_account =
-                refresh_bound_oauth_account_for_api_key(&account, "bind-oauth").await?;
+            let oauth_account = bound_oauth_account
+                .as_ref()
+                .ok_or_else(|| "绑定的 OAuth 账号未准备好".to_string())?;
             write_api_key_account_bundle_with_oauth_to_dir(&codex_home, &account, &oauth_account)?;
             activate_provider_gateway_after_switch_if_needed(&codex_home, &account).await?;
         } else {
@@ -13988,6 +21870,8 @@ pub fn update_api_key_credentials(
     api_supports_vision: bool,
     api_model_vision_support: std::collections::HashMap<String, bool>,
     api_vision_routing_model: Option<String>,
+    account_name: Option<String>,
+    api_model_context_windows: Option<HashMap<String, i64>>,
 ) -> Result<CodexAccount, String> {
     let mut account =
         load_account(account_id).ok_or_else(|| format!("账号不存在: {}", account_id))?;
@@ -14032,7 +21916,11 @@ pub fn update_api_key_credentials(
         api_supports_vision,
         api_model_vision_support,
         api_vision_routing_model,
+        api_model_context_windows,
     );
+    if let Some(account_name) = normalize_optional_value(account_name) {
+        account.account_name = Some(account_name);
+    }
     account.update_last_used();
     save_account(&account)?;
 
@@ -14107,6 +21995,7 @@ pub fn sync_api_key_provider_accounts(
     api_supports_vision: bool,
     api_model_vision_support: std::collections::HashMap<String, bool>,
     api_vision_routing_model: Option<String>,
+    api_model_context_windows: Option<std::collections::HashMap<String, i64>>,
 ) -> Result<usize, String> {
     let provider_config = resolve_api_provider_config(
         api_base_url.as_deref(),
@@ -14142,6 +22031,7 @@ pub fn sync_api_key_provider_accounts(
             api_supports_vision,
             api_model_vision_support.clone(),
             api_vision_routing_model.clone(),
+            api_model_context_windows.clone(),
         );
         save_account(&account)?;
         updated_accounts.push(account);

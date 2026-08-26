@@ -1,7 +1,8 @@
 use crate::models::codex::{CodexAccount, CodexApiProviderMode, CodexAppSpeed, CodexAuthMode};
 use crate::models::codex_local_access::{
     CodexLocalAccessAccountCooldown, CodexLocalAccessAccountHealth,
-    CodexLocalAccessAccountModelRule, CodexLocalAccessAccountStats, CodexLocalAccessApiKey,
+    CodexLocalAccessAccountModelRule, CodexLocalAccessAccountStats,
+    CodexLocalAccessAccountWindowQuery, CodexLocalAccessAccountWindowStats, CodexLocalAccessApiKey,
     CodexLocalAccessApiKeyStats, CodexLocalAccessAppendAccountSkipped,
     CodexLocalAccessAppendAccountsResult, CodexLocalAccessChatMessage, CodexLocalAccessChatResult,
     CodexLocalAccessClientBaseUrlHost, CodexLocalAccessCollection,
@@ -15,11 +16,12 @@ use crate::models::codex_local_access::{
     CodexLocalAccessStats, CodexLocalAccessStatsWindow, CodexLocalAccessTestFailure,
     CodexLocalAccessTestResult, CodexLocalAccessTimeoutPreset, CodexLocalAccessTimeouts,
     CodexLocalAccessUsageEvent, CodexLocalAccessUsageEventPage, CodexLocalAccessUsageStats,
+    CodexTokenBreakdown,
 };
 use crate::modules::atomic_write::{write_string_atomic, write_string_atomic_if_hash_matches};
 use crate::modules::{
     account, codex_account, codex_agent_identity, codex_oauth, codex_protocol, codex_quota,
-    codex_wakeup, logger, process,
+    codex_wakeup, config, logger, process,
 };
 use base64::{engine::general_purpose, Engine as _};
 use chrono::{Datelike, Duration as ChronoDuration, Local, LocalResult, NaiveDate, TimeZone};
@@ -113,14 +115,27 @@ const CODEX_LOCAL_ACCESS_DISABLE_HOSTED_IMAGE_GENERATION_HEADER_VALUE: &str = "c
 const CODEX_PROFILE_AUTH_FILE: &str = "auth.json";
 const CODEX_PROFILE_CONFIG_FILE: &str = "config.toml";
 const CODEX_LOCAL_ACCESS_AUTH_PROJECTION_FILE: &str = ".cockpit_codex_auth.json";
-const CODEX_LOCAL_ACCESS_MODEL_CATALOG_FILE: &str = "cockpit-local-access-model-catalog.json";
-const CODEX_PROVIDER_MODEL_CATALOG_FILE: &str = "cockpit-provider-model-catalog.json";
+const CODEX_MANAGED_MODEL_CATALOG_FILE: &str = "cockpit-model-catalog.json";
+const CODEX_LOCAL_ACCESS_MODEL_CATALOG_FILE: &str = CODEX_MANAGED_MODEL_CATALOG_FILE;
+const CODEX_PROVIDER_MODEL_CATALOG_FILE: &str = CODEX_MANAGED_MODEL_CATALOG_FILE;
+const CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE: &str =
+    "cockpit-local-access-model-catalog.json";
+const CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE: &str = "cockpit-provider-model-catalog.json";
 const CODEX_MODEL_CACHE_FILE: &str = "models_cache.json";
 const CODEX_PROVIDER_MODEL_BACKUP_FILE: &str = ".cockpit-provider-model-backup.json";
 const MAX_HTTP_REQUEST_BYTES: usize = 256 * 1024 * 1024;
 const DEFAULT_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_REQUEST_RETRY_ATTEMPTS: usize = 1;
 const DEFAULT_UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn is_cockpit_managed_model_catalog_name(value: &str) -> bool {
+    matches!(
+        value.trim(),
+        CODEX_MANAGED_MODEL_CATALOG_FILE
+            | CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE
+            | CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE
+    )
+}
 const DEFAULT_UPSTREAM_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_UPSTREAM_STREAM_TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
 const STATS_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
@@ -170,6 +185,7 @@ const BOUND_OAUTH_QUOTA_RESERVE_REQUEST_REFRESH_MIN_INTERVAL: Duration = Duratio
 const GATEWAY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const GATEWAY_PORT_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 const GATEWAY_PORT_RELEASE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const LOCAL_ACCESS_PORT_RECOVERY_ATTEMPTS: usize = 5;
 const GATEWAY_ACCOUNT_REFRESH_CONCURRENCY: usize = 4;
 const GATEWAY_ACCOUNT_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 const GATEWAY_PREPARATION_CANCELLED: &str = "GATEWAY_PREPARATION_CANCELLED";
@@ -177,7 +193,7 @@ const SIDECAR_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const UPSTREAM_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 const DEFAULT_OPENAI_RESPONSES_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_CODEX_USER_AGENT: &str =
-    "codex-tui/0.135.0 (Mac OS 26.5.0; arm64) iTerm.app/3.6.10 (codex-tui; 0.135.0)";
+    "codex-tui/0.146.0 (Mac OS 26.5.0; arm64) iTerm.app/3.6.10 (codex-tui; 0.146.0)";
 const DEFAULT_CODEX_ORIGINATOR: &str = "codex-tui";
 const CODEX_RESPONSES_WEBSOCKET_BETA_HEADER_VALUE: &str = "responses_websockets=2026-02-06";
 const CODEX_RESPONSES_LITE_HEADER: &str = "x-openai-internal-codex-responses-lite";
@@ -190,13 +206,16 @@ const CODEX_WEBSOCKET_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const CODEX_WEBSOCKET_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(25);
 const CODEX_WEBSOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const CODEX_WEBSOCKET_PROXY_CONNECT_MAX_BYTES: usize = 16 * 1024;
-const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, OpenAI-Beta, X-API-Key, X-Codex-Beta-Features, X-Codex-Turn-State, X-Codex-Turn-Metadata, X-Client-Request-Id, X-ResponsesAPI-Include-Timing-Metrics, Version, Originator, Session_id, Conversation_id, ChatGPT-Account-Id";
+const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, OpenAI-Beta, X-API-Key, X-Codex-Beta-Features, X-Codex-Turn-State, X-Codex-Turn-Metadata, X-Client-Request-Id, X-ResponsesAPI-Include-Timing-Metrics, Version, Originator, Session-Id, Session_id, Conversation_id, ChatGPT-Account-Id, X-Codex-Window-Id, Thread-Id";
 const CODEX_OFFICIAL_EMPTY_HEADERS: &[&str] = &[
     "version",
     "x-codex-turn-state",
     "x-codex-turn-metadata",
     "x-client-request-id",
     "x-responsesapi-include-timing-metrics",
+    "session-id",
+    "thread-id",
+    "x-codex-window-id",
 ];
 const LEGACY_DEFAULT_CODEX_MODELS: &[&str] = &["gpt-5.5", "gpt-5.4", "gpt-5.4-mini"];
 const COMPATIBILITY_CODEX_MODELS: &[&str] = &["gpt-5.3-codex", "gpt-5.3-codex-spark"];
@@ -222,6 +241,8 @@ const IMAGES_EDITS_PATH: &str = "/v1/images/edits";
 static GATEWAY_RUNTIME: OnceLock<TokioMutex<GatewayRuntime>> = OnceLock::new();
 static GATEWAY_RUNTIME_LOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static GATEWAY_RUNTIME_LOAD_NOTIFY: OnceLock<Notify> = OnceLock::new();
+static API_SERVICE_EXPERIMENTAL_MODEL_CATALOG: OnceLock<Mutex<Option<Vec<String>>>> =
+    OnceLock::new();
 static GATEWAY_STATS_MAINTENANCE_RUNNING: AtomicBool = AtomicBool::new(false);
 static GATEWAY_STATS_MAINTENANCE_COMPLETED: AtomicBool = AtomicBool::new(false);
 static GATEWAY_COLLECTION_ACCOUNT_SANITIZE_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -248,11 +269,25 @@ static UPSTREAM_HTTP_CLIENT: OnceLock<Mutex<Option<CachedUpstreamHttpClient>>> =
 static BOUND_OAUTH_QUOTA_REFRESH_FAILURES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static BOUND_OAUTH_QUOTA_REFRESH_CONTROL: OnceLock<TokioMutex<BoundOauthQuotaRefreshControl>> =
     OnceLock::new();
+static SIDECAR_AUTO_RESTART_CONTROL: OnceLock<Mutex<SidecarAutoRestartControl>> = OnceLock::new();
 static BOUND_OAUTH_QUOTA_MONITOR_STARTED: AtomicBool = AtomicBool::new(false);
+static CODEX_CLIENT_POLICY_SYNC_RUNNING: AtomicBool = AtomicBool::new(false);
 static MODEL_PROVIDER_CHAT_TEST_CANCELLATION: OnceLock<ModelProviderChatTestCancellationState> =
     OnceLock::new();
 
 pub const MODEL_PROVIDER_CHAT_TEST_CANCELLED_ERROR: &str = "MODEL_PROVIDER_CHAT_TEST_CANCELLED";
+
+const SIDECAR_AUTO_RESTART_MIN_INTERVAL: Duration = Duration::from_secs(30);
+const SIDECAR_AUTO_RESTART_WINDOW: Duration = Duration::from_secs(10 * 60);
+const SIDECAR_AUTO_RESTART_MAX_ATTEMPTS: u8 = 3;
+
+#[derive(Default)]
+struct SidecarAutoRestartControl {
+    in_flight: bool,
+    window_started_at: Option<Instant>,
+    last_started_at: Option<Instant>,
+    attempts: u8,
+}
 
 #[derive(Default)]
 struct ModelProviderChatTestCancellationInner {
@@ -376,6 +411,7 @@ struct BoundOauthQuotaRefreshControl {
 struct GatewayRuntime {
     loaded: bool,
     collection: Option<CodexLocalAccessCollection>,
+    collection_dirty: bool,
     stats: CodexLocalAccessStats,
     stats_dirty: bool,
     stats_flush_inflight: bool,
@@ -485,12 +521,14 @@ struct UsageCapture {
     total_tokens: u64,
     cached_tokens: u64,
     reasoning_tokens: u64,
+    token_breakdown: Option<CodexTokenBreakdown>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct ResponseCapture {
     usage: Option<UsageCapture>,
     response_id: Option<String>,
+    response_model: Option<String>,
     terminal_error: Option<String>,
 }
 
@@ -635,6 +673,8 @@ struct ResolvedLocalApiKey {
     model_prefix: Option<String>,
     allowed_models: Vec<String>,
     excluded_models: Vec<String>,
+    token_limit: Option<u64>,
+    token_used: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -651,6 +691,7 @@ struct ResponseUsageCollector {
     stream_buffer: Vec<u8>,
     usage: Option<UsageCapture>,
     response_id: Option<String>,
+    response_model: Option<String>,
     terminal_error: Option<String>,
 }
 
@@ -1310,7 +1351,9 @@ fn local_access_logs_db_path() -> Result<PathBuf, String> {
 }
 
 fn local_access_takeover_backups_path() -> Result<PathBuf, String> {
-    Ok(account::get_data_dir()?.join(CODEX_LOCAL_ACCESS_TAKEOVER_BACKUPS_FILE))
+    let dir =
+        crate::modules::backup_storage::behavior_backup_dir("codex", "local-access", "state")?;
+    Ok(dir.join(CODEX_LOCAL_ACCESS_TAKEOVER_BACKUPS_FILE))
 }
 
 fn now_ms() -> i64 {
@@ -1320,7 +1363,7 @@ fn now_ms() -> i64 {
 fn is_prepared_account_cache_valid(entry: &CachedPreparedAccount, now: i64) -> bool {
     now.saturating_sub(entry.cached_at_ms) <= PREPARED_ACCOUNT_CACHE_TTL_MS
         && (entry.account.is_agent_identity_auth()
-            || !codex_oauth::is_token_expired(&entry.account.tokens.access_token))
+            || !codex_account::managed_account_tokens_need_refresh(&entry.account))
 }
 
 fn account_has_refresh_token(account: &CodexAccount) -> bool {
@@ -1341,6 +1384,13 @@ fn account_is_access_token_only(account: &CodexAccount) -> bool {
 
 fn account_uses_personal_access_token(account: &CodexAccount) -> bool {
     account_is_access_token_only(account) && account.tokens.access_token.trim().starts_with("at-")
+}
+
+fn account_uses_codex_fingerprint_convergence(account: &CodexAccount) -> bool {
+    !account.is_api_key_auth()
+        && !account.is_agent_identity_auth()
+        && account.token_source_mode.trim() != "chatgpt_web_session"
+        && !account_is_access_token_only(account)
 }
 
 fn prune_prepared_account_cache(runtime: &mut GatewayRuntime, now: i64) {
@@ -1399,7 +1449,19 @@ fn prune_runtime_account_state(runtime: &mut GatewayRuntime) {
     });
 }
 
-fn sync_runtime_collection(runtime: &mut GatewayRuntime, collection: CodexLocalAccessCollection) {
+fn sync_runtime_collection(
+    runtime: &mut GatewayRuntime,
+    mut collection: CodexLocalAccessCollection,
+) {
+    if let Some(current) = runtime.collection.as_ref() {
+        for api_key in &mut collection.api_keys {
+            if let Some(current_api_key) =
+                current.api_keys.iter().find(|item| item.id == api_key.id)
+            {
+                api_key.token_used = api_key.token_used.max(current_api_key.token_used);
+            }
+        }
+    }
     runtime.collection = Some(collection);
     runtime.loaded = true;
     runtime.last_error = None;
@@ -1704,6 +1766,23 @@ async fn get_prepared_account(account_id: &str) -> Result<CodexAccount, String> 
         }
     }
 
+    // refresh_token 已失效但 access_token 尚在安全有效期内时，账号仍可临时用于
+    // API 服务。这里禁止再触碰 refresh_token，仅把现有 bearer token 交给 sidecar。
+    if let Some(account) = codex_account::load_account(account_id).filter(|account| {
+        account.requires_reauth
+            && !account.is_api_key_auth()
+            && !account.is_agent_identity_auth()
+            && !account.is_web_session_auth()
+            && !codex_oauth::is_token_expired(&account.tokens.access_token)
+    }) {
+        logger::log_codex_api_info(&format!(
+            "[CodexLocalAccess] 账号客户端授权需更新，临时复用有效 access_token: account_id={}",
+            account.id
+        ));
+        cache_prepared_account(&account).await;
+        return Ok(account);
+    }
+
     let account = codex_account::prepare_account_for_injection(account_id).await?;
     cache_prepared_account(&account).await;
     Ok(account)
@@ -1713,11 +1792,43 @@ fn sidecar_account_needs_background_refresh(account: &CodexAccount) -> bool {
     !account.is_api_key_auth()
         && !account.requires_reauth
         && codex_account::account_has_refresh_token(account)
-        && codex_oauth::is_token_expired(&account.tokens.access_token)
+        && codex_account::managed_account_tokens_need_refresh(account)
 }
 
 fn sidecar_background_refresh_account_ids(collection: &CodexLocalAccessCollection) -> Vec<String> {
-    effective_sidecar_account_ids(collection)
+    let mut scoped_account_ids = effective_sidecar_account_ids(collection);
+    let mut seen = scoped_account_ids.iter().cloned().collect::<HashSet<_>>();
+
+    // API Key 账号自身不持有 OAuth refresh_token；如果它绑定了 OAuth，
+    // sidecar 的后台刷新范围也必须包含绑定主体，否则会等到首次请求才发现授权已失效。
+    for account_id in scoped_account_ids.clone() {
+        let Some(account) = codex_account::load_account(&account_id) else {
+            continue;
+        };
+        if !account.is_api_key_auth() {
+            continue;
+        }
+        if let Some(bound_id) = account
+            .bound_oauth_account_id
+            .as_deref()
+            .and_then(|value| normalize_optional_account_ref(Some(value)))
+        {
+            if seen.insert(bound_id.clone()) {
+                scoped_account_ids.push(bound_id);
+            }
+        }
+    }
+    if let Some(bound_id) = collection
+        .bound_oauth_account_id
+        .as_deref()
+        .and_then(|value| normalize_optional_account_ref(Some(value)))
+    {
+        if seen.insert(bound_id.clone()) {
+            scoped_account_ids.push(bound_id);
+        }
+    }
+
+    scoped_account_ids
         .into_iter()
         .filter(|account_id| {
             codex_account::load_account(account_id)
@@ -2090,14 +2201,19 @@ async fn schedule_stats_flush_if_needed() {
         loop {
             tokio::time::sleep(STATS_FLUSH_INTERVAL).await;
 
-            let stats_snapshot = {
+            let (stats_snapshot, collection_snapshot) = {
                 let mut runtime = gateway_runtime().lock().await;
-                if !runtime.stats_dirty {
+                if !runtime.stats_dirty && !runtime.collection_dirty {
                     runtime.stats_flush_inflight = false;
                     return;
                 }
+                let collection_snapshot = runtime
+                    .collection_dirty
+                    .then(|| runtime.collection.clone())
+                    .flatten();
                 runtime.stats_dirty = false;
-                runtime.stats.clone()
+                runtime.collection_dirty = false;
+                (runtime.stats.clone(), collection_snapshot)
             };
 
             if let Err(err) = save_stats_to_disk(&stats_snapshot) {
@@ -2107,8 +2223,21 @@ async fn schedule_stats_flush_if_needed() {
                 ));
                 let mut runtime = gateway_runtime().lock().await;
                 runtime.stats_dirty = true;
+                runtime.collection_dirty |= collection_snapshot.is_some();
                 runtime.stats_flush_inflight = false;
                 return;
+            }
+            if let Some(collection_snapshot) = collection_snapshot.as_ref() {
+                if let Err(err) = save_collection_to_disk(collection_snapshot) {
+                    logger::log_codex_api_warn(&format!(
+                        "[CodexLocalAccess] background API key token usage save failed: {}",
+                        err
+                    ));
+                    let mut runtime = gateway_runtime().lock().await;
+                    runtime.collection_dirty = true;
+                    runtime.stats_flush_inflight = false;
+                    return;
+                }
             }
         }
     });
@@ -2152,6 +2281,101 @@ pub(crate) fn supported_codex_model_ids() -> Vec<String> {
     }
 
     model_ids
+}
+
+fn merge_api_service_experimental_model_ids(
+    mut model_ids: Vec<String>,
+    experimental_model_ids: &[String],
+) -> Vec<String> {
+    let mut seen = model_ids
+        .iter()
+        .map(|model| model.trim().to_ascii_lowercase())
+        .filter(|model| !model.is_empty())
+        .collect::<HashSet<_>>();
+    for model in experimental_model_ids {
+        let model = model.trim();
+        if !model.is_empty() && seen.insert(model.to_ascii_lowercase()) {
+            model_ids.push(model.to_string());
+        }
+    }
+    model_ids
+}
+
+fn api_service_experimental_model_catalog() -> Option<Vec<String>> {
+    API_SERVICE_EXPERIMENTAL_MODEL_CATALOG
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+fn api_service_supported_codex_model_ids() -> Vec<String> {
+    api_service_experimental_model_catalog().unwrap_or_else(supported_codex_model_ids)
+}
+
+fn apply_codex_image_model_visibility(
+    mut model_ids: Vec<String>,
+    image_allowed: bool,
+) -> Vec<String> {
+    if image_allowed
+        && !model_ids
+            .iter()
+            .any(|model| model.eq_ignore_ascii_case(CODEX_IMAGE_MODEL_ID))
+    {
+        model_ids.push(CODEX_IMAGE_MODEL_ID.to_string());
+    }
+    model_ids
+        .into_iter()
+        .filter(|model| image_allowed || !model.eq_ignore_ascii_case(CODEX_IMAGE_MODEL_ID))
+        .collect()
+}
+
+pub(crate) fn refresh_api_service_experimental_model_ids() {
+    let mut profile_dirs = vec![codex_account::get_codex_home()];
+    if let Ok(store) = crate::modules::codex_instance::load_instance_store() {
+        profile_dirs.extend(store.instances.into_iter().filter_map(|instance| {
+            let profile = instance.user_data_dir.trim();
+            (!profile.is_empty()).then(|| PathBuf::from(profile))
+        }));
+    }
+
+    let mut seen_profiles = HashSet::new();
+    let mut seen_models = HashSet::new();
+    let mut model_ids = Vec::new();
+    let mut has_enabled_catalog = false;
+    for profile_dir in profile_dirs {
+        let profile_key = normalize_profile_dir_key(&profile_dir);
+        if profile_key.is_empty() || !seen_profiles.insert(profile_key) {
+            continue;
+        }
+        let quick_config = match codex_account::read_quick_config_from_config_toml(&profile_dir) {
+            Ok(config) => config,
+            Err(error) => {
+                logger::log_codex_api_warn(&format!(
+                    "刷新 API 服务实验模型时跳过无效配置: profile={}, error={}",
+                    profile_dir.display(),
+                    error
+                ));
+                continue;
+            }
+        };
+        if !quick_config.experimental_model_catalog_enabled {
+            continue;
+        }
+        has_enabled_catalog = true;
+        for model in quick_config.experimental_model_catalog_models {
+            let model_id = model.model_id.trim();
+            if !model_id.is_empty() && seen_models.insert(model_id.to_ascii_lowercase()) {
+                model_ids.push(model_id.to_string());
+            }
+        }
+    }
+
+    *API_SERVICE_EXPERIMENTAL_MODEL_CATALOG
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        has_enabled_catalog.then_some(model_ids);
 }
 
 fn default_codex_model_ids() -> Vec<String> {
@@ -2263,10 +2487,29 @@ fn base_codex_model_ids_for_collection(
 ) -> Vec<String> {
     let image_allowed =
         selected_accounts_have_image_generation_capacity(collection, health_by_account_id);
-    supported_codex_model_ids()
-        .into_iter()
-        .filter(|model| model != CODEX_IMAGE_MODEL_ID || image_allowed)
-        .collect()
+    let mut model_ids =
+        apply_codex_image_model_visibility(api_service_supported_codex_model_ids(), image_allowed);
+    let mut seen = model_ids
+        .iter()
+        .map(|model| model.to_ascii_lowercase())
+        .collect::<HashSet<_>>();
+    for account_id in &collection.account_ids {
+        let Some(account) = codex_account::load_account(account_id) else {
+            continue;
+        };
+        for mapping in &account.api_model_mappings {
+            for model in [&mapping.client_model, &mapping.upstream_model] {
+                let model = model.trim();
+                if model.is_empty() {
+                    continue;
+                }
+                if seen.insert(model.to_ascii_lowercase()) {
+                    model_ids.push(model.to_string());
+                }
+            }
+        }
+    }
+    model_ids
 }
 
 fn normalize_model_rule_value(value: &str) -> String {
@@ -2484,10 +2727,8 @@ fn visible_codex_model_ids_for_api_key_with_optional_accounts(
         accounts,
         health_by_account_id,
     );
-    let base = supported_codex_model_ids()
-        .into_iter()
-        .filter(|model| model != CODEX_IMAGE_MODEL_ID || image_allowed)
-        .collect();
+    let base =
+        apply_codex_image_model_visibility(api_service_supported_codex_model_ids(), image_allowed);
     let mut visible = apply_model_filters(
         apply_model_aliases_to_ids(base, &collection.model_aliases),
         &[],
@@ -2943,12 +3184,12 @@ fn tool_conflicts_with_hosted_image_generation(tool: &Value) -> bool {
         return true;
     }
 
-    let namespace = tool
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default();
-    namespace.eq_ignore_ascii_case("image_gen")
+    let image_namespace = ["name", "namespace"].iter().any(|key| {
+        tool.get(*key)
+            .and_then(Value::as_str)
+            .is_some_and(|namespace| namespace.trim().eq_ignore_ascii_case("image_gen"))
+    });
+    image_namespace
         && tool
             .get("tools")
             .and_then(Value::as_array)
@@ -2967,14 +3208,34 @@ fn tool_conflicts_with_hosted_image_generation(tool: &Value) -> bool {
 }
 
 fn has_hosted_image_generation_tool_conflict(object: &Map<String, Value>) -> bool {
-    object
+    let local_conflict = object
         .get("tools")
         .and_then(Value::as_array)
         .is_some_and(|tools| {
             tools
                 .iter()
                 .any(tool_conflicts_with_hosted_image_generation)
-        })
+        });
+    if local_conflict {
+        return true;
+    }
+
+    let input_conflict = object
+        .get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|input| {
+            input.iter().any(|item| {
+                item.as_object().is_some_and(|item_object| {
+                    item_object.get("type").and_then(Value::as_str) == Some("additional_tools")
+                        && has_hosted_image_generation_tool_conflict(item_object)
+                })
+            })
+        });
+    input_conflict
+        || object
+            .get("response")
+            .and_then(Value::as_object)
+            .is_some_and(has_hosted_image_generation_tool_conflict)
 }
 
 fn ensure_image_generation_tool_in_object(object: &mut Map<String, Value>) -> bool {
@@ -4236,6 +4497,51 @@ fn service_tier_from_request_body(body: &[u8]) -> Option<String> {
     })
 }
 
+fn normalize_proxy_reasoning_effort(value: &str) -> Option<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "none" | "minimal" | "min" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" | "med" | "default" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "x-high" | "extra_high" | "extrahigh" => Some("xhigh"),
+        _ => None,
+    }
+}
+
+fn normalize_recorded_reasoning_effort(value: &str) -> Option<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "none" => Some("none"),
+        "minimal" | "min" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" | "med" | "default" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "x-high" | "extra_high" | "extrahigh" => Some("xhigh"),
+        "max" => Some("max"),
+        "auto" => Some("auto"),
+        "ultra" => Some("ultra"),
+        _ => None,
+    }
+}
+
+fn reasoning_effort_from_request_body(body: &[u8]) -> Option<String> {
+    let value = parse_request_body_json(body)?;
+    if let Some(effort) = value
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .and_then(normalize_proxy_reasoning_effort)
+    {
+        return Some(effort.to_string());
+    }
+    if let Some(effort) = value
+        .pointer("/reasoning/effort")
+        .and_then(Value::as_str)
+        .and_then(normalize_proxy_reasoning_effort)
+    {
+        return Some(effort.to_string());
+    }
+    None
+}
+
 fn api_service_default_service_tier() -> Result<Option<&'static str>, String> {
     crate::modules::codex_speed::get_api_service_app_speed_config()
         .map(|config| codex_app_speed_service_tier(&config.speed))
@@ -5276,7 +5582,8 @@ fn normalize_custom_routing_rule(
         weight: rule
             .weight
             .clamp(CUSTOM_ROUTING_WEIGHT_MIN, CUSTOM_ROUTING_WEIGHT_MAX),
-        is_backup: rule.is_backup,
+        is_backup: rule.is_backup && !rule.is_preferred,
+        is_preferred: rule.is_preferred,
     })
 }
 
@@ -5527,10 +5834,37 @@ fn sidecar_excluded_models_for_account(
         account,
         metered_feature_patterns,
     ));
+    if !account.api_model_mappings.is_empty() {
+        let mapped = account_api_model_mapping_ids(account);
+        excluded.extend(
+            supported_codex_model_ids()
+                .into_iter()
+                .filter(|model| !mapped.contains(&model.to_ascii_lowercase())),
+        );
+    }
     normalize_model_rule_list(excluded)
 }
 
-fn custom_rule_map(rules: &[CodexLocalAccessCustomRoutingRule]) -> HashMap<&str, (i32, u32, bool)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AccountUsagePriority {
+    Lowest,
+    Normal,
+    Highest,
+}
+
+fn account_usage_priority(
+    rule: Option<&CodexLocalAccessCustomRoutingRule>,
+) -> AccountUsagePriority {
+    match rule {
+        Some(rule) if rule.is_preferred => AccountUsagePriority::Highest,
+        Some(rule) if rule.is_backup => AccountUsagePriority::Lowest,
+        _ => AccountUsagePriority::Normal,
+    }
+}
+
+fn custom_rule_map(
+    rules: &[CodexLocalAccessCustomRoutingRule],
+) -> HashMap<&str, (i32, u32, AccountUsagePriority)> {
     rules
         .iter()
         .map(|rule| {
@@ -5541,7 +5875,7 @@ fn custom_rule_map(rules: &[CodexLocalAccessCustomRoutingRule]) -> HashMap<&str,
                         .clamp(CUSTOM_ROUTING_PRIORITY_MIN, CUSTOM_ROUTING_PRIORITY_MAX),
                     rule.weight
                         .clamp(CUSTOM_ROUTING_WEIGHT_MIN, CUSTOM_ROUTING_WEIGHT_MAX),
-                    rule.is_backup,
+                    account_usage_priority(Some(rule)),
                 ),
             )
         })
@@ -5550,7 +5884,7 @@ fn custom_rule_map(rules: &[CodexLocalAccessCustomRoutingRule]) -> HashMap<&str,
 
 fn weighted_group_order(
     group: &[String],
-    weights: &HashMap<&str, (i32, u32, bool)>,
+    weights: &HashMap<&str, (i32, u32, AccountUsagePriority)>,
     start: usize,
 ) -> Vec<String> {
     if group.len() <= 1 {
@@ -5593,33 +5927,56 @@ fn apply_custom_routing_strategy(
     start: usize,
 ) -> Vec<String> {
     let rule_map = custom_rule_map(rules);
-    let mut priority_groups: Vec<(bool, i32, Vec<String>)> = Vec::new();
+    let mut priority_groups: Vec<(AccountUsagePriority, i32, Vec<String>)> = Vec::new();
 
     for account_id in account_ids {
-        let (priority, is_backup) = rule_map
+        let (priority, usage_priority) = rule_map
             .get(account_id.as_str())
-            .map(|(priority, _, is_backup)| (*priority, *is_backup))
-            .unwrap_or((CUSTOM_ROUTING_PRIORITY_MIN, false));
+            .map(|(priority, _, usage_priority)| (*priority, *usage_priority))
+            .unwrap_or((CUSTOM_ROUTING_PRIORITY_MIN, AccountUsagePriority::Normal));
         if let Some((_, _, group)) =
             priority_groups
                 .iter_mut()
-                .find(|(group_is_backup, group_priority, _)| {
-                    *group_is_backup == is_backup && *group_priority == priority
+                .find(|(group_usage_priority, group_priority, _)| {
+                    *group_usage_priority == usage_priority && *group_priority == priority
                 })
         {
             group.push(account_id.clone());
         } else {
-            priority_groups.push((is_backup, priority, vec![account_id.clone()]));
+            priority_groups.push((usage_priority, priority, vec![account_id.clone()]));
         }
     }
 
-    priority_groups.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| right.1.cmp(&left.1)));
+    priority_groups.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
 
     let mut ordered = Vec::with_capacity(account_ids.len());
     for (_, _, group) in priority_groups {
         ordered.extend(weighted_group_order(&group, &rule_map, start));
     }
     ordered
+}
+
+fn apply_account_usage_priority(
+    account_ids: Vec<String>,
+    rules: &[CodexLocalAccessCustomRoutingRule],
+) -> Vec<String> {
+    let rules_by_account_id = rules
+        .iter()
+        .map(|rule| (rule.account_id.as_str(), rule))
+        .collect::<HashMap<_, _>>();
+    let mut highest = Vec::new();
+    let mut normal = Vec::new();
+    let mut lowest = Vec::new();
+    for account_id in account_ids {
+        match account_usage_priority(rules_by_account_id.get(account_id.as_str()).copied()) {
+            AccountUsagePriority::Highest => highest.push(account_id),
+            AccountUsagePriority::Normal => normal.push(account_id),
+            AccountUsagePriority::Lowest => lowest.push(account_id),
+        }
+    }
+    highest.extend(normal);
+    highest.extend(lowest);
+    highest
 }
 
 fn apply_routing_strategy(
@@ -5631,11 +5988,11 @@ fn apply_routing_strategy(
     if strategy == CodexLocalAccessRoutingStrategy::Random {
         let mut shuffled = account_ids.to_vec();
         shuffled.shuffle(&mut rand::thread_rng());
-        return shuffled;
+        return apply_account_usage_priority(shuffled, custom_rules);
     }
 
     if strategy == CodexLocalAccessRoutingStrategy::SingleAccount {
-        return account_ids.to_vec();
+        return apply_account_usage_priority(account_ids.to_vec(), custom_rules);
     }
 
     if strategy == CodexLocalAccessRoutingStrategy::Custom {
@@ -5650,10 +6007,11 @@ fn apply_routing_strategy(
     let mut candidates = build_routing_candidates(account_ids);
     candidates
         .sort_by(|left, right| compare_routing_candidates(left, right, strategy, &original_index));
-    candidates
+    let ordered = candidates
         .into_iter()
         .map(|candidate| candidate.account_id)
-        .collect()
+        .collect();
+    apply_account_usage_priority(ordered, custom_rules)
 }
 
 fn effective_routing_strategy(
@@ -5716,32 +6074,30 @@ fn prioritize_account_ids(
 fn pin_account_to_front_for_strategy(
     account_ids: Vec<String>,
     priority_account_ids: &[String],
-    strategy: CodexLocalAccessRoutingStrategy,
+    _strategy: CodexLocalAccessRoutingStrategy,
     custom_rules: &[CodexLocalAccessCustomRoutingRule],
 ) -> Vec<String> {
-    if strategy != CodexLocalAccessRoutingStrategy::Custom {
-        return prioritize_account_ids(account_ids, priority_account_ids);
-    }
-
-    let rule_map = custom_rule_map(custom_rules);
-    let mut regular = Vec::with_capacity(account_ids.len());
-    let mut backup = Vec::new();
+    let rules_by_account_id = custom_rules
+        .iter()
+        .map(|rule| (rule.account_id.as_str(), rule))
+        .collect::<HashMap<_, _>>();
+    let mut highest = Vec::new();
+    let mut normal = Vec::with_capacity(account_ids.len());
+    let mut lowest = Vec::new();
     for account_id in account_ids {
-        if rule_map
-            .get(account_id.as_str())
-            .map(|(_, _, is_backup)| *is_backup)
-            .unwrap_or(false)
-        {
-            backup.push(account_id);
-        } else {
-            regular.push(account_id);
+        match account_usage_priority(rules_by_account_id.get(account_id.as_str()).copied()) {
+            AccountUsagePriority::Highest => highest.push(account_id),
+            AccountUsagePriority::Normal => normal.push(account_id),
+            AccountUsagePriority::Lowest => lowest.push(account_id),
         }
     }
 
-    regular = prioritize_account_ids(regular, priority_account_ids);
-    backup = prioritize_account_ids(backup, priority_account_ids);
-    regular.extend(backup);
-    regular
+    highest = prioritize_account_ids(highest, priority_account_ids);
+    normal = prioritize_account_ids(normal, priority_account_ids);
+    lowest = prioritize_account_ids(lowest, priority_account_ids);
+    highest.extend(normal);
+    highest.extend(lowest);
+    highest
 }
 
 fn format_retry_after_duration(wait: Duration) -> String {
@@ -6057,14 +6413,14 @@ const CODEX_LOCAL_ACCESS_PRICE_BOOK: &[CodexLocalAccessPriceBookEntry] = &[
     CodexLocalAccessPriceBookEntry {
         model_id: "gpt-5.6-terra",
         session_long_context: true,
-        standard: codex_price(2.5, 0.25, 15.0),
-        priority: Some(codex_price(5.0, 0.5, 30.0)),
+        standard: codex_price(2.0, 0.2, 12.0),
+        priority: Some(codex_price(4.0, 0.4, 24.0)),
     },
     CodexLocalAccessPriceBookEntry {
         model_id: "gpt-5.6-luna",
         session_long_context: true,
-        standard: codex_price(1.0, 0.1, 6.0),
-        priority: Some(codex_price(2.0, 0.2, 12.0)),
+        standard: codex_price(0.2, 0.02, 1.2),
+        priority: Some(codex_price(0.4, 0.04, 2.4)),
     },
     CodexLocalAccessPriceBookEntry {
         model_id: "gpt-5.5",
@@ -6554,6 +6910,51 @@ fn normalize_model_pricings(
     normalized
 }
 
+fn prices_close(left: f64, right: f64) -> bool {
+    (left - right).abs() <= 1e-9
+}
+
+fn optional_price_matches_legacy(value: Option<f64>, expected: f64) -> bool {
+    match value {
+        None => true,
+        Some(price) => prices_close(price, expected),
+    }
+}
+
+/// Previous official book rates that should follow the new book going forward.
+/// Custom overrides that are not these snapshots are kept.
+fn is_superseded_default_56_pricing(pricing: &CodexLocalAccessModelPricing) -> bool {
+    let model_id = normalize_known_openai_codex_model(&pricing.model_id)
+        .unwrap_or_else(|| pricing.model_id.trim().to_ascii_lowercase());
+    let (input, cached, output, priority_input, priority_cached, priority_output) =
+        match model_id.as_str() {
+            "gpt-5.6-terra" => (2.5, 0.25, 15.0, 5.0, 0.5, 30.0),
+            "gpt-5.6-luna" => (1.0, 0.1, 6.0, 2.0, 0.2, 12.0),
+            _ => return false,
+        };
+    if !prices_close(pricing.input_usd_per_million, input)
+        || !prices_close(pricing.output_usd_per_million, output)
+        || !optional_price_matches_legacy(pricing.cached_input_usd_per_million, cached)
+    {
+        return false;
+    }
+    optional_price_matches_legacy(pricing.priority_input_usd_per_million, priority_input)
+        && optional_price_matches_legacy(
+            pricing.priority_cached_input_usd_per_million,
+            priority_cached,
+        )
+        && optional_price_matches_legacy(pricing.priority_output_usd_per_million, priority_output)
+}
+
+fn drop_superseded_default_56_model_pricings(
+    model_pricings: Vec<CodexLocalAccessModelPricing>,
+) -> Vec<CodexLocalAccessModelPricing> {
+    model_pricings
+        .into_iter()
+        .filter(|pricing| !is_superseded_default_56_pricing(pricing))
+        .collect()
+}
+
 fn price_from_base_triple(
     input_usd_per_million: f64,
     cached_input_usd_per_million: Option<f64>,
@@ -6703,12 +7104,60 @@ fn calculate_usage_cost_usd(
     let (Some(usage), Some(pricing)) = (usage, pricing) else {
         return 0.0;
     };
+    if let Some(breakdown) = usage.token_breakdown.as_ref() {
+        if breakdown.schema_version == 2
+            && breakdown.input.total_tokens
+                == breakdown
+                    .input
+                    .uncached_tokens
+                    .saturating_add(breakdown.input.cache_read_tokens)
+                    .saturating_add(breakdown.input.cache_write_tokens)
+            && breakdown.output.total_tokens
+                == breakdown
+                    .output
+                    .non_reasoning_tokens
+                    .saturating_add(breakdown.output.reasoning_tokens)
+            && breakdown.total_tokens
+                == breakdown
+                    .input
+                    .total_tokens
+                    .saturating_add(breakdown.output.total_tokens)
+                    .saturating_add(breakdown.unclassified_tokens)
+            && breakdown.quality == "complete"
+        {
+            let cached_input_price = pricing
+                .cached_input_usd_per_million
+                .unwrap_or(pricing.input_usd_per_million);
+            let cost = (breakdown.input.uncached_tokens as f64 * pricing.input_usd_per_million
+                + breakdown.input.cache_read_tokens as f64 * cached_input_price
+                + breakdown.input.cache_write_tokens as f64 * pricing.input_usd_per_million
+                + breakdown.output.total_tokens as f64 * pricing.output_usd_per_million)
+                / 1_000_000.0;
+            return if cost.is_finite() && cost > 0.0 {
+                cost
+            } else {
+                0.0
+            };
+        }
+    }
     calculate_usage_cost_usd_from_tokens(
         usage.input_tokens,
         usage.output_tokens,
         usage.cached_tokens,
         pricing,
     )
+}
+
+pub fn estimate_model_token_cost_usd(
+    model: &str,
+    input_tokens: u64,
+    cached_input_tokens: u64,
+    output_tokens: u64,
+) -> f64 {
+    let Some(pricing) = resolve_base_model_pricing(None, model) else {
+        return 0.0;
+    };
+    calculate_usage_cost_usd_from_tokens(input_tokens, output_tokens, cached_input_tokens, &pricing)
 }
 
 fn calculate_usage_cost_usd_from_tokens(
@@ -6769,6 +7218,14 @@ fn gateway_mode_from_db_value(value: &str) -> Option<CodexLocalAccessGatewayMode
         "sidecar" => Some(CodexLocalAccessGatewayMode::Sidecar),
         _ => None,
     }
+}
+
+fn migrate_legacy_gateway_mode(collection: &mut CodexLocalAccessCollection) -> bool {
+    if collection.gateway_mode == CodexLocalAccessGatewayMode::Legacy {
+        collection.gateway_mode = CodexLocalAccessGatewayMode::Sidecar;
+        return true;
+    }
+    false
 }
 
 fn bool_to_db_value(value: bool) -> i64 {
@@ -6884,6 +7341,7 @@ fn create_request_logs_table(
             timestamp INTEGER NOT NULL,
             request_id TEXT NOT NULL DEFAULT '',
             account_id TEXT NOT NULL DEFAULT '',
+            official_account_id TEXT NOT NULL DEFAULT '',
             email TEXT NOT NULL DEFAULT '',
             api_key_id TEXT NOT NULL DEFAULT '',
             api_key_label TEXT NOT NULL DEFAULT '',
@@ -6901,6 +7359,7 @@ fn create_request_logs_table(
             total_tokens INTEGER NOT NULL DEFAULT 0,
             cached_tokens INTEGER NOT NULL DEFAULT 0,
             reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+            token_breakdown_json TEXT NOT NULL DEFAULT '',
             estimated_cost_usd REAL NOT NULL DEFAULT 0,
             model_pricing_version INTEGER NOT NULL DEFAULT 1,
             input_usd_per_million REAL NOT NULL DEFAULT 0,
@@ -6923,6 +7382,11 @@ fn open_local_access_logs_db_once(
     ensure_request_logs_column(&conn, "event_key", "event_key TEXT NOT NULL DEFAULT ''")?;
     ensure_request_logs_column(&conn, "request_id", "request_id TEXT NOT NULL DEFAULT ''")?;
     ensure_request_logs_column(&conn, "account_id", "account_id TEXT NOT NULL DEFAULT ''")?;
+    ensure_request_logs_column(
+        &conn,
+        "official_account_id",
+        "official_account_id TEXT NOT NULL DEFAULT ''",
+    )?;
     ensure_request_logs_column(&conn, "email", "email TEXT NOT NULL DEFAULT ''")?;
     ensure_request_logs_column(&conn, "api_key_id", "api_key_id TEXT NOT NULL DEFAULT ''")?;
     ensure_request_logs_column(
@@ -6953,6 +7417,11 @@ fn open_local_access_logs_db_once(
             "service_tier TEXT NOT NULL DEFAULT ''",
         )?;
     }
+    ensure_request_logs_column(
+        &conn,
+        "reasoning_effort",
+        "reasoning_effort TEXT NOT NULL DEFAULT ''",
+    )?;
     ensure_request_logs_column(&conn, "success", "success INTEGER NOT NULL DEFAULT 0")?;
     ensure_request_logs_column(&conn, "http_status", "http_status INTEGER")?;
     ensure_request_logs_column(
@@ -6993,6 +7462,11 @@ fn open_local_access_logs_db_once(
     )?;
     ensure_request_logs_column(
         &conn,
+        "token_breakdown_json",
+        "token_breakdown_json TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_request_logs_column(
+        &conn,
         "estimated_cost_usd",
         "estimated_cost_usd REAL NOT NULL DEFAULT 0",
     )?;
@@ -7026,6 +7500,8 @@ fn open_local_access_logs_db_once(
             ON request_logs(model_id, id);
         CREATE INDEX IF NOT EXISTS idx_codex_local_access_logs_account
             ON request_logs(account_id, timestamp DESC);
+        CREATE INDEX IF NOT EXISTS idx_codex_local_access_logs_official_account
+            ON request_logs(official_account_id, timestamp DESC);
         CREATE INDEX IF NOT EXISTS idx_codex_local_access_logs_email
             ON request_logs(email, timestamp DESC);
         CREATE INDEX IF NOT EXISTS idx_codex_local_access_logs_api_key
@@ -7177,18 +7653,126 @@ fn open_local_access_logs_db_for_write(
     open_local_access_logs_db_with_schema_for_write(true)
 }
 
+fn serialize_token_breakdown_for_db(breakdown: Option<&CodexTokenBreakdown>) -> String {
+    breakdown
+        .and_then(|value| serde_json::to_string(value).ok())
+        .unwrap_or_default()
+}
+
+fn deserialize_token_breakdown_from_db(raw: &str) -> Option<CodexTokenBreakdown> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    serde_json::from_str(raw).ok()
+}
+
+fn official_stats_account_id(local_account_id: &str) -> Option<String> {
+    let local_account_id = local_account_id.trim();
+    if local_account_id.is_empty() {
+        return None;
+    }
+    codex_account::load_account(local_account_id).and_then(|account| {
+        account
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    })
+}
+
 fn insert_local_access_usage_event(
     conn: &Connection,
     event: &CodexLocalAccessUsageEvent,
 ) -> Result<(), String> {
     let has_service_tier_column = request_logs_has_service_tier_column(conn)
         .map_err(|e| format!("检查 API 服务日志 service_tier 列失败: {}", e))?;
+    let has_reasoning_effort_column = request_logs_has_column(conn, "reasoning_effort")
+        .map_err(|e| format!("检查 API 服务日志 reasoning_effort 列失败: {}", e))?;
     let service_tier = event
         .service_tier
         .as_deref()
         .and_then(normalize_proxy_service_tier)
         .unwrap_or_default();
-    if has_service_tier_column {
+    let reasoning_effort = event
+        .reasoning_effort
+        .as_deref()
+        .and_then(normalize_recorded_reasoning_effort)
+        .unwrap_or_default();
+    let token_breakdown_json = serialize_token_breakdown_for_db(event.token_breakdown.as_ref());
+    if has_service_tier_column && has_reasoning_effort_column {
+        conn.execute(
+            r#"
+            INSERT OR IGNORE INTO request_logs (
+                event_key,
+                timestamp,
+                request_id,
+                account_id,
+                email,
+                api_key_id,
+                api_key_label,
+                client_instance_id,
+                model_id,
+                gateway_mode,
+                request_kind,
+                service_tier,
+                reasoning_effort,
+                success,
+                http_status,
+                error_category,
+                error_message,
+                latency_ms,
+                input_tokens,
+                output_tokens,
+                total_tokens,
+                cached_tokens,
+                reasoning_tokens,
+                token_breakdown_json,
+                estimated_cost_usd,
+                model_pricing_version,
+                input_usd_per_million,
+                output_usd_per_million,
+                cached_input_usd_per_million
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
+            "#,
+            params![
+                local_access_log_event_key(event),
+                event.timestamp,
+                event.request_id.trim(),
+                event.account_id.trim(),
+                event.email.trim(),
+                event.api_key_id.trim(),
+                event.api_key_label.trim(),
+                event.client_instance_id.trim(),
+                event.model_id.trim(),
+                event
+                    .gateway_mode
+                    .map(gateway_mode_to_db_value)
+                    .unwrap_or_default(),
+                request_kind_to_db_value(event.request_kind),
+                service_tier,
+                reasoning_effort,
+                bool_to_db_value(event.success),
+                event.http_status.map(|value| value as i64),
+                event.error_category.trim(),
+                event.error_message.trim(),
+                event.latency_ms as i64,
+                event.input_tokens as i64,
+                event.output_tokens as i64,
+                event.total_tokens as i64,
+                event.cached_tokens as i64,
+                event.reasoning_tokens as i64,
+                token_breakdown_json,
+                event.estimated_cost_usd,
+                event.model_pricing_version as i64,
+                event.input_usd_per_million,
+                event.output_usd_per_million,
+                event.cached_input_usd_per_million,
+            ],
+        )
+        .map_err(|e| format!("写入 API 服务请求日志失败: {}", e))?;
+    } else if has_service_tier_column {
         conn.execute(
             r#"
             INSERT OR IGNORE INTO request_logs (
@@ -7214,12 +7798,13 @@ fn insert_local_access_usage_event(
                 total_tokens,
                 cached_tokens,
                 reasoning_tokens,
+                token_breakdown_json,
                 estimated_cost_usd,
                 model_pricing_version,
                 input_usd_per_million,
                 output_usd_per_million,
                 cached_input_usd_per_million
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
             "#,
             params![
                 local_access_log_event_key(event),
@@ -7247,6 +7832,7 @@ fn insert_local_access_usage_event(
                 event.total_tokens as i64,
                 event.cached_tokens as i64,
                 event.reasoning_tokens as i64,
+                token_breakdown_json,
                 event.estimated_cost_usd,
                 event.model_pricing_version as i64,
                 event.input_usd_per_million,
@@ -7280,12 +7866,13 @@ fn insert_local_access_usage_event(
                 total_tokens,
                 cached_tokens,
                 reasoning_tokens,
+                token_breakdown_json,
                 estimated_cost_usd,
                 model_pricing_version,
                 input_usd_per_million,
                 output_usd_per_million,
                 cached_input_usd_per_million
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
             "#,
             params![
                 local_access_log_event_key(event),
@@ -7312,6 +7899,7 @@ fn insert_local_access_usage_event(
                 event.total_tokens as i64,
                 event.cached_tokens as i64,
                 event.reasoning_tokens as i64,
+                token_breakdown_json,
                 event.estimated_cost_usd,
                 event.model_pricing_version as i64,
                 event.input_usd_per_million,
@@ -7320,6 +7908,13 @@ fn insert_local_access_usage_event(
             ],
         )
         .map_err(|e| format!("写入 API 服务请求日志失败: {}", e))?;
+    }
+    if let Some(official_account_id) = official_stats_account_id(&event.account_id) {
+        conn.execute(
+            "UPDATE request_logs SET official_account_id = ?1 WHERE event_key = ?2",
+            params![official_account_id, local_access_log_event_key(event)],
+        )
+        .map_err(|e| format!("写入 API 服务请求日志官方账号 ID 失败: {}", e))?;
     }
     Ok(())
 }
@@ -7443,6 +8038,7 @@ fn read_request_log_reprice_rows_for_model(
             total_tokens,
             cached_tokens,
             reasoning_tokens,
+            token_breakdown_json,
             estimated_cost_usd,
             model_pricing_version,
             input_usd_per_million,
@@ -7473,6 +8069,7 @@ fn read_request_log_reprice_rows_for_model(
                     let value: i64 = row.get(name)?;
                     Ok(value.max(0) as u64)
                 };
+                let token_breakdown_json: String = row.get("token_breakdown_json")?;
                 Ok(RequestLogRepriceRow {
                     id: row.get("id")?,
                     event_key: row.get("event_key")?,
@@ -7486,6 +8083,7 @@ fn read_request_log_reprice_rows_for_model(
                         total_tokens: read_u64("total_tokens")?,
                         cached_tokens: read_u64("cached_tokens")?,
                         reasoning_tokens: read_u64("reasoning_tokens")?,
+                        token_breakdown: deserialize_token_breakdown_from_db(&token_breakdown_json),
                     },
                     previous_cost_usd: row.get("estimated_cost_usd")?,
                     previous_model_pricing_version: read_u64("model_pricing_version")?,
@@ -8055,9 +8653,11 @@ fn clear_local_access_usage_events_db() -> Result<(), String> {
 fn usage_event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodexLocalAccessUsageEvent> {
     let request_kind: String = row.get("request_kind")?;
     let service_tier: String = row.get("service_tier")?;
+    let reasoning_effort: String = row.get::<_, String>("reasoning_effort").unwrap_or_default();
     let success: i64 = row.get("success")?;
     let http_status: Option<i64> = row.get("http_status")?;
     let gateway_mode: String = row.get("gateway_mode")?;
+    let token_breakdown_json: String = row.get("token_breakdown_json")?;
     let read_u64 = |name: &str| -> rusqlite::Result<u64> {
         let value: i64 = row.get(name)?;
         Ok(value.max(0) as u64)
@@ -8076,6 +8676,8 @@ fn usage_event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodexLocalA
         gateway_mode: gateway_mode_from_db_value(gateway_mode.as_str()),
         request_kind: request_kind_from_db_value(request_kind.as_str()),
         service_tier: normalize_proxy_service_tier(service_tier.as_str()).map(str::to_string),
+        reasoning_effort: normalize_recorded_reasoning_effort(reasoning_effort.as_str())
+            .map(str::to_string),
         success: success != 0,
         http_status: http_status.and_then(|value| u16::try_from(value).ok()),
         error_category: row.get("error_category")?,
@@ -8086,6 +8688,7 @@ fn usage_event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodexLocalA
         total_tokens: read_u64("total_tokens")?,
         cached_tokens: read_u64("cached_tokens")?,
         reasoning_tokens: read_u64("reasoning_tokens")?,
+        token_breakdown: deserialize_token_breakdown_from_db(&token_breakdown_json),
         estimated_cost_usd: row.get("estimated_cost_usd")?,
         model_pricing_version: read_u64("model_pricing_version")?,
         input_usd_per_million: row.get("input_usd_per_million")?,
@@ -8105,6 +8708,13 @@ fn load_local_access_usage_events_since(
     } else {
         "'' AS service_tier"
     };
+    let reasoning_effort_select = if request_logs_has_column(&conn, "reasoning_effort")
+        .map_err(|e| format!("检查 API 服务日志 reasoning_effort 列失败: {}", e))?
+    {
+        "reasoning_effort"
+    } else {
+        "'' AS reasoning_effort"
+    };
     let load_sql = format!(
         r#"
             SELECT
@@ -8119,6 +8729,7 @@ fn load_local_access_usage_events_since(
                 gateway_mode,
                 request_kind,
                 {service_tier_select},
+                {reasoning_effort_select},
                 success,
                 http_status,
                 error_category,
@@ -8129,6 +8740,7 @@ fn load_local_access_usage_events_since(
                 total_tokens,
                 cached_tokens,
                 reasoning_tokens,
+                token_breakdown_json,
                 estimated_cost_usd,
                 model_pricing_version,
                 input_usd_per_million,
@@ -8320,6 +8932,17 @@ fn query_local_access_usage_events_blocking(
             return Ok(empty_usage_event_page(page, page_size));
         }
     };
+    let reasoning_effort_select = match request_logs_has_column(&conn, "reasoning_effort") {
+        Ok(true) => "reasoning_effort",
+        Ok(false) => "'' AS reasoning_effort",
+        Err(error) => {
+            logger::log_codex_api_warn(&format!(
+                "检查 API 服务日志 reasoning_effort 列失败，本次返回空日志列表: {}",
+                error
+            ));
+            return Ok(empty_usage_event_page(page, page_size));
+        }
+    };
     let list_sql = format!(
         r#"
         SELECT
@@ -8334,6 +8957,7 @@ fn query_local_access_usage_events_blocking(
             gateway_mode,
             request_kind,
             {service_tier_select},
+            {reasoning_effort_select},
             success,
             http_status,
             error_category,
@@ -8344,6 +8968,7 @@ fn query_local_access_usage_events_blocking(
             total_tokens,
             cached_tokens,
             reasoning_tokens,
+            token_breakdown_json,
             estimated_cost_usd,
             model_pricing_version,
             input_usd_per_million,
@@ -8447,11 +9072,18 @@ fn query_local_access_stats_window_blocking(
     } else {
         "'' AS service_tier"
     };
+    let reasoning_effort_select = if request_logs_has_column(&conn, "reasoning_effort")
+        .map_err(|e| format!("检查 API 服务日志 reasoning_effort 列失败: {}", e))?
+    {
+        "reasoning_effort"
+    } else {
+        "'' AS reasoning_effort"
+    };
     let sql = format!(
         r#"SELECT timestamp, request_id, account_id, email, api_key_id, api_key_label,
-                  client_instance_id, model_id, gateway_mode, request_kind, {service_tier_select}, success,
+                  client_instance_id, model_id, gateway_mode, request_kind, {service_tier_select}, {reasoning_effort_select}, success,
                   http_status, error_category, error_message, latency_ms, input_tokens,
-                  output_tokens, total_tokens, cached_tokens, reasoning_tokens,
+                  output_tokens, total_tokens, cached_tokens, reasoning_tokens, token_breakdown_json,
                   estimated_cost_usd, model_pricing_version, input_usd_per_million,
                   output_usd_per_million, cached_input_usd_per_million
            FROM request_logs
@@ -8487,6 +9119,162 @@ pub async fn query_local_access_stats_window(
     .map_err(|e| format!("统计 API 服务时间范围任务失败: {}", e))?
 }
 
+pub async fn query_local_access_account_window_stats(
+    queries: Vec<CodexLocalAccessAccountWindowQuery>,
+) -> Result<Vec<CodexLocalAccessAccountWindowStats>, String> {
+    ensure_runtime_loaded_without_start().await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        query_local_access_account_window_stats_blocking(queries)
+    })
+    .await
+    .map_err(|e| format!("统计 API 服务账号窗口用量任务失败: {}", e))?
+}
+
+/// request_logs.timestamp 存毫秒。官方额度 resetAt / 前端误传的 Unix 秒会小于 1e12。
+fn normalize_request_log_time_bound(value: i64) -> i64 {
+    if value > 0 && value < 1_000_000_000_000 {
+        value.saturating_mul(1000)
+    } else {
+        value
+    }
+}
+
+struct AccountWindowStatSpec {
+    account_id: String,
+    window_key: String,
+    start_at: i64,
+    end_at: i64,
+}
+
+/// API 服务请求日志的 `account_id` 是本地 Codex 账号 ID。
+/// Team/Workspace 的官方 `account_id` 可能被多个成员共享，不能作为本地账号统计键。
+fn account_window_stat_identity_matches(row_account_id: &str, requested_account_id: &str) -> bool {
+    let row_account_id = row_account_id.trim();
+    let requested_account_id = requested_account_id.trim();
+    !row_account_id.is_empty() && row_account_id == requested_account_id
+}
+
+fn query_local_access_account_window_stats_blocking(
+    queries: Vec<CodexLocalAccessAccountWindowQuery>,
+) -> Result<Vec<CodexLocalAccessAccountWindowStats>, String> {
+    let conn = open_local_access_logs_db()?;
+    query_local_access_account_window_stats_from_conn(&conn, queries)
+}
+
+fn query_local_access_account_window_stats_from_conn(
+    conn: &Connection,
+    queries: Vec<CodexLocalAccessAccountWindowQuery>,
+) -> Result<Vec<CodexLocalAccessAccountWindowStats>, String> {
+    if queries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut specs = Vec::new();
+    let mut min_start = i64::MAX;
+    let mut max_end = 0i64;
+    let mut local_account_ids = HashSet::new();
+    for query in &queries {
+        let account_id = query.account_id.trim();
+        let window_key = query.window_key.trim();
+        let start_at = normalize_request_log_time_bound(query.start_at);
+        let end_at = normalize_request_log_time_bound(query.end_at);
+        if account_id.is_empty() || window_key.is_empty() || end_at < start_at {
+            continue;
+        }
+        min_start = min_start.min(start_at);
+        max_end = max_end.max(end_at);
+        local_account_ids.insert(account_id.to_string());
+        specs.push(AccountWindowStatSpec {
+            account_id: account_id.to_string(),
+            window_key: window_key.to_string(),
+            start_at,
+            end_at,
+        });
+    }
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let placeholders = local_account_ids
+        .iter()
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT account_id, timestamp,
+                input_tokens, output_tokens, total_tokens,
+                cached_tokens, estimated_cost_usd
+         FROM request_logs
+         WHERE timestamp >= ? AND timestamp <= ?
+           AND account_id IN ({placeholders})"
+    );
+    let mut statement = conn
+        .prepare(sql.as_str())
+        .map_err(|e| format!("准备 API 服务账号窗口查询失败: {}", e))?;
+    let mut params: Vec<rusqlite::types::Value> = vec![
+        rusqlite::types::Value::Integer(min_start),
+        rusqlite::types::Value::Integer(max_end),
+    ];
+    for account_id in &local_account_ids {
+        params.push(rusqlite::types::Value::Text(account_id.clone()));
+    }
+
+    let mut totals = HashMap::<(String, String), CodexLocalAccessAccountWindowStats>::new();
+    for spec in &specs {
+        totals.insert(
+            (spec.account_id.clone(), spec.window_key.clone()),
+            CodexLocalAccessAccountWindowStats {
+                account_id: spec.account_id.clone(),
+                window_key: spec.window_key.clone(),
+                ..CodexLocalAccessAccountWindowStats::default()
+            },
+        );
+    }
+
+    let rows = statement
+        .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?.max(0) as u64,
+                row.get::<_, i64>(3)?.max(0) as u64,
+                row.get::<_, i64>(4)?.max(0) as u64,
+                row.get::<_, i64>(5)?.max(0) as u64,
+                row.get::<_, f64>(6).unwrap_or(0.0),
+            ))
+        })
+        .map_err(|e| format!("查询 API 服务账号窗口用量失败: {}", e))?;
+
+    for row in rows {
+        let (row_account_id, timestamp, input, output, total, cached, cost) =
+            row.map_err(|e| format!("解析 API 服务账号窗口用量失败: {}", e))?;
+        for spec in &specs {
+            if !account_window_stat_identity_matches(&row_account_id, &spec.account_id)
+                || timestamp < spec.start_at
+                || timestamp > spec.end_at
+            {
+                continue;
+            }
+            if let Some(entry) = totals.get_mut(&(spec.account_id.clone(), spec.window_key.clone()))
+            {
+                entry.request_count = entry.request_count.saturating_add(1);
+                entry.input_tokens = entry.input_tokens.saturating_add(input);
+                entry.output_tokens = entry.output_tokens.saturating_add(output);
+                entry.total_tokens = entry.total_tokens.saturating_add(total);
+                entry.cached_tokens = entry.cached_tokens.saturating_add(cached);
+                if cost.is_finite() && cost > 0.0 {
+                    entry.estimated_cost_usd += cost;
+                }
+            }
+        }
+    }
+
+    Ok(specs
+        .into_iter()
+        .filter_map(|spec| totals.remove(&(spec.account_id, spec.window_key)))
+        .collect())
+}
+
 fn apply_usage_event_to_stats(
     stats: &mut CodexLocalAccessStats,
     event: &CodexLocalAccessUsageEvent,
@@ -8497,6 +9285,7 @@ fn apply_usage_event_to_stats(
         total_tokens: event.total_tokens,
         cached_tokens: event.cached_tokens,
         reasoning_tokens: event.reasoning_tokens,
+        token_breakdown: event.token_breakdown.clone(),
     };
     apply_usage_stats(
         &mut stats.totals,
@@ -8590,6 +9379,7 @@ fn append_usage_event(
     gateway_mode: Option<CodexLocalAccessGatewayMode>,
     request_kind: CodexLocalAccessRequestKind,
     service_tier: Option<&str>,
+    reasoning_effort: Option<&str>,
     success: bool,
     http_status: Option<u16>,
     error_category: Option<&str>,
@@ -8615,6 +9405,9 @@ fn append_usage_event(
         service_tier: service_tier
             .and_then(normalize_proxy_service_tier)
             .map(str::to_string),
+        reasoning_effort: reasoning_effort
+            .and_then(normalize_recorded_reasoning_effort)
+            .map(str::to_string),
         success,
         http_status,
         error_category: error_category.unwrap_or_default().trim().to_string(),
@@ -8625,6 +9418,7 @@ fn append_usage_event(
         total_tokens: usage.total_tokens,
         cached_tokens: usage.cached_tokens,
         reasoning_tokens: usage.reasoning_tokens,
+        token_breakdown: usage.token_breakdown.clone(),
         estimated_cost_usd,
         model_pricing_version: model_pricing_version.max(DEFAULT_MODEL_PRICING_VERSION),
         input_usd_per_million: pricing
@@ -8649,6 +9443,7 @@ fn apply_usage_event_to_window(
         total_tokens: event.total_tokens,
         cached_tokens: event.cached_tokens,
         reasoning_tokens: event.reasoning_tokens,
+        token_breakdown: event.token_breakdown.clone(),
     };
     apply_usage_stats(
         &mut window.totals,
@@ -9262,8 +10057,7 @@ fn remove_codex_local_access_config(config_text: &str) -> Result<String, String>
     if doc
         .get("model_catalog_json")
         .and_then(|item| item.as_str())
-        .map(str::trim)
-        == Some(CODEX_LOCAL_ACCESS_MODEL_CATALOG_FILE)
+        .is_some_and(is_cockpit_managed_model_catalog_name)
     {
         let _ = doc.remove("model_catalog_json");
     }
@@ -9368,8 +10162,7 @@ fn restore_config_toml_from_takeover_backup(
         .as_ref()
         .and_then(|doc| doc.get("model_catalog_json"))
         .and_then(|item| item.as_str())
-        .map(str::trim)
-        == Some(CODEX_LOCAL_ACCESS_MODEL_CATALOG_FILE)
+        .is_some_and(is_cockpit_managed_model_catalog_name)
     {
         if let Some(doc) = backup_doc.as_mut() {
             let _ = doc.remove("model_catalog_json");
@@ -9384,8 +10177,7 @@ fn restore_config_toml_from_takeover_backup(
     let current_uses_local_catalog = current_doc
         .get("model_catalog_json")
         .and_then(|item| item.as_str())
-        .map(str::trim)
-        == Some(CODEX_LOCAL_ACCESS_MODEL_CATALOG_FILE);
+        .is_some_and(is_cockpit_managed_model_catalog_name);
     if current_selected_local_access {
         let cleaned = remove_codex_local_access_config(
             &crate::modules::codex_config_format::codex_config_doc_to_string(&mut current_doc),
@@ -9886,6 +10678,15 @@ fn stable_sidecar_manifest_for_fingerprint(manifest_content: &str) -> String {
             }
         }
     }
+    if let Some(api_keys) = manifest.get_mut("apiKeys").and_then(Value::as_array_mut) {
+        for api_key in api_keys {
+            if let Some(api_key) = api_key.as_object_mut() {
+                // Usage is initialized when the process starts and then maintained in memory.
+                // It must not restart active streams when unrelated gateway state is refreshed.
+                api_key.remove("tokenUsed");
+            }
+        }
+    }
     serde_json::to_string(&manifest).unwrap_or_else(|_| manifest_content.to_string())
 }
 
@@ -9925,6 +10726,8 @@ struct SidecarUsageDetails {
     cached_tokens: i64,
     #[serde(default)]
     total_tokens: i64,
+    #[serde(default)]
+    token_breakdown: Option<CodexTokenBreakdown>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -9934,6 +10737,8 @@ struct SidecarUsageEvent {
     request_id: String,
     #[serde(default)]
     model: String,
+    #[serde(default)]
+    alias: String,
     #[serde(default)]
     account_id: String,
     #[serde(default)]
@@ -9949,6 +10754,9 @@ struct SidecarUsageEvent {
     #[serde(default)]
     #[serde(alias = "service_tier")]
     service_tier: Option<String>,
+    #[serde(default)]
+    #[serde(alias = "reasoning_effort")]
+    reasoning_effort: Option<String>,
     #[serde(default)]
     success: bool,
     #[serde(default)]
@@ -10093,6 +10901,17 @@ fn sidecar_binary_path() -> Result<PathBuf, String> {
                     .join(", ")
             )
         })
+}
+
+fn sanitize_sidecar_command_env(command: &mut TokioCommand) {
+    #[cfg(target_os = "macos")]
+    {
+        // 避免把 Cockpit 的应用身份和 XPC 上下文传给 sidecar，导致局域网访问异常。
+        command.env_remove("__CFBundleIdentifier");
+        command.env_remove("XPC_SERVICE_NAME");
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = command;
 }
 
 fn sidecar_auth_file_name(account_id: &str) -> String {
@@ -10272,7 +11091,22 @@ fn sidecar_model_alias_values(collection: &CodexLocalAccessCollection) -> Vec<Va
         .collect()
 }
 
-fn sidecar_codex_key_model_values(collection: &CodexLocalAccessCollection) -> Vec<Value> {
+fn sidecar_codex_key_model_values(
+    account: &CodexAccount,
+    collection: &CodexLocalAccessCollection,
+) -> Vec<Value> {
+    if !account.api_model_mappings.is_empty() {
+        return account
+            .api_model_mappings
+            .iter()
+            .map(|mapping| {
+                json!({
+                    "name": mapping.upstream_model.clone(),
+                    "alias": mapping.client_model.clone(),
+                })
+            })
+            .collect();
+    }
     collection
         .model_aliases
         .iter()
@@ -10282,6 +11116,21 @@ fn sidecar_codex_key_model_values(collection: &CodexLocalAccessCollection) -> Ve
                 "alias": alias.alias.clone(),
             })
         })
+        .collect()
+}
+
+fn account_api_model_mapping_ids(account: &CodexAccount) -> HashSet<String> {
+    account
+        .api_model_mappings
+        .iter()
+        .flat_map(|mapping| {
+            [
+                mapping.client_model.as_str(),
+                mapping.upstream_model.as_str(),
+            ]
+        })
+        .map(|model| model.trim().to_ascii_lowercase())
+        .filter(|model| !model.is_empty())
         .collect()
 }
 
@@ -10310,6 +11159,8 @@ fn sidecar_api_key_manifest_values(collection: &CodexLocalAccessCollection) -> V
             "responsesWebsockets": collection.responses_websockets_enabled,
             "allowedModels": [],
             "excludedModels": [],
+            "tokenLimit": null,
+            "tokenUsed": 0,
         }));
     }
     for item in &collection.api_keys {
@@ -10332,10 +11183,47 @@ fn sidecar_api_key_manifest_values(collection: &CodexLocalAccessCollection) -> V
             "modelPrefix": item.model_prefix.clone(),
             "allowedModels": item.allowed_models.clone(),
             "excludedModels": item.excluded_models.clone(),
+            "tokenLimit": item.token_limit,
+            "tokenUsed": item.token_used,
             "enabled": item.enabled,
         }));
     }
     values
+}
+
+fn api_key_token_limit_exceeded(api_key: &ResolvedLocalApiKey) -> Option<(u64, u64)> {
+    api_key
+        .token_limit
+        .filter(|limit| *limit > 0 && api_key.token_used >= *limit)
+        .map(|limit| (api_key.token_used, limit))
+}
+
+fn add_api_key_token_usage(
+    collection: &mut CodexLocalAccessCollection,
+    api_key_id: &str,
+    total_tokens: u64,
+) -> bool {
+    let api_key_id = api_key_id.trim();
+    if api_key_id.is_empty() || api_key_id == "legacy" || total_tokens == 0 {
+        return false;
+    }
+    let Some(api_key) = collection
+        .api_keys
+        .iter_mut()
+        .find(|item| item.id == api_key_id)
+    else {
+        return false;
+    };
+    api_key.token_used = api_key.token_used.saturating_add(total_tokens);
+    true
+}
+
+fn effective_usage_total_tokens(usage: &UsageCapture) -> u64 {
+    if usage.total_tokens > 0 {
+        usage.total_tokens
+    } else {
+        usage.input_tokens.saturating_add(usage.output_tokens)
+    }
 }
 
 fn sidecar_api_key_priority_state_values(collection: &CodexLocalAccessCollection) -> Value {
@@ -10457,6 +11345,171 @@ fn effective_sidecar_account_ids(collection: &CodexLocalAccessCollection) -> Vec
         }
     }
     account_ids
+}
+
+/// 池内某一类额度窗口的汇总（按真实窗口时长归类，避免把周窗误标成 5h）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ApiServicePoolWindowSum {
+    /// 稳定 key：如 "5h" / "weekly" / "2d"
+    pub key: String,
+    /// 展示用英文标签，上层再做本地化（Weekly → 周）。
+    pub label: String,
+    pub percentage: i32,
+    pub window_minutes: i64,
+}
+
+/// 菜单栏 / 托盘菜单：API 服务账号池额度摘要。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ApiServiceMenuBarQuota {
+    /// 各窗口合计中的较小值；用于菜单栏单数字展示与配色。
+    pub remaining_percent: Option<i32>,
+    /// 按窗口时长归类后的汇总行（与悬浮卡 / API 服务页一致）。
+    pub windows: Vec<ApiServicePoolWindowSum>,
+    /// 池内 OAuth 账号数量（参与汇总的账号）。
+    pub account_count: usize,
+}
+
+fn api_service_window_bucket(window_minutes: Option<i64>, fallback: &str) -> (String, String, i64) {
+    const HOUR_MINUTES: i64 = 60;
+    const DAY_MINUTES: i64 = 24 * HOUR_MINUTES;
+    const WEEK_MINUTES: i64 = 7 * DAY_MINUTES;
+
+    let minutes = window_minutes
+        .filter(|value| *value > 0)
+        .unwrap_or_else(|| {
+            if fallback.eq_ignore_ascii_case("weekly") {
+                WEEK_MINUTES
+            } else {
+                5 * HOUR_MINUTES
+            }
+        });
+
+    let (key, label) = if minutes >= WEEK_MINUTES - 1 {
+        let weeks = (minutes + WEEK_MINUTES - 1) / WEEK_MINUTES;
+        if weeks <= 1 {
+            ("weekly".to_string(), "Weekly".to_string())
+        } else {
+            (format!("{weeks}week"), format!("{weeks} Week"))
+        }
+    } else if minutes >= DAY_MINUTES - 1 {
+        let days = (minutes + DAY_MINUTES - 1) / DAY_MINUTES;
+        (format!("{days}d"), format!("{days}d"))
+    } else if minutes >= HOUR_MINUTES {
+        let hours = (minutes + HOUR_MINUTES - 1) / HOUR_MINUTES;
+        (format!("{hours}h"), format!("{hours}h"))
+    } else {
+        (format!("{minutes}m"), format!("{minutes}m"))
+    };
+
+    (key, label, minutes)
+}
+
+fn add_api_service_window_sum(
+    windows: &mut Vec<ApiServicePoolWindowSum>,
+    window_minutes: Option<i64>,
+    fallback: &str,
+    percentage: i32,
+) {
+    let (key, label, minutes) = api_service_window_bucket(window_minutes, fallback);
+    let value = percentage.clamp(0, 100);
+    if let Some(existing) = windows.iter_mut().find(|item| item.key == key) {
+        existing.percentage = existing.percentage.saturating_add(value);
+        existing.window_minutes = existing.window_minutes.min(minutes);
+        return;
+    }
+    windows.push(ApiServicePoolWindowSum {
+        key,
+        label,
+        percentage: value,
+        window_minutes: minutes,
+    });
+}
+
+/// 读取本地 API 服务集合，按真实窗口时长汇总池内 OAuth 账号剩余百分比。
+pub(crate) fn menu_bar_api_service_quota() -> ApiServiceMenuBarQuota {
+    let Ok(Some(collection)) = load_collection_from_disk() else {
+        return ApiServiceMenuBarQuota {
+            remaining_percent: None,
+            windows: Vec::new(),
+            account_count: 0,
+        };
+    };
+
+    let mut windows: Vec<ApiServicePoolWindowSum> = Vec::new();
+    let mut account_count = 0usize;
+
+    for account_id in effective_sidecar_account_ids(&collection) {
+        let Some(account) = codex_account::load_account(&account_id) else {
+            continue;
+        };
+        // 池汇总仅计 OAuth 类窗口额度；API Key 账号走单独额度模型。
+        if account.is_api_key_auth() {
+            continue;
+        }
+        account_count += 1;
+        let Some(quota) = account.quota.as_ref() else {
+            continue;
+        };
+        let has_presence_flags =
+            quota.hourly_window_present.is_some() || quota.weekly_window_present.is_some();
+        // 与前端 getCodexQuotaWindows 一致：按 present 决定是否纳入，标签看 window_minutes。
+        if !has_presence_flags || quota.hourly_window_present == Some(true) {
+            add_api_service_window_sum(
+                &mut windows,
+                quota.hourly_window_minutes,
+                "5h",
+                quota.hourly_percentage,
+            );
+        }
+        if !has_presence_flags || quota.weekly_window_present == Some(true) {
+            add_api_service_window_sum(
+                &mut windows,
+                quota.weekly_window_minutes,
+                "Weekly",
+                quota.weekly_percentage,
+            );
+        }
+    }
+
+    windows.sort_by(|left, right| {
+        left.window_minutes
+            .cmp(&right.window_minutes)
+            .then_with(|| left.label.cmp(&right.label))
+    });
+
+    let remaining_percent = windows.iter().map(|item| item.percentage).min();
+
+    ApiServiceMenuBarQuota {
+        remaining_percent,
+        windows,
+        account_count,
+    }
+}
+
+/// 池内可刷新额度的 OAuth 账号 ID（用于托盘菜单刷新 API 服务额度）。
+pub(crate) fn api_service_refreshable_account_ids() -> Vec<String> {
+    let Ok(Some(collection)) = load_collection_from_disk() else {
+        return Vec::new();
+    };
+    effective_sidecar_account_ids(&collection)
+        .into_iter()
+        .filter(|account_id| {
+            codex_account::load_account(account_id)
+                .map(|account| {
+                    !account.is_api_key_auth()
+                        && crate::modules::codex_quota::supports_quota_refresh(&account)
+                })
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+/// 是否存在 API 服务集合（有账号即可在托盘中展示 API 服务卡片）。
+pub(crate) fn api_service_collection_has_accounts() -> bool {
+    let Ok(Some(collection)) = load_collection_from_disk() else {
+        return false;
+    };
+    !effective_sidecar_account_ids(&collection).is_empty()
 }
 
 fn remove_account_refs_from_collection(
@@ -10622,8 +11675,7 @@ fn sidecar_auth_json_for_account_with_metered_feature_patterns(
         .account_id
         .as_deref()
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(account.id.as_str());
+        .filter(|value| !value.is_empty());
     let excluded_models =
         sidecar_excluded_models_for_account(account, collection, metered_feature_patterns);
     if let Some(identity) = account.agent_identity.as_ref() {
@@ -10652,15 +11704,28 @@ fn sidecar_auth_json_for_account_with_metered_feature_patterns(
         "type": "codex",
         "id_token": account.tokens.id_token.clone(),
         "access_token": account.tokens.access_token.clone(),
-        "refresh_token": account.tokens.refresh_token.clone().unwrap_or_default(),
-        "account_id": account_id,
+        // sidecar 只消费 Token Authority 下发的 bearer token，禁止自行轮换 RT。
+        // 否则它会与官方 ChatGPT/Codex app-server 竞争一次性 refresh_token。
+        "refresh_token": "",
+        "refresh_owner": "cockpit_token_authority",
         "last_refresh": sidecar_account_last_refresh(account),
         "email": account.email.clone(),
         "plan_type": account.plan_type.clone(),
         "excluded_models": excluded_models,
         "disable_cooling": collection.disable_cooling,
         "websockets": collection.responses_websockets_enabled,
+        "codex_cli_only": account.codex_cli_only,
+        "codex_cli_only_allow_app_server": account.codex_cli_only_allow_app_server,
+        "codex_cli_only_allow_app_server_clients": config::get_user_config()
+            .codex_cli_only_allow_app_server_clients,
     });
+    if account_uses_codex_fingerprint_convergence(account) {
+        value["codex_fingerprint_mode"] =
+            json!(crate::modules::codex_account::resolved_codex_fingerprint_mode(account));
+    }
+    if let Some(account_id) = account_id {
+        value["account_id"] = json!(account_id);
+    }
     if account_is_access_token_only(account) {
         value["auth_mode"] = json!("personal_access_token");
         value["openai_auth_mode"] = json!("personal_access_token");
@@ -10805,6 +11870,31 @@ fn sync_sidecar_auth_file_for_account_with_task_source(
 
 pub fn sync_sidecar_auth_file_for_account(account: &CodexAccount) -> Result<(), String> {
     sync_sidecar_auth_file_for_account_with_task_source(account, false)
+}
+
+/// 通用设置中的 Codex 客户端策略变更后，后台刷新正在使用的 OAuth auth 文件。
+/// 账号列表与文件写入不阻塞设置页保存；sidecar 文件观察器会随后加载新元数据。
+pub fn schedule_codex_client_policy_sync() {
+    if CODEX_CLIENT_POLICY_SYNC_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    std::thread::spawn(|| {
+        for account in crate::modules::codex_account::list_accounts() {
+            if account.is_api_key_auth() || account.is_agent_identity_auth() {
+                continue;
+            }
+            if let Err(error) = sync_sidecar_auth_file_for_account(&account) {
+                logger::log_codex_api_warn(&format!(
+                    "[CodexLocalAccess] 后台刷新 Codex 客户端策略失败: account_id={}, error={}",
+                    account.id, error
+                ));
+            }
+        }
+        CODEX_CLIENT_POLICY_SYNC_RUNNING.store(false, Ordering::Release);
+    });
 }
 
 pub fn sync_sidecar_auth_file_for_account_with_current_task(
@@ -10986,6 +12076,9 @@ fn sidecar_account_manifest_value(
     if let Some(quota_reserve) = sidecar_quota_reserve_manifest_value(collection, account) {
         value["quotaReserve"] = quota_reserve;
     }
+    if !account.api_model_context_windows.is_empty() {
+        value["modelContextWindows"] = json!(account.api_model_context_windows);
+    }
     value
 }
 
@@ -11026,14 +12119,12 @@ fn is_local_access_gateway_base_url(raw: &str, collection: &CodexLocalAccessColl
 }
 
 /// True when `raw` must not be used as a sidecar upstream Base URL.
-/// Rejects the local gateway URL and any loopback host (polluted account sync).
+///
+/// Only rejects the current Cockpit API Service client/gateway URL (same host/port
+/// self-reference). Loopback URLs on a **different** port are allowed so users can
+/// point API Key providers at a separate local OpenAI-compatible process.
 fn is_unsafe_sidecar_upstream_base_url(raw: &str, collection: &CodexLocalAccessCollection) -> bool {
-    if is_local_access_gateway_base_url(raw, collection) {
-        return true;
-    }
-    parse_http_url_host_port(raw)
-        .map(|(host, _)| is_loopback_http_host(&host))
-        .unwrap_or(false)
+    is_local_access_gateway_base_url(raw, collection)
 }
 
 fn normalize_upstream_base_url_string(raw: &str) -> Option<String> {
@@ -11201,13 +12292,17 @@ fn sidecar_codex_key_config_value_with_metered_feature_patterns(
     };
     let excluded_models =
         sidecar_excluded_models_for_account(account, collection, metered_feature_patterns);
+    // Map account/provider supportsWebsockets → cliproxy codex-api-key.websockets so the
+    // second hop (Cockpit → OpenAI-compatible upstream such as Sub2API) can stay on
+    // Responses WebSocket when the client already connected with WebSocket.
     let mut value = json!({
         "api-key": api_key,
         "base-url": base_url,
         "proxy-url": proxy_url,
-        "models": sidecar_codex_key_model_values(collection),
+        "models": sidecar_codex_key_model_values(account, collection),
         "excluded-models": excluded_models,
         "disable-cooling": collection.disable_cooling,
+        "websockets": account.api_supports_websockets,
     });
     if proxy_url.is_none() {
         if let Some(obj) = value.as_object_mut() {
@@ -11243,7 +12338,11 @@ fn gateway_mode_label(mode: CodexLocalAccessGatewayMode) -> &'static str {
 }
 
 fn collection_gateway_mode(collection: &CodexLocalAccessCollection) -> CodexLocalAccessGatewayMode {
-    collection.gateway_mode
+    match collection.gateway_mode {
+        CodexLocalAccessGatewayMode::Legacy | CodexLocalAccessGatewayMode::Sidecar => {
+            CodexLocalAccessGatewayMode::Sidecar
+        }
+    }
 }
 
 fn log_gateway_mode_info(mode: CodexLocalAccessGatewayMode, message: impl AsRef<str>) {
@@ -11482,9 +12581,9 @@ async fn start_legacy_gateway_locked(
 fn sidecar_local_account_usable_for_start(account: &CodexAccount) -> bool {
     account.is_api_key_auth()
         || account.is_agent_identity_auth()
-        || (!account.requires_reauth
-            && (codex_account::account_has_refresh_token(account)
-                || !codex_oauth::is_token_expired(&account.tokens.access_token)))
+        || (!account.is_web_session_auth()
+            && (!codex_oauth::is_token_expired(&account.tokens.access_token)
+                || (!account.requires_reauth && codex_account::account_has_refresh_token(account))))
 }
 
 fn load_sidecar_account_for_start(account_id: &str) -> Option<CodexAccount> {
@@ -11607,10 +12706,20 @@ fn prepare_sidecar_launch_config_in_dir_sync(
                 codex_keys.push(config_value);
                 manifest_accounts.push(sidecar_account_manifest_value(&account, None, collection));
             } else {
-                logger::log_codex_api_warn(&format!(
-                    "[CodexLocalAccess][sidecar] 跳过缺少上游 API Key 的 API Key 账号: account_id={}",
-                    account.id
-                ));
+                // Base-URL rejection is already logged inside resolve/config builders.
+                // Only emit the missing-key message when the key itself is empty.
+                let missing_key = account
+                    .openai_api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .is_none();
+                if missing_key {
+                    logger::log_codex_api_warn(&format!(
+                        "[CodexLocalAccess][sidecar] 跳过缺少上游 API Key 的 API Key 账号: account_id={}",
+                        account.id
+                    ));
+                }
             }
             continue;
         }
@@ -11654,6 +12763,7 @@ fn prepare_sidecar_launch_config_in_dir_sync(
             "priority": rule.priority,
             "weight": rule.weight,
             "isBackup": rule.is_backup,
+            "isPreferred": rule.is_preferred,
         })).collect::<Vec<_>>(),
         "accountModelRules": collection.account_model_rules.iter().map(|rule| json!({
             "accountId": rule.account_id.clone(),
@@ -11699,6 +12809,10 @@ fn prepare_sidecar_launch_config_in_dir_sync(
     config.insert("request-log".to_string(), json!(false));
     config.insert("logging-to-file".to_string(), json!(false));
     config.insert("commercial-mode".to_string(), json!(true));
+    config.insert(
+        "codex".to_string(),
+        json!({ "optimize-multi-agent-v2": true }),
+    );
     config.insert("ws-auth".to_string(), json!(true));
     config.insert("disable-auth-auto-refresh".to_string(), json!(true));
     // 不写 disable-image-generation：默认允许生图（绑定 OAuth 与改前一致；纯 API Key 也靠正常注入/上游能力）。
@@ -11815,6 +12929,7 @@ fn sidecar_usage_capture(details: &SidecarUsageDetails) -> Option<UsageCapture> 
         total_tokens: usage_i64_to_u64(details.total_tokens),
         cached_tokens: usage_i64_to_u64(details.cached_tokens),
         reasoning_tokens: usage_i64_to_u64(details.reasoning_tokens),
+        token_breakdown: details.token_breakdown.clone(),
     };
     if usage.input_tokens == 0
         && usage.output_tokens == 0
@@ -11834,20 +12949,142 @@ fn non_empty_sidecar_string(value: &str) -> Option<String> {
 
 fn sidecar_usage_event_is_client_canceled(event: &SidecarUsageEvent) -> bool {
     if event.error_category.as_deref() == Some("client_canceled") {
-        return true;
+        let message = event.error_message.as_deref().unwrap_or_default();
+        let is_upstream_context_cancel = matches!(event.status, Some(408 | 500..=599))
+            && message.to_ascii_lowercase().contains("context canceled")
+            && !is_client_disconnect_error_message(message);
+        return !is_upstream_context_cancel;
     }
     event
         .error_message
         .as_deref()
         .map(str::to_ascii_lowercase)
         .map(|message| {
-            message.contains("context canceled")
+            (message.contains("context canceled") && !matches!(event.status, Some(408 | 500..=599)))
                 || message.contains("client canceled")
                 || message.contains("client disconnected")
                 || message.contains("client closed")
                 || is_client_disconnect_error_message(&message)
         })
         .unwrap_or(false)
+}
+
+fn sidecar_usage_event_should_auto_restart(event: &SidecarUsageEvent) -> bool {
+    if event.success {
+        return false;
+    }
+
+    let category = event
+        .error_category
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let message = event
+        .error_message
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    // A caller can cancel its own request while the Sidecar is healthy. Do not
+    // restart for those downstream disconnects, even when the transport reports
+    // a generic gateway status.
+    if category.contains("client_disconnect")
+        || category.contains("downstream_client")
+        || message.contains("client canceled")
+        || message.contains("client disconnected")
+        || message.contains("client closed")
+        || message.contains("client gone")
+        || is_client_disconnect_error_message(&message)
+    {
+        return false;
+    }
+
+    let timeout_category = matches!(
+        category.as_str(),
+        "gateway_context_canceled"
+            | "upstream_timeout"
+            | "upstream_first_byte_timeout"
+            | "upstream_stream_timeout"
+            | "stream_idle"
+            | "stream_idle_timeout"
+    );
+    let timeout_message = message.contains("context canceled")
+        || message.contains("upstream timed out")
+        || message.contains("stream_idle")
+        || message.contains("stream idle")
+        || message.contains("stream timeout")
+        || message.contains("流式响应超时");
+    let timeout_status = matches!(event.status, Some(408 | 504));
+
+    timeout_category || timeout_message || timeout_status
+}
+
+fn sidecar_auto_restart_control() -> &'static Mutex<SidecarAutoRestartControl> {
+    SIDECAR_AUTO_RESTART_CONTROL.get_or_init(|| Mutex::new(SidecarAutoRestartControl::default()))
+}
+
+fn schedule_sidecar_auto_restart(event: &SidecarUsageEvent) {
+    if !sidecar_usage_event_should_auto_restart(event) {
+        return;
+    }
+
+    let now = Instant::now();
+    let should_start = {
+        let Ok(mut control) = sidecar_auto_restart_control().lock() else {
+            logger::log_codex_api_warn(
+                "[CodexLocalAccess] 自动重启控制锁不可用，跳过本次 Sidecar 兜底重启",
+            );
+            return;
+        };
+        if control.in_flight {
+            false
+        } else {
+            if control.window_started_at.is_none_or(|started_at| {
+                now.duration_since(started_at) >= SIDECAR_AUTO_RESTART_WINDOW
+            }) {
+                control.window_started_at = Some(now);
+                control.attempts = 0;
+            }
+            let interval_elapsed = control.last_started_at.is_none_or(|started_at| {
+                now.duration_since(started_at) >= SIDECAR_AUTO_RESTART_MIN_INTERVAL
+            });
+            if !interval_elapsed || control.attempts >= SIDECAR_AUTO_RESTART_MAX_ATTEMPTS {
+                false
+            } else {
+                control.in_flight = true;
+                control.last_started_at = Some(now);
+                control.attempts = control.attempts.saturating_add(1);
+                true
+            }
+        }
+    };
+
+    if !should_start {
+        return;
+    }
+
+    let request_id = event.request_id.clone();
+    let status = event.status;
+    let category = event.error_category.clone().unwrap_or_default();
+    tauri::async_runtime::spawn(async move {
+        logger::log_codex_api_warn(&format!(
+            "[CodexLocalAccess] 检测到 Sidecar 上游超时，自动重启 Sidecar: request_id={}, status={:?}, category={}",
+            request_id, status, category
+        ));
+        match restart_local_access_sidecar().await {
+            Ok(_) => logger::log_codex_api_info(
+                "[CodexLocalAccess] Sidecar 超时兜底重启完成，账号池和 API Key 配置保持不变",
+            ),
+            Err(error) => logger::log_codex_api_warn(&format!(
+                "[CodexLocalAccess] Sidecar 超时兜底重启失败: {}",
+                error
+            )),
+        }
+        if let Ok(mut control) = sidecar_auto_restart_control().lock() {
+            control.in_flight = false;
+        }
+    });
 }
 
 fn normalized_sidecar_error_category(event: &SidecarUsageEvent) -> Option<String> {
@@ -12047,7 +13284,7 @@ pub async fn recover_local_access_accounts(
 
     let client = build_localhost_http_client(Duration::from_secs(10), "账号调度恢复")?;
     let url = format!(
-        "http://{}:{}/v1/cockpit/auth/reset",
+        "http://{}:{}/v1/cockpit/accounts/reset-scheduler",
         CODEX_LOCAL_ACCESS_DEFAULT_CLIENT_URL_HOST, port
     );
     let response = client
@@ -12076,7 +13313,7 @@ pub async fn recover_local_access_accounts(
         .filter(|account_id| !account_id.is_empty())
         .collect::<Vec<_>>();
     if reset_account_ids.is_empty() {
-        return Err("Sidecar 未恢复任何账号调度状态".to_string());
+        return Err("Sidecar 未确认任何账号调度状态".to_string());
     }
 
     let mut runtime = gateway_runtime().lock().await;
@@ -12146,6 +13383,29 @@ async fn update_sidecar_account_health_from_values(
     }
 }
 
+fn resolve_recorded_usage_model_id(
+    account_id: Option<&str>,
+    reported_model: &str,
+) -> Option<String> {
+    let reported = reported_model.trim();
+    if reported.is_empty() {
+        return None;
+    }
+    let Some(account_id) = account_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Some(reported.to_string());
+    };
+    let Some(account) = codex_account::load_account(account_id) else {
+        return Some(reported.to_string());
+    };
+    let resolved =
+        crate::modules::codex_account::resolve_account_upstream_model(&account, reported);
+    if resolved.is_empty() {
+        Some(reported.to_string())
+    } else {
+        Some(resolved)
+    }
+}
+
 async fn record_sidecar_usage_event(event: SidecarUsageEvent) {
     update_sidecar_account_health(&event).await;
     let account_id = non_empty_sidecar_string(&event.account_id);
@@ -12153,7 +13413,10 @@ async fn record_sidecar_usage_event(event: SidecarUsageEvent) {
     let api_key_id = non_empty_sidecar_string(&event.api_key_id);
     let api_key_label = non_empty_sidecar_string(&event.api_key_label);
     let client_instance_id = non_empty_sidecar_string(&event.client_instance_id);
-    let model = non_empty_sidecar_string(&event.model);
+    let reported_model = non_empty_sidecar_string(&event.model)
+        .or_else(|| non_empty_sidecar_string(&event.alias))
+        .unwrap_or_default();
+    let model = resolve_recorded_usage_model_id(account_id.as_deref(), &reported_model);
     let request_id = non_empty_sidecar_string(&event.request_id);
     let error_category = normalized_sidecar_error_category(&event);
     if let Err(error) = record_request_stats_with_meta(
@@ -12173,6 +13436,7 @@ async fn record_sidecar_usage_event(event: SidecarUsageEvent) {
             http_status: event.status,
             error_message: event.error_message.as_deref(),
             service_tier: event.service_tier.as_deref(),
+            reasoning_effort: event.reasoning_effort.as_deref(),
         },
     )
     .await
@@ -12182,6 +13446,7 @@ async fn record_sidecar_usage_event(event: SidecarUsageEvent) {
             error
         ));
     }
+    schedule_sidecar_auto_restart(&event);
 }
 
 type SharedSidecarStartupDiagnostics = Arc<Mutex<SidecarStartupDiagnostics>>;
@@ -12648,7 +13913,7 @@ fn build_runtime_account(
     );
     runtime_account.account_name = Some("API Service".to_string());
     runtime_account.bound_oauth_account_id = bound_oauth_account_id;
-    runtime_account.api_model_catalog = supported_codex_model_ids();
+    runtime_account.api_model_catalog = api_service_supported_codex_model_ids();
     runtime_account.api_wire_api = Some("responses".to_string());
     runtime_account.api_supports_websockets = supports_websockets;
     runtime_account
@@ -12670,9 +13935,20 @@ fn profile_api_key_supports_websockets(
 fn write_local_access_profile_model_catalog(
     profile_dir: &Path,
     supports_websockets: bool,
+    experimental_model_catalog_enabled: bool,
 ) -> Result<(), String> {
-    let mut client_models =
-        codex_protocol::build_codex_client_models_response(&supported_codex_model_ids());
+    let experimental_models = experimental_model_catalog_enabled
+        .then(|| codex_account::read_experimental_model_definitions(profile_dir))
+        .unwrap_or_default();
+    let mut client_models = if experimental_model_catalog_enabled {
+        let definitions = experimental_models
+            .iter()
+            .map(|model| (model.model_id.clone(), model.display_name.clone()))
+            .collect::<Vec<_>>();
+        codex_protocol::build_codex_client_models_response_with_model_definitions(&definitions)
+    } else {
+        codex_protocol::build_codex_client_models_response(&supported_codex_model_ids())
+    };
     if let Some(models) = client_models
         .get_mut("models")
         .and_then(Value::as_array_mut)
@@ -12690,11 +13966,11 @@ fn write_local_access_profile_model_catalog(
     });
     let content = serde_json::to_string_pretty(&catalog)
         .map_err(|e| format!("生成 Codex API 服务模型目录失败: {}", e))?;
-    write_string_atomic(
-        &profile_dir.join(CODEX_LOCAL_ACCESS_MODEL_CATALOG_FILE),
-        &content,
-    )
-    .map_err(|e| format!("写入 Codex API 服务模型目录失败: {}", e))?;
+    let catalog_file = CODEX_MANAGED_MODEL_CATALOG_FILE;
+    let content = codex_account::decorate_managed_model_catalog_for_profile(profile_dir, &content)?;
+    write_string_atomic(&profile_dir.join(catalog_file), &content)
+        .map_err(|e| format!("写入 Codex API 服务模型目录失败: {}", e))?;
+    codex_account::cleanup_legacy_managed_model_catalogs(profile_dir);
     invalidate_codex_model_cache(profile_dir)?;
 
     let config_path = profile_config_path(profile_dir);
@@ -12705,12 +13981,12 @@ fn write_local_access_profile_model_catalog(
         crate::modules::codex_config_format::read_codex_config_doc_from_str(&existing)
             .map_err(|e| format!("解析 Codex config.toml 失败: {}", e))?
     };
-    doc["model_catalog_json"] = value(CODEX_LOCAL_ACCESS_MODEL_CATALOG_FILE);
+    doc["model_catalog_json"] = value(catalog_file);
     let content = crate::modules::codex_config_format::codex_config_doc_to_string(&mut doc);
     crate::modules::codex_config_format::write_codex_config_toml_atomic(&config_path, &content)
 }
 
-fn invalidate_codex_model_cache(profile_dir: &Path) -> Result<(), String> {
+pub(crate) fn invalidate_codex_model_cache(profile_dir: &Path) -> Result<(), String> {
     let cache_path = profile_dir.join(CODEX_MODEL_CACHE_FILE);
     match std::fs::remove_file(&cache_path) {
         Ok(()) => Ok(()),
@@ -12724,6 +14000,9 @@ async fn write_local_access_profile_takeover(
     collection: &CodexLocalAccessCollection,
     api_key: Option<&str>,
 ) -> Result<(), String> {
+    let experimental_model_catalog_enabled =
+        codex_account::read_quick_config_from_config_toml(profile_dir)?
+            .experimental_model_catalog_enabled;
     let bound_oauth_account_id =
         normalize_optional_account_ref(collection.bound_oauth_account_id.as_deref());
     if let Some(bound_id) = bound_oauth_account_id.as_deref() {
@@ -12743,7 +14022,11 @@ async fn write_local_access_profile_takeover(
         supports_websockets,
     );
     codex_account::write_account_bundle_to_dir(profile_dir, &runtime_account)?;
-    write_local_access_profile_model_catalog(profile_dir, supports_websockets)
+    write_local_access_profile_model_catalog(
+        profile_dir,
+        supports_websockets,
+        experimental_model_catalog_enabled,
+    )
 }
 
 fn push_local_access_takeover_dir(
@@ -12869,7 +14152,84 @@ async fn ensure_local_access_profile_takeovers(
     }
 }
 
-async fn ensure_local_access_profile_takeovers_from_runtime() -> Result<(), String> {
+fn profile_model_catalog_websocket_preference_matches(
+    profile_dir: &Path,
+    catalog_file: Option<&str>,
+    expected: bool,
+) -> bool {
+    let catalog_file = catalog_file
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(CODEX_LOCAL_ACCESS_MODEL_CATALOG_FILE);
+    if !is_cockpit_managed_model_catalog_name(catalog_file) {
+        return false;
+    }
+
+    let catalog_path = profile_dir.join(catalog_file);
+    let Ok(content) = std::fs::read_to_string(catalog_path) else {
+        return false;
+    };
+    let Ok(catalog) = serde_json::from_str::<Value>(&content) else {
+        return false;
+    };
+    let Some(models) = catalog.get("models").and_then(Value::as_array) else {
+        return false;
+    };
+
+    !models.is_empty()
+        && models
+            .iter()
+            .all(|model| model.get("prefer_websockets").and_then(Value::as_bool) == Some(expected))
+}
+
+fn local_access_profile_takeover_needs_websocket_sync(
+    profile_dir: &Path,
+    collection: &CodexLocalAccessCollection,
+) -> bool {
+    if !collection.enabled {
+        return false;
+    }
+
+    let attachment = inspect_local_access_profile_attachment(profile_dir, Some(collection));
+    if !attachment.attached {
+        return false;
+    }
+
+    let expected = profile_api_key_supports_websockets(collection, &collection.api_key);
+    let config_doc = read_optional_profile_file(&profile_config_path(profile_dir))
+        .ok()
+        .flatten()
+        .and_then(|content| {
+            crate::modules::codex_config_format::read_codex_config_doc_from_str(&content).ok()
+        });
+    let config_provider = config_doc.as_ref().and_then(|doc| {
+        doc.get("model_providers")
+            .and_then(|item| item.as_table())
+            .and_then(|providers| providers.get(CODEX_LOCAL_ACCESS_RUNTIME_PROVIDER_ID))
+            .and_then(|item| item.as_table())
+    });
+    let config_supports_websockets = config_provider
+        .and_then(|provider| provider.get("supports_websockets"))
+        .and_then(|item| item.as_bool());
+    let catalog_file = config_doc
+        .as_ref()
+        .and_then(|doc| doc.get("model_catalog_json").and_then(|item| item.as_str()));
+
+    config_supports_websockets != Some(expected)
+        || !profile_model_catalog_websocket_preference_matches(profile_dir, catalog_file, expected)
+}
+
+fn local_access_profile_takeovers_need_websocket_sync(
+    collection: &CodexLocalAccessCollection,
+) -> bool {
+    collection.enabled
+        && collect_local_access_profile_takeover_dirs()
+            .iter()
+            .any(|profile_dir| {
+                local_access_profile_takeover_needs_websocket_sync(profile_dir, collection)
+            })
+}
+
+pub(crate) async fn ensure_local_access_profile_takeovers_from_runtime() -> Result<(), String> {
     let collection = {
         let runtime = gateway_runtime().lock().await;
         runtime
@@ -12934,6 +14294,8 @@ fn build_local_access_api_key(label: Option<&str>) -> CodexLocalAccessApiKey {
         model_prefix: None,
         allowed_models: Vec::new(),
         excluded_models: Vec::new(),
+        token_limit: None,
+        token_used: 0,
         enabled: true,
         created_at: now,
         updated_at: now,
@@ -12963,6 +14325,8 @@ fn normalize_collection_api_keys(collection: &mut CodexLocalAccessCollection) ->
             model_prefix: None,
             allowed_models: Vec::new(),
             excluded_models: Vec::new(),
+            token_limit: None,
+            token_used: 0,
             enabled: true,
             created_at: now,
             updated_at: now,
@@ -13059,6 +14423,10 @@ fn normalize_collection_api_keys(collection: &mut CodexLocalAccessCollection) ->
         } else {
             item.excluded_models = original_excluded_models;
         }
+        if item.token_limit == Some(0) {
+            item.token_limit = None;
+            changed = true;
+        }
         normalized.push(item);
     }
 
@@ -13105,6 +14473,8 @@ fn resolve_collection_api_key(
             model_prefix: item.model_prefix.clone(),
             allowed_models: item.allowed_models.clone(),
             excluded_models: item.excluded_models.clone(),
+            token_limit: item.token_limit,
+            token_used: item.token_used,
         })
         .or_else(|| {
             if collection.api_key == normalized {
@@ -13117,6 +14487,8 @@ fn resolve_collection_api_key(
                     model_prefix: None,
                     allowed_models: Vec::new(),
                     excluded_models: Vec::new(),
+                    token_limit: None,
+                    token_used: 0,
                 })
             } else {
                 None
@@ -13696,8 +15068,10 @@ fn extract_body_string_path(value: &Value, path: &[&str]) -> Option<String> {
 
 fn extract_session_affinity_key(request: &ParsedRequest) -> Option<String> {
     for header in [
+        "session-id",
         "session_id",
         "x-session-id",
+        "thread-id",
         "x-client-request-id",
         "x-amp-thread-id",
     ] {
@@ -13784,6 +15158,7 @@ fn resolve_prompt_cache_key(
 ) -> String {
     body_value
         .and_then(extract_prompt_cache_key_from_value)
+        .or_else(|| header_value(headers, "session-id").map(str::to_string))
         .or_else(|| header_value(headers, "session_id").map(str::to_string))
         .unwrap_or_else(|| stable_prompt_cache_key(api_key))
 }
@@ -13886,6 +15261,9 @@ fn apply_codex_client_metadata(
         .insert("x-client-request-id".to_string(), session_id.to_string());
     request
         .headers
+        .insert("thread-id".to_string(), session_id.to_string());
+    request
+        .headers
         .insert("x-codex-window-id".to_string(), window_id);
     request
         .headers
@@ -13920,7 +15298,7 @@ fn align_codex_prompt_cache(
     let session_id = resolve_prompt_cache_key(&request.headers, body_value.as_ref(), api_key);
     request
         .headers
-        .insert("session_id".to_string(), session_id.clone());
+        .insert("session-id".to_string(), session_id.clone());
     request
         .headers
         .insert("conversation_id".to_string(), session_id.clone());
@@ -14258,8 +15636,15 @@ fn local_access_ineligible_reason(
     {
         return Some("pending_oauth");
     }
+    // ChatGPT Web Session 仅支持查额，禁止加入 API 服务。
+    if account.is_web_session_auth() {
+        return Some("web_session_quota_only");
+    }
     if is_chat_completions_api_key_account(account) {
         return Some("chat_completions_api_key");
+    }
+    if is_official_deepseek_account(account) {
+        return Some("deepseek_unsupported");
     }
     if restrict_free_accounts
         && !account.is_agent_identity_auth()
@@ -14522,6 +15907,10 @@ fn sanitize_collection_structure(
 ) -> Result<bool, String> {
     let mut changed = false;
 
+    // The legacy gateway is retired. Existing collections are migrated to the
+    // sidecar before runtime startup and persisted by the normal load path.
+    changed |= migrate_legacy_gateway_mode(collection);
+
     // v1.3.4 起已移除集合级 image_generation 禁用 UI。
     // 遗留 Disabled / ImagesOnly 会继续从 sidecar manifest 过滤 gpt-image-2，
     // 但静态 Codex catalog 仍包含该模型，造成 Codex 可点生图、网关却 model_not_available。
@@ -14599,7 +15988,11 @@ fn sanitize_collection_structure(
     if normalized_model_pricings != original_model_pricings {
         changed = true;
     }
-    collection.model_pricings = normalized_model_pricings;
+    collection.model_pricings =
+        drop_superseded_default_56_model_pricings(normalized_model_pricings);
+    if collection.model_pricings != original_model_pricings {
+        changed = true;
+    }
     if collection.model_pricing_version < DEFAULT_MODEL_PRICING_VERSION {
         collection.model_pricings = Vec::new();
         collection.model_pricing_version = DEFAULT_MODEL_PRICING_VERSION;
@@ -14768,6 +16161,7 @@ async fn ensure_runtime_loaded_without_start_with_profile_restore(
     tauri::async_runtime::spawn_blocking(move || {
         let _load_guard = load_guard;
         let loaded_collection = load_collection_from_disk()?;
+        refresh_api_service_experimental_model_ids();
         let mut next_collection = loaded_collection;
         let mut persist_after_load = false;
 
@@ -14876,20 +16270,22 @@ async fn ensure_runtime_loaded_without_start_with_profile_restore(
         }
 
         ensure_stats_maintenance_started();
-        if let (Some(collection), Some(app)) = (next_collection, crate::get_app_handle().cloned()) {
-            tauri::async_runtime::spawn(async move {
-                let model_ids = effective_price_book_model_ids(Some(&collection));
-                if pricing_book_resealed {
+        if pricing_book_resealed {
+            if let (Some(collection), Some(app)) =
+                (next_collection, crate::get_app_handle().cloned())
+            {
+                tauri::async_runtime::spawn(async move {
+                    let model_ids = effective_price_book_model_ids(Some(&collection));
                     logger::log_codex_api_info(
                         "Codex API 服务默认价格表已升级，历史估算已转入后台重算",
                     );
-                }
-                queue_model_pricing_reprice(app, collection, model_ids).await;
-            });
-        } else if pricing_book_resealed {
-            logger::log_codex_api_warn(
-                "Codex API 服务默认价格表已升级，但应用句柄尚未就绪，历史估算将在下次启动后台重算",
-            );
+                    queue_model_pricing_reprice(app, collection, model_ids).await;
+                });
+            } else {
+                logger::log_codex_api_warn(
+                    "Codex API 服务默认价格表已升级，但应用句柄尚未就绪，历史估算将在下次启动后台重算",
+                );
+            }
         }
 
         Ok::<_, String>(())
@@ -14944,6 +16340,15 @@ async fn ensure_runtime_loaded_for_app_startup() -> Result<(), String> {
 
     if should_start {
         ensure_gateway_matches_runtime().await?;
+        let collection = {
+            let runtime = gateway_runtime().lock().await;
+            runtime.collection.clone()
+        };
+        if let Some(collection) = collection.as_ref() {
+            if local_access_profile_takeovers_need_websocket_sync(collection) {
+                ensure_local_access_profile_takeovers_from_runtime().await?;
+            }
+        }
         trigger_bound_oauth_quota_refresh_in_background(
             "API 服务启动恢复",
             BOUND_OAUTH_QUOTA_RESERVE_REFRESH_INTERVAL,
@@ -15001,6 +16406,22 @@ where
 
 pub fn trigger_gateway_reload_in_background(reason: &'static str) {
     reload_gateway_in_background(reason, ensure_runtime_loaded());
+}
+
+pub fn collection_contains_account(account_id: &str) -> bool {
+    let account_id = account_id.trim();
+    if account_id.is_empty() {
+        return false;
+    }
+    load_collection_from_disk()
+        .ok()
+        .flatten()
+        .is_some_and(|collection| {
+            collection
+                .account_ids
+                .iter()
+                .any(|item| item.trim() == account_id)
+        })
 }
 
 fn bound_oauth_quota_refresh_control() -> &'static TokioMutex<BoundOauthQuotaRefreshControl> {
@@ -15162,7 +16583,101 @@ fn refresh_gateway_process_status(runtime: &mut GatewayRuntime) {
     runtime.sidecar_child = None;
 }
 
+fn is_retryable_sidecar_bind_error(error: &str) -> bool {
+    let normalized = error.to_ascii_lowercase();
+    normalized.contains("listen tcp")
+        && (normalized.contains("bind:")
+            || normalized.contains("address already in use")
+            || normalized.contains("access permissions")
+            || normalized.contains("permission denied"))
+}
+
+async fn persist_recovered_local_access_port(new_port: u16) -> Result<u16, String> {
+    let mut collection = {
+        let runtime = gateway_runtime().lock().await;
+        runtime
+            .collection
+            .clone()
+            .ok_or_else(|| "本地接入集合尚未创建".to_string())?
+    };
+    let previous_port = collection.port;
+    if previous_port == new_port {
+        return Ok(previous_port);
+    }
+
+    collection.port = new_port;
+    collection.updated_at = now_ms();
+    let collection_to_save = collection.clone();
+    tauri::async_runtime::spawn_blocking(move || save_collection_to_disk(&collection_to_save))
+        .await
+        .map_err(|error| format!("保存端口恢复配置任务失败: {}", error))??;
+
+    let mut runtime = gateway_runtime().lock().await;
+    sync_runtime_collection(&mut runtime, collection);
+    Ok(previous_port)
+}
+
 async fn ensure_gateway_matches_runtime_locked() -> Result<(), String> {
+    let mut last_error = None;
+    for attempt in 0..=LOCAL_ACCESS_PORT_RECOVERY_ATTEMPTS {
+        match ensure_gateway_matches_runtime_once_locked().await {
+            Ok(()) => {
+                if attempt > 0 {
+                    logger::log_codex_api_info(&format!(
+                        "[CodexLocalAccess] API 服务已通过随机端口恢复启动: attempts={}",
+                        attempt
+                    ));
+                }
+                return Ok(());
+            }
+            Err(error) => {
+                let can_retry = attempt < LOCAL_ACCESS_PORT_RECOVERY_ATTEMPTS
+                    && is_retryable_sidecar_bind_error(&error);
+                last_error = Some(error.clone());
+                if !can_retry {
+                    return Err(error);
+                }
+
+                let (bind_host, current_port) = {
+                    let runtime = gateway_runtime().lock().await;
+                    let collection = runtime.collection.as_ref();
+                    (
+                        collection
+                            .map(|item| bind_host_for_collection(item))
+                            .unwrap_or(CODEX_LOCAL_ACCESS_LOCALHOST_BIND_HOST)
+                            .to_string(),
+                        collection.map(|item| item.port).unwrap_or_default(),
+                    )
+                };
+                let fallback_port = match allocate_random_local_port(&bind_host) {
+                    Ok(port) if port != current_port => port,
+                    Ok(_) => {
+                        logger::log_codex_api_warn(&format!(
+                            "[CodexLocalAccess] 随机端口与原端口相同，继续重试: attempt={}",
+                            attempt + 1
+                        ));
+                        continue;
+                    }
+                    Err(port_error) => {
+                        return Err(format!("{}；分配随机端口重试失败: {}", error, port_error));
+                    }
+                };
+                let previous_port = persist_recovered_local_access_port(fallback_port).await?;
+                logger::log_codex_api_warn(&format!(
+                    "[CodexLocalAccess] sidecar 端口绑定失败，将自动更换端口重试: old_port={}, new_port={}, attempt={}, error={}",
+                    previous_port,
+                    fallback_port,
+                    attempt + 1,
+                    error
+                ));
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| "API 服务启动失败".to_string()))
+}
+
+async fn ensure_gateway_matches_runtime_once_locked() -> Result<(), String> {
     let (collection, running, actual_port, actual_bind_host, actual_fingerprint, stale_task) = {
         let mut runtime = gateway_runtime().lock().await;
         refresh_gateway_process_status(&mut runtime);
@@ -15196,35 +16711,6 @@ async fn ensure_gateway_matches_runtime_locked() -> Result<(), String> {
     }
 
     let bind_host = bind_host_for_collection(&collection);
-    let mode = collection_gateway_mode(&collection);
-    if mode == CodexLocalAccessGatewayMode::Legacy {
-        if running
-            && actual_port == Some(collection.port)
-            && actual_bind_host.as_deref() == Some(bind_host)
-            && actual_fingerprint.is_none()
-        {
-            return Ok(());
-        }
-        if running {
-            log_gateway_mode_info(
-                CodexLocalAccessGatewayMode::Legacy,
-                format!(
-                    "API 服务网关配置已变化，准备重启: mode=legacy port={}->{} bind={}->{}",
-                    actual_port
-                        .map(|port| port.to_string())
-                        .unwrap_or_else(|| "-".to_string()),
-                    collection.port,
-                    actual_bind_host.as_deref().unwrap_or("-"),
-                    bind_host,
-                ),
-            );
-        }
-        let stopped_endpoint = stop_gateway_locked().await;
-        if let Some(endpoint) = stopped_endpoint {
-            wait_for_gateway_port_release(&endpoint.bind_host, endpoint.port).await?;
-        }
-        return start_legacy_gateway_locked(&collection).await;
-    }
 
     let preparation_total = effective_sidecar_account_ids(&collection).len();
     let preparation_guard = GatewayPreparationGuard::begin(preparation_total);
@@ -15321,6 +16807,7 @@ async fn ensure_gateway_matches_runtime_locked() -> Result<(), String> {
     };
 
     let mut command = TokioCommand::new(&binary);
+    sanitize_sidecar_command_env(&mut command);
     command
         .arg("--config")
         .arg(&launch_config.config_path)
@@ -15577,7 +17064,11 @@ fn apply_usage_stats(
     {
         target.stream_incomplete_count = target.stream_incomplete_count.saturating_add(1);
     }
-    target.total_latency_ms = target.total_latency_ms.saturating_add(latency_ms);
+    // Average latency should only reflect successful requests. Including
+    // transport/auth failures (often 0ms) pulls the average down misleadingly.
+    if success {
+        target.total_latency_ms = target.total_latency_ms.saturating_add(latency_ms);
+    }
     match request_kind {
         CodexLocalAccessRequestKind::Text => {
             target.text_request_count = target.text_request_count.saturating_add(1);
@@ -15870,6 +17361,7 @@ struct RequestStatsMeta<'a> {
     http_status: Option<u16>,
     error_message: Option<&'a str>,
     service_tier: Option<&'a str>,
+    reasoning_effort: Option<&'a str>,
 }
 
 async fn record_request_stats_with_meta(
@@ -15951,6 +17443,18 @@ async fn record_request_stats_with_meta(
             estimated_cost_usd,
             now,
         );
+        let token_usage_changed = api_key_id
+            .zip(usage_ref)
+            .is_some_and(|(api_key_id, usage)| {
+                runtime.collection.as_mut().is_some_and(|collection| {
+                    add_api_key_token_usage(
+                        collection,
+                        api_key_id,
+                        effective_usage_total_tokens(usage),
+                    )
+                })
+            });
+        runtime.collection_dirty |= token_usage_changed;
         let event = append_usage_event(
             &mut runtime.stats.events,
             now,
@@ -15964,6 +17468,7 @@ async fn record_request_stats_with_meta(
             gateway_mode,
             request_kind,
             meta.service_tier,
+            meta.reasoning_effort,
             success,
             meta.http_status,
             error_category,
@@ -15999,6 +17504,19 @@ async fn record_request_stats_with_meta(
         }
     }
     Ok(())
+}
+
+fn stats_model_id_from_response_capture(
+    requested_model: &str,
+    response_capture: &ResponseCapture,
+) -> String {
+    response_capture
+        .response_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(requested_model)
+        .to_string()
 }
 
 fn build_state_snapshot_inner(
@@ -16316,7 +17834,7 @@ fn provider_gateway_models_for_account(account: &CodexAccount) -> Vec<String> {
         .trim()
         .to_ascii_lowercase();
     if provider_id == "deepseek" || base_url.contains("api.deepseek.com") {
-        return normalize_provider_gateway_models(vec!["deepseek-v4-pro", "deepseek-v4-flash"]);
+        return normalize_provider_gateway_models(vec!["deepseek-v4-flash", "deepseek-v4-pro"]);
     }
     if provider_id == "moonshot" || base_url.contains("api.moonshot.cn") {
         return normalize_provider_gateway_models(vec!["kimi-k2.6"]);
@@ -16344,6 +17862,26 @@ pub(crate) struct ProviderGatewayModelSlot {
     pub(crate) upstream_model: String,
 }
 
+fn preferred_provider_gateway_slot<'a>(
+    account: &CodexAccount,
+    slots: &'a [ProviderGatewayModelSlot],
+) -> Option<&'a ProviderGatewayModelSlot> {
+    let startup = account
+        .api_startup_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(startup) = startup {
+        if let Some(slot) = slots.iter().find(|slot| {
+            slot.upstream_model.eq_ignore_ascii_case(startup)
+                || slot.client_model.eq_ignore_ascii_case(startup)
+        }) {
+            return Some(slot);
+        }
+    }
+    slots.first()
+}
+
 fn is_provider_model_shell_slug(model: &str) -> bool {
     let model = model.trim();
     if model.is_empty() {
@@ -16354,12 +17892,52 @@ fn is_provider_model_shell_slug(model: &str) -> bool {
         .any(|shell| shell.eq_ignore_ascii_case(model))
 }
 
+const DEEPSEEK_OFFICIAL_SHELL_SLOTS: &[(&str, &str)] = &[
+    ("deepseek-v4-flash", "gpt-5.5"),
+    ("deepseek-v4-pro", "gpt-5.4"),
+];
+
+fn allocate_official_deepseek_shell_slots(
+    models: &[String],
+) -> Option<Vec<ProviderGatewayModelSlot>> {
+    let upstream_models =
+        normalize_provider_gateway_models(models.iter().map(String::as_str).collect());
+    if upstream_models.is_empty() {
+        return None;
+    }
+    if !upstream_models.iter().all(|model| {
+        DEEPSEEK_OFFICIAL_SHELL_SLOTS
+            .iter()
+            .any(|(upstream, _)| upstream.eq_ignore_ascii_case(model))
+    }) {
+        return None;
+    }
+    Some(
+        DEEPSEEK_OFFICIAL_SHELL_SLOTS
+            .iter()
+            .filter(|(upstream, _)| {
+                upstream_models
+                    .iter()
+                    .any(|model| model.eq_ignore_ascii_case(upstream))
+            })
+            .map(|(upstream, shell)| ProviderGatewayModelSlot {
+                client_model: (*shell).to_string(),
+                upstream_model: (*upstream).to_string(),
+            })
+            .collect(),
+    )
+}
+
 /// Allocate client-visible model shells for upstream provider models.
 ///
-/// 1. Upstream IDs that already match an official shell keep identity.
-/// 2. Remaining models claim free shells in pool order.
-/// 3. If the shell pool is exhausted, keep the upstream ID so nothing is dropped.
+/// 1. Official DeepSeek Responses models use a fixed 5.5 / 5.4 whitelist.
+/// 2. Upstream IDs that already match an official shell keep identity.
+/// 3. Remaining models claim free shells in pool order.
+/// 4. If the shell pool is exhausted, keep the upstream ID so nothing is dropped.
 pub(crate) fn allocate_provider_model_slots(models: &[String]) -> Vec<ProviderGatewayModelSlot> {
+    if let Some(slots) = allocate_official_deepseek_shell_slots(models) {
+        return slots;
+    }
     let upstream_models =
         normalize_provider_gateway_models(models.iter().map(String::as_str).collect());
     let mut used_shells = HashSet::new();
@@ -16478,6 +18056,219 @@ pub(crate) fn build_provider_model_catalog_json(
     serde_json::to_string_pretty(&catalog).map_err(|e| format!("生成 Codex 模型目录失败: {}", e))
 }
 
+const FALLBACK_CATALOG_CONTEXT_WINDOW: i64 = 128_000;
+
+fn lookup_explicit_catalog_context_window(
+    slot: &ProviderGatewayModelSlot,
+    explicit: &HashMap<String, i64>,
+) -> Option<i64> {
+    for key in [&slot.upstream_model, &slot.client_model] {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(window) = explicit.get(trimmed).copied().or_else(|| {
+            explicit.iter().find_map(|(name, value)| {
+                name.trim().eq_ignore_ascii_case(trimmed).then_some(*value)
+            })
+        }) {
+            if window > 0 {
+                return Some(window);
+            }
+        }
+    }
+    None
+}
+
+fn is_official_deepseek_catalog_model(model: &str) -> bool {
+    DEEPSEEK_OFFICIAL_SHELL_SLOTS
+        .iter()
+        .any(|(upstream, _)| upstream.eq_ignore_ascii_case(model.trim()))
+}
+
+fn should_keep_official_catalog_window(slot: &ProviderGatewayModelSlot) -> bool {
+    if is_official_deepseek_catalog_model(&slot.upstream_model)
+        || is_official_deepseek_catalog_model(&slot.client_model)
+    {
+        return true;
+    }
+    slot.client_model
+        .trim()
+        .eq_ignore_ascii_case(slot.upstream_model.trim())
+        && is_provider_model_shell_slug(&slot.client_model)
+}
+
+pub(crate) fn decorate_catalog_context_windows(
+    catalog_json: &str,
+    slots: &[ProviderGatewayModelSlot],
+    explicit: &HashMap<String, i64>,
+    default_window: Option<i64>,
+) -> Result<String, String> {
+    let mut catalog: Value =
+        serde_json::from_str(catalog_json).map_err(|e| format!("解析模型目录失败: {}", e))?;
+    let Some(models) = catalog.get_mut("models").and_then(Value::as_array_mut) else {
+        return Ok(catalog_json.to_string());
+    };
+    let fallback = default_window
+        .filter(|value| *value > 0)
+        .unwrap_or(FALLBACK_CATALOG_CONTEXT_WINDOW);
+    for model in models.iter_mut() {
+        let slug = model
+            .get("slug")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if slug.is_empty() {
+            continue;
+        }
+        let slot = slots
+            .iter()
+            .find(|slot| slot.client_model.eq_ignore_ascii_case(&slug));
+        let window = if let Some(slot) = slot {
+            lookup_explicit_catalog_context_window(slot, explicit).or_else(|| {
+                if should_keep_official_catalog_window(slot) {
+                    None
+                } else {
+                    Some(fallback)
+                }
+            })
+        } else {
+            explicit
+                .get(&slug)
+                .copied()
+                .or_else(|| {
+                    explicit.iter().find_map(|(name, value)| {
+                        name.trim().eq_ignore_ascii_case(&slug).then_some(*value)
+                    })
+                })
+                .filter(|value| *value > 0)
+        };
+        let Some(window) = window else {
+            continue;
+        };
+        if let Some(object) = model.as_object_mut() {
+            object.insert("context_window".to_string(), json!(window));
+            object.insert("max_context_window".to_string(), json!(window));
+        }
+    }
+    serde_json::to_string_pretty(&catalog).map_err(|e| format!("序列化模型目录失败: {}", e))
+}
+
+pub(crate) fn decorate_account_catalog_context_windows(
+    catalog_json: &str,
+    slots: &[ProviderGatewayModelSlot],
+    account: &CodexAccount,
+    default_window: Option<i64>,
+) -> Result<String, String> {
+    decorate_catalog_context_windows(
+        catalog_json,
+        slots,
+        &account.api_model_context_windows,
+        default_window,
+    )
+}
+
+pub(crate) fn read_toml_model_context_window(doc: &Document) -> Option<i64> {
+    doc.get("model_context_window")
+        .and_then(|item| item.as_integer())
+}
+
+pub(crate) fn read_file_model_context_window(path: &std::path::Path) -> Option<i64> {
+    let existing = std::fs::read_to_string(path).ok()?;
+    if existing.trim().is_empty() {
+        return None;
+    }
+    let doc =
+        crate::modules::codex_config_format::read_codex_config_doc_from_str(&existing).ok()?;
+    read_toml_model_context_window(&doc)
+}
+
+/// Build a Codex client catalog that keeps official shell slugs for display, but copies
+/// upstream official model metadata (tools / shell / apply_patch / instructions).
+/// The gateway still rewrites the request `model` field back to `slot.upstream_model`.
+pub(crate) fn build_official_template_mapped_catalog_json(
+    slots: &[ProviderGatewayModelSlot],
+    official_catalog_json: &str,
+) -> Result<String, String> {
+    if slots.is_empty() {
+        return Err("模型目录为空".to_string());
+    }
+    let official: Value = serde_json::from_str(official_catalog_json)
+        .map_err(|error| format!("解析官方模型目录失败: {}", error))?;
+    let templates: HashMap<String, Value> = official
+        .get("models")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "官方模型目录缺少 models 数组".to_string())?
+        .iter()
+        .filter_map(|model| {
+            let slug = model.get("slug")?.as_str()?.trim();
+            if slug.is_empty() {
+                return None;
+            }
+            Some((slug.to_ascii_lowercase(), model.clone()))
+        })
+        .collect();
+
+    let mut models = Vec::new();
+    let mut missing = Vec::new();
+    for slot in slots {
+        let key = slot.upstream_model.trim().to_ascii_lowercase();
+        if let Some(template) = templates.get(&key) {
+            let mut entry = template.clone();
+            if let Some(object) = entry.as_object_mut() {
+                object.insert("slug".to_string(), Value::String(slot.client_model.clone()));
+                object.insert("visibility".to_string(), Value::String("list".to_string()));
+            }
+            models.push(entry);
+        } else {
+            missing.push(slot.clone());
+        }
+    }
+    if models.is_empty() {
+        return Err("官方模型目录未匹配到任何上游模型".to_string());
+    }
+    if !missing.is_empty() {
+        let fallback: Value = serde_json::from_str(&build_provider_model_catalog_json(&missing)?)
+            .map_err(|error| format!("解析回退模型目录失败: {}", error))?;
+        if let Some(fallback_models) = fallback.get("models").and_then(Value::as_array) {
+            for model in fallback_models {
+                let slug = model
+                    .get("slug")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if slug.eq_ignore_ascii_case(CODEX_AUTO_REVIEW_MODEL_ID) {
+                    continue;
+                }
+                models.push(model.clone());
+            }
+        }
+    }
+    if !models.iter().any(|model| {
+        model
+            .get("slug")
+            .and_then(Value::as_str)
+            .is_some_and(|slug| slug.eq_ignore_ascii_case(CODEX_AUTO_REVIEW_MODEL_ID))
+    }) {
+        let review_catalog: Value = serde_json::from_str(&build_provider_model_catalog_json(&[])?)
+            .map_err(|error| format!("解析内置自动评审模型失败: {}", error))?;
+        if let Some(review_models) = review_catalog.get("models").and_then(Value::as_array) {
+            for model in review_models {
+                if model
+                    .get("slug")
+                    .and_then(Value::as_str)
+                    .is_some_and(|slug| slug.eq_ignore_ascii_case(CODEX_AUTO_REVIEW_MODEL_ID))
+                {
+                    models.push(model.clone());
+                }
+            }
+        }
+    }
+
+    serde_json::to_string_pretty(&json!({ "models": models }))
+        .map_err(|error| format!("生成 Codex 模型目录失败: {}", error))
+}
+
 fn apply_provider_gateway_model_slots(
     collection: &mut CodexLocalAccessCollection,
     models: &[String],
@@ -16569,6 +18360,19 @@ fn provider_gateway_wire_api_for_account(account: &CodexAccount) -> String {
     }
 }
 
+fn is_official_deepseek_account(account: &CodexAccount) -> bool {
+    account
+        .api_provider_id
+        .as_deref()
+        .is_some_and(|value| value.eq_ignore_ascii_case("deepseek"))
+        || account
+            .api_base_url
+            .as_deref()
+            .and_then(|value| Url::parse(value.trim()).ok())
+            .and_then(|url| url.host_str().map(str::to_string))
+            .is_some_and(|host| host.eq_ignore_ascii_case("api.deepseek.com"))
+}
+
 fn account_uses_synced_model_shell_gateway(account: &CodexAccount) -> bool {
     if !account.is_api_key_auth() {
         return false;
@@ -16579,9 +18383,22 @@ fn account_uses_synced_model_shell_gateway(account: &CodexAccount) -> bool {
     if !account.api_sync_model_catalog_to_codex {
         return false;
     }
+    if is_official_deepseek_account(account)
+        && provider_gateway_wire_api_for_account(account) == "responses"
+        && account
+            .api_instance_access_mode
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|mode| {
+                mode.eq_ignore_ascii_case("direct") || mode.eq_ignore_ascii_case("cdp")
+            })
+    {
+        return false;
+    }
     // Responses path normally talks to upstream directly. When the synced catalog needs
     // official shells for UI display, route through provider gateway so requests can be
-    // rewritten back to the real upstream model IDs.
+    // rewritten back to the real upstream model IDs. DeepSeek official Responses only
+    // uses that rewrite; the sidecar keeps Responses passthrough.
     if provider_gateway_wire_api_for_account(account) != "responses" {
         return false;
     }
@@ -16773,6 +18590,8 @@ fn build_provider_gateway_collection_for_profile(
         model_prefix: None,
         allowed_models: Vec::new(),
         excluded_models: Vec::new(),
+        token_limit: None,
+        token_used: 0,
         enabled: true,
         created_at: now,
         updated_at: now,
@@ -16830,6 +18649,8 @@ fn build_bound_oauth_local_gateway_collection_for_profile(
         model_prefix: None,
         allowed_models: Vec::new(),
         excluded_models: Vec::new(),
+        token_limit: None,
+        token_used: 0,
         enabled: true,
         created_at: now,
         updated_at: now,
@@ -17013,6 +18834,8 @@ fn build_model_provider_gateway_test_collection(
         model_prefix: None,
         allowed_models: vec![client_model_id.trim().to_string()],
         excluded_models: Vec::new(),
+        token_limit: None,
+        token_used: 0,
         enabled: true,
         created_at: now,
         updated_at: now,
@@ -17404,19 +19227,50 @@ fn write_local_access_profile_model_override(
     crate::modules::codex_config_format::write_codex_config_toml_atomic(&config_path, &content)
 }
 
+fn official_catalog_json_for_provider_gateway(account: &CodexAccount) -> Option<&'static str> {
+    if is_official_deepseek_account(account)
+        && provider_gateway_wire_api_for_account(account) == "responses"
+    {
+        Some(codex_account::deepseek_official_models_json())
+    } else {
+        None
+    }
+}
+
 fn write_provider_gateway_model_catalog(
     profile_dir: &Path,
     slots: &[ProviderGatewayModelSlot],
 ) -> Result<(), String> {
-    let content = build_provider_model_catalog_json(slots)?;
+    write_provider_gateway_model_catalog_with_templates(profile_dir, slots, None, None)
+}
+
+fn write_provider_gateway_model_catalog_with_templates(
+    profile_dir: &Path,
+    slots: &[ProviderGatewayModelSlot],
+    official_catalog_json: Option<&str>,
+    account: Option<&CodexAccount>,
+) -> Result<(), String> {
+    let raw = if let Some(official_catalog_json) = official_catalog_json {
+        build_official_template_mapped_catalog_json(slots, official_catalog_json)?
+    } else {
+        build_provider_model_catalog_json(slots)?
+    };
+    let config_path = profile_config_path(profile_dir);
+    let default_window = read_file_model_context_window(&config_path);
+    let content = if let Some(account) = account {
+        decorate_account_catalog_context_windows(&raw, slots, account, default_window)?
+    } else {
+        decorate_catalog_context_windows(&raw, slots, &HashMap::new(), default_window)?
+    };
+    let content = codex_account::decorate_managed_model_catalog_for_profile(profile_dir, &content)?;
     write_string_atomic(
         &profile_dir.join(CODEX_PROVIDER_MODEL_CATALOG_FILE),
         &content,
     )
     .map_err(|e| format!("写入 Codex 模型目录失败: {}", e))?;
+    codex_account::cleanup_legacy_managed_model_catalogs(profile_dir);
     invalidate_codex_model_cache(profile_dir)?;
 
-    let config_path = profile_config_path(profile_dir);
     let existing = std::fs::read_to_string(&config_path).unwrap_or_default();
     let mut doc = if existing.trim().is_empty() {
         Document::new()
@@ -17430,7 +19284,13 @@ fn write_provider_gateway_model_catalog(
 }
 
 fn provider_model_backup_path(profile_dir: &Path) -> PathBuf {
-    profile_dir.join(CODEX_PROVIDER_MODEL_BACKUP_FILE)
+    crate::modules::backup_storage::behavior_backup_dir(
+        "codex",
+        &crate::modules::backup_storage::scope_for_path(profile_dir),
+        "provider-model",
+    )
+    .map(|dir| dir.join(CODEX_PROVIDER_MODEL_BACKUP_FILE))
+    .unwrap_or_else(|_| profile_dir.join(CODEX_PROVIDER_MODEL_BACKUP_FILE))
 }
 
 #[derive(Debug, Default)]
@@ -17525,14 +19385,20 @@ pub fn cleanup_provider_gateway_profile_model_overrides(profile_dir: &Path) -> R
     let override_state = read_provider_model_backup(profile_dir).unwrap_or_default();
     let previous_model = override_state.previous_model;
     let mut managed_models = override_state.managed_models;
-    if let Ok(content) = std::fs::read_to_string(&catalog_path) {
-        if let Ok(parsed) = serde_json::from_str::<Value>(&content) {
-            if let Some(models) = parsed.get("models").and_then(Value::as_array) {
-                for model in models {
-                    if let Some(slug) = model.get("slug").and_then(Value::as_str) {
-                        let slug = slug.trim();
-                        if !slug.is_empty() {
-                            managed_models.insert(slug.to_ascii_lowercase());
+    for file_name in [
+        CODEX_MANAGED_MODEL_CATALOG_FILE,
+        CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE,
+        CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE,
+    ] {
+        if let Ok(content) = std::fs::read_to_string(profile_dir.join(file_name)) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&content) {
+                if let Some(models) = parsed.get("models").and_then(Value::as_array) {
+                    for model in models {
+                        if let Some(slug) = model.get("slug").and_then(Value::as_str) {
+                            let slug = slug.trim();
+                            if !slug.is_empty() {
+                                managed_models.insert(slug.to_ascii_lowercase());
+                            }
                         }
                     }
                 }
@@ -17547,8 +19413,10 @@ pub fn cleanup_provider_gateway_profile_model_overrides(profile_dir: &Path) -> R
             crate::modules::codex_config_format::read_codex_config_doc_from_str(&existing)
                 .map_err(|e| format!("解析 Codex config.toml 失败: {}", e))?;
         let mut changed = false;
-        let uses_managed_catalog = doc.get("model_catalog_json").and_then(|item| item.as_str())
-            == Some(CODEX_PROVIDER_MODEL_CATALOG_FILE);
+        let uses_managed_catalog = doc
+            .get("model_catalog_json")
+            .and_then(|item| item.as_str())
+            .is_some_and(is_cockpit_managed_model_catalog_name);
         if uses_managed_catalog {
             doc.remove("model_catalog_json");
             changed = true;
@@ -17584,6 +19452,7 @@ pub fn cleanup_provider_gateway_profile_model_overrides(profile_dir: &Path) -> R
         std::fs::remove_file(&catalog_path)
             .map_err(|e| format!("删除 Codex provider 模型目录失败: {}", e))?;
     }
+    codex_account::cleanup_legacy_managed_model_catalogs(profile_dir);
     delete_provider_model_backup(profile_dir)?;
     Ok(())
 }
@@ -17612,12 +19481,18 @@ pub async fn activate_provider_gateway_for_dir(
             .map(|slot| slot.client_model.clone())
             .collect::<Vec<_>>(),
     )?;
-    if let Some(default_slot) = model_slots.first() {
+    if let Some(default_slot) = preferred_provider_gateway_slot(&account, &model_slots) {
         write_local_access_profile_model_override(profile_dir, &default_slot.client_model)?;
     }
     if !model_slots.is_empty() {
-        write_provider_gateway_model_catalog(profile_dir, &model_slots)?;
+        write_provider_gateway_model_catalog_with_templates(
+            profile_dir,
+            &model_slots,
+            official_catalog_json_for_provider_gateway(&account),
+            Some(&account),
+        )?;
     }
+    codex_account::reapply_experimental_model_policy_if_enabled(profile_dir)?;
     ensure_runtime_loaded_without_start().await?;
     let runtime = gateway_runtime().lock().await;
     Ok(build_state_snapshot(&runtime))
@@ -17630,6 +19505,7 @@ async fn spawn_provider_gateway_sidecar(
     let bind_host = bind_host_for_collection(collection);
     let binary = sidecar_binary_path()?;
     let mut command = TokioCommand::new(&binary);
+    sanitize_sidecar_command_env(&mut command);
     command
         .arg("--config")
         .arg(&launch_config.config_path)
@@ -17860,12 +19736,18 @@ pub async fn ensure_provider_gateway_for_dir(
             .map(|slot| slot.client_model.clone())
             .collect::<Vec<_>>(),
     )?;
-    if let Some(default_slot) = model_slots.first() {
+    if let Some(default_slot) = preferred_provider_gateway_slot(&account, &model_slots) {
         write_local_access_profile_model_override(profile_dir, &default_slot.client_model)?;
     }
     if !model_slots.is_empty() {
-        write_provider_gateway_model_catalog(profile_dir, &model_slots)?;
+        write_provider_gateway_model_catalog_with_templates(
+            profile_dir,
+            &model_slots,
+            official_catalog_json_for_provider_gateway(&account),
+            Some(&account),
+        )?;
     }
+    codex_account::reapply_experimental_model_policy_if_enabled(profile_dir)?;
 
     let runtime_key = provider_gateway_runtime_key(profile_dir, account_id);
     if let Some(endpoint) = stop_provider_gateway_runtime(&runtime_key).await {
@@ -17931,6 +19813,7 @@ pub async fn ensure_bound_oauth_local_gateway_for_dir(
     save_profile_takeover_backup(profile_dir, &key)?;
     write_local_access_profile_takeover(profile_dir, &collection, Some(&key)).await?;
     cleanup_provider_gateway_profile_model_overrides(profile_dir)?;
+    codex_account::reapply_experimental_model_policy_if_enabled(profile_dir)?;
 
     let runtime_key = provider_gateway_runtime_key(profile_dir, account_id);
     if let Some(endpoint) = stop_provider_gateway_runtime(&runtime_key).await {
@@ -19010,28 +20893,53 @@ fn append_eligible_local_access_account_ids(
     )
 }
 
-fn apply_backup_account_ids(
+fn apply_account_usage_priority_ids(
     collection: &mut CodexLocalAccessCollection,
-    backup_account_ids: &[String],
+    backup_account_ids: Option<&[String]>,
+    preferred_account_ids: Option<&[String]>,
 ) {
     let account_set: HashSet<&str> = collection.account_ids.iter().map(String::as_str).collect();
-    let backup_set: HashSet<&str> = backup_account_ids
-        .iter()
-        .map(|id| id.trim())
-        .filter(|id| !id.is_empty() && account_set.contains(*id))
-        .collect();
+    let normalize_ids = |account_ids: &[String]| {
+        account_ids
+            .iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty() && account_set.contains(id.as_str()))
+            .collect::<HashSet<String>>()
+    };
+    let backup_set = backup_account_ids.map(normalize_ids);
+    let preferred_set = preferred_account_ids.map(normalize_ids);
 
     let mut seen = HashSet::new();
     for rule in &mut collection.custom_routing_rules {
         if !account_set.contains(rule.account_id.as_str()) {
             continue;
         }
-        rule.is_backup = backup_set.contains(rule.account_id.as_str());
+        if let Some(backup_set) = backup_set.as_ref() {
+            rule.is_backup = backup_set.contains(rule.account_id.as_str());
+            if rule.is_backup {
+                rule.is_preferred = false;
+            }
+        }
+        if let Some(preferred_set) = preferred_set.as_ref() {
+            rule.is_preferred = preferred_set.contains(rule.account_id.as_str());
+            if rule.is_preferred {
+                rule.is_backup = false;
+            }
+        }
         seen.insert(rule.account_id.clone());
     }
 
     for account_id in &collection.account_ids {
-        if !backup_set.contains(account_id.as_str()) || seen.contains(account_id) {
+        if seen.contains(account_id) {
+            continue;
+        }
+        let is_backup = backup_set
+            .as_ref()
+            .is_some_and(|ids| ids.contains(account_id.as_str()));
+        let is_preferred = preferred_set
+            .as_ref()
+            .is_some_and(|ids| ids.contains(account_id.as_str()));
+        if !is_backup && !is_preferred {
             continue;
         }
         collection
@@ -19040,7 +20948,8 @@ fn apply_backup_account_ids(
                 account_id: account_id.clone(),
                 priority: CUSTOM_ROUTING_PRIORITY_MIN,
                 weight: CUSTOM_ROUTING_WEIGHT_MIN,
-                is_backup: true,
+                is_backup: is_backup && !is_preferred,
+                is_preferred,
             });
         seen.insert(account_id.clone());
     }
@@ -19055,6 +20964,7 @@ pub async fn save_local_access_accounts(
     account_ids: Vec<String>,
     restrict_free_accounts: bool,
     backup_account_ids: Option<Vec<String>>,
+    preferred_account_ids: Option<Vec<String>>,
     session_affinity: Option<bool>,
     session_affinity_ttl_ms: Option<i64>,
 ) -> Result<CodexLocalAccessState, String> {
@@ -19098,9 +21008,13 @@ pub async fn save_local_access_accounts(
     }
     collection.updated_at = now_ms();
     let (mut changed, _) = sanitize_collection_with_accounts(&mut collection, &accounts)?;
-    if let Some(backup_ids) = backup_account_ids {
+    if backup_account_ids.is_some() || preferred_account_ids.is_some() {
         let before = collection.custom_routing_rules.clone();
-        apply_backup_account_ids(&mut collection, &backup_ids);
+        apply_account_usage_priority_ids(
+            &mut collection,
+            backup_account_ids.as_deref(),
+            preferred_account_ids.as_deref(),
+        );
         if collection.custom_routing_rules != before {
             changed = true;
         }
@@ -19403,6 +21317,8 @@ pub async fn update_local_access_routing_options(
 
     let responses_websockets_changed =
         collection.responses_websockets_enabled != responses_websockets_enabled;
+    let profile_websocket_sync_needed = !responses_websockets_changed
+        && local_access_profile_takeovers_need_websocket_sync(&collection);
     collection.session_affinity = session_affinity;
     collection.session_affinity_default_enabled_migrated = true;
     collection.session_affinity_ttl_ms =
@@ -19425,7 +21341,7 @@ pub async fn update_local_access_routing_options(
     }
 
     ensure_gateway_matches_runtime().await?;
-    if responses_websockets_changed {
+    if responses_websockets_changed || profile_websocket_sync_needed {
         ensure_local_access_profile_takeovers_from_runtime().await?;
     }
     snapshot_state().await
@@ -19887,13 +21803,21 @@ pub async fn update_local_access_api_key(
     model_prefix: Option<String>,
     allowed_models: Option<Vec<String>>,
     excluded_models: Option<Vec<String>>,
+    token_limit: Option<u64>,
     account_ids: Option<Vec<String>>,
     inherit_account_pool: Option<bool>,
 ) -> Result<CodexLocalAccessState, String> {
     ensure_runtime_loaded().await?;
-    let maybe_collection = {
+    let (maybe_collection, historical_token_used) = {
         let runtime = gateway_runtime().lock().await;
-        runtime.collection.clone()
+        let historical_token_used = runtime
+            .stats
+            .api_keys
+            .iter()
+            .find(|item| item.api_key_id == api_key_id.trim())
+            .map(|item| item.usage.total_tokens)
+            .unwrap_or_default();
+        (runtime.collection.clone(), historical_token_used)
     };
     let Some(mut collection) = maybe_collection else {
         return Err("本地接入集合尚未创建".to_string());
@@ -19928,6 +21852,14 @@ pub async fn update_local_access_api_key(
     }
     if let Some(excluded_models) = excluded_models {
         collection.api_keys[index].excluded_models = normalize_model_rule_list(excluded_models);
+    }
+    if let Some(token_limit) = token_limit {
+        if token_limit > 0 && collection.api_keys[index].token_limit.is_none() {
+            collection.api_keys[index].token_used = collection.api_keys[index]
+                .token_used
+                .max(historical_token_used);
+        }
+        collection.api_keys[index].token_limit = (token_limit > 0).then_some(token_limit);
     }
     if let Some(account_ids) = normalized_account_ids {
         if inherit_account_pool.is_none() {
@@ -20041,6 +21973,9 @@ pub async fn update_local_access_bound_oauth_account(
         validate_bound_oauth_quota_reserve(bound_oauth_quota_reserve, has_bound_oauth)?;
     if let Some(bound_id) = normalized_bound_id {
         let bound_account = validate_local_access_bound_oauth_account(&bound_id)?;
+        // API Service 绑定动作与普通 OAuth 使用同一套 Token Authority 检查，
+        // 绑定成功后首次请求不再才暴露过期或远端撤销状态。
+        let bound_account = codex_account::ensure_managed_account_fresh(&bound_account.id).await?;
         collection.bound_oauth_account_id = Some(bound_account.id);
         collection.bound_oauth_quota_reserve = bound_oauth_quota_reserve;
     } else {
@@ -20094,6 +22029,27 @@ pub async fn prepare_local_access_gateway_for_restart() -> Result<CodexLocalAcce
     Ok(build_state_snapshot(&runtime))
 }
 
+/// 仅重启当前 API 服务 Sidecar，保留账号集合、API Key 和持久化配置。
+/// Sidecar 进程内的连接、会话和调度临时状态会随进程退出而清理。
+pub async fn restart_local_access_sidecar() -> Result<CodexLocalAccessState, String> {
+    ensure_runtime_loaded_without_start().await?;
+
+    let collection = {
+        let runtime = gateway_runtime().lock().await;
+        runtime.collection.clone()
+    }
+    .ok_or_else(|| "API 服务集合尚未创建".to_string())?;
+
+    if !collection.enabled {
+        return Err("API 服务当前未启用，无法重启 Sidecar".to_string());
+    }
+
+    logger::log_codex_api_info("[CodexLocalAccess] 执行 API 服务 Sidecar 兜底重启");
+    stop_gateway().await;
+    ensure_gateway_matches_runtime().await?;
+    snapshot_state().await
+}
+
 pub async fn kill_local_access_port_processes() -> Result<CodexLocalAccessPortCleanupResult, String>
 {
     if let Err(err) = ensure_runtime_loaded_without_start().await {
@@ -20112,7 +22068,16 @@ pub async fn kill_local_access_port_processes() -> Result<CodexLocalAccessPortCl
 
     stop_gateway().await;
 
-    let killed_count = process::kill_port_processes(collection.port)? as u32;
+    let killed_count = match process::kill_port_processes(collection.port) {
+        Ok(count) => count as u32,
+        Err(error) => {
+            logger::log_codex_api_warn(&format!(
+                "[CodexLocalAccess] 清理旧端口进程失败，将继续尝试启动并准备随机端口兜底: port={}, error={}",
+                collection.port, error
+            ));
+            0
+        }
+    };
 
     if collection.enabled {
         ensure_gateway_matches_runtime().await?;
@@ -20445,6 +22410,79 @@ fn build_codex_client_models_response(model_ids: &[String]) -> Value {
     codex_protocol::build_codex_client_models_response(model_ids)
 }
 
+fn lookup_client_model_context_window(windows: &HashMap<String, i64>, slug: &str) -> Option<i64> {
+    let slug = slug.trim();
+    if slug.is_empty() {
+        return None;
+    }
+    let candidates = [
+        slug,
+        slug.rsplit_once('/').map(|(_, tail)| tail).unwrap_or(""),
+    ];
+    for candidate in candidates {
+        let candidate = candidate.trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        if let Some(window) = windows.get(candidate).copied().or_else(|| {
+            windows.iter().find_map(|(name, value)| {
+                name.trim()
+                    .eq_ignore_ascii_case(candidate)
+                    .then_some(*value)
+            })
+        }) {
+            if window > 0 {
+                return Some(window);
+            }
+        }
+    }
+    None
+}
+
+fn model_context_windows_for_account_ids(account_ids: &[String]) -> HashMap<String, i64> {
+    let mut merged = HashMap::new();
+    for account_id in account_ids {
+        let Some(account) = codex_account::load_account(account_id) else {
+            continue;
+        };
+        for (name, window) in account.api_model_context_windows {
+            let key = name.trim();
+            if key.is_empty() || window <= 0 {
+                continue;
+            }
+            merged.insert(key.to_string(), window);
+        }
+    }
+    merged
+}
+
+fn apply_explicit_context_windows_to_client_models(
+    mut catalog: Value,
+    windows: &HashMap<String, i64>,
+) -> Value {
+    if windows.is_empty() {
+        return catalog;
+    }
+    let Some(models) = catalog.get_mut("models").and_then(Value::as_array_mut) else {
+        return catalog;
+    };
+    for model in models {
+        let slug = model
+            .get("slug")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let Some(window) = lookup_client_model_context_window(windows, &slug) else {
+            continue;
+        };
+        if let Some(object) = model.as_object_mut() {
+            object.insert("context_window".to_string(), json!(window));
+            object.insert("max_context_window".to_string(), json!(window));
+        }
+    }
+    catalog
+}
+
 fn usage_number(value: Option<&Value>) -> Option<u64> {
     value.and_then(Value::as_u64).or_else(|| {
         value
@@ -20548,6 +22586,7 @@ fn extract_usage_capture(value: &Value) -> Option<UsageCapture> {
         },
         cached_tokens,
         reasoning_tokens,
+        token_breakdown: None,
     })
 }
 
@@ -20563,6 +22602,23 @@ fn extract_response_id(value: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
+}
+
+fn extract_response_model(value: &Value) -> Option<String> {
+    for candidate in [
+        value.get("model"),
+        value.pointer("/response/model"),
+        value.pointer("/data/model"),
+    ] {
+        if let Some(model) = candidate
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(model.to_string());
+        }
+    }
+    None
 }
 
 fn should_treat_response_as_stream(content_type: &str, request_is_stream: bool) -> bool {
@@ -20597,6 +22653,7 @@ impl ResponseUsageCollector {
             stream_buffer: Vec::new(),
             usage: None,
             response_id: None,
+            response_model: None,
             terminal_error: None,
         }
     }
@@ -20619,6 +22676,7 @@ impl ResponseUsageCollector {
             ResponseCapture {
                 usage: self.usage,
                 response_id: self.response_id,
+                response_model: self.response_model,
                 terminal_error: self.terminal_error,
             }
         } else {
@@ -20626,6 +22684,7 @@ impl ResponseUsageCollector {
             ResponseCapture {
                 usage: parsed.as_ref().and_then(extract_usage_capture),
                 response_id: parsed.as_ref().and_then(extract_response_id),
+                response_model: parsed.as_ref().and_then(extract_response_model),
                 terminal_error: None,
             }
         }
@@ -20705,6 +22764,9 @@ impl ResponseUsageCollector {
             }
             if self.response_id.is_none() {
                 self.response_id = extract_response_id(&value);
+            }
+            if self.response_model.is_none() {
+                self.response_model = extract_response_model(&value);
             }
         }
     }
@@ -21058,10 +23120,14 @@ fn gateway_error_body(
         "type".to_string(),
         Value::String("codex_local_access_error".to_string()),
     );
-    error.insert(
-        "code".to_string(),
-        Value::String(gateway_error_code(status).to_string()),
-    );
+    let error_code = if status == StatusCode::TOO_MANY_REQUESTS.as_u16()
+        && message.starts_with("API key token limit exceeded")
+    {
+        "token_limit_exceeded"
+    } else {
+        gateway_error_code(status)
+    };
+    error.insert("code".to_string(), Value::String(error_code.to_string()));
     error.insert("status".to_string(), json!(status));
 
     if let Some(diagnostics) = proxy_diagnostics {
@@ -21662,6 +23728,9 @@ impl ImageStreamTransformer {
         if self.response_capture.response_id.is_none() {
             self.response_capture.response_id = extract_response_id(&event);
         }
+        if self.response_capture.response_model.is_none() {
+            self.response_capture.response_model = extract_response_model(&event);
+        }
 
         match event
             .get("type")
@@ -21875,6 +23944,7 @@ async fn write_chat_completions_compatible_response(
     let response_capture = ResponseCapture {
         usage: extract_usage_capture(&parsed),
         response_id: extract_response_id(&parsed),
+        response_model: extract_response_model(&parsed),
         terminal_error: None,
     };
     let chat_payload =
@@ -22031,6 +24101,7 @@ async fn write_images_compatible_response(
     let response_capture = ResponseCapture {
         usage: extract_usage_capture(&parsed),
         response_id: extract_response_id(&parsed),
+        response_model: extract_response_model(&parsed),
         terminal_error: None,
     };
     let images_payload = build_images_api_payload(&parsed, response_format)?;
@@ -22331,7 +24402,7 @@ fn build_account_scoped_upstream_body<'a>(
     }
 
     if has_hosted_image_generation_tool_conflict(body_obj) {
-        if !remove_hosted_image_generation_tool_from_object(body_obj) {
+        if !remove_hosted_image_generation_capabilities_from_object(body_obj) {
             return Ok(Cow::Borrowed(body));
         }
         return serde_json::to_vec(&body_value)
@@ -22414,6 +24485,8 @@ async fn send_upstream_request_with_authorization_url(
     for retry_attempt in 0..=max_send_retries {
         let mut request = client.request(method.clone(), url);
 
+        let session_id =
+            header_value(headers, "session-id").or_else(|| header_value(headers, "session_id"));
         for (name, value) in headers {
             if matches!(
                 name.as_str(),
@@ -22425,7 +24498,12 @@ async fn send_upstream_request_with_authorization_url(
                     | "proxy-connection"
                     | "x-api-key"
                     | "x-agtools-local-request-kind"
+                    | "session_id"
+                    | "session-id"
             ) {
+                continue;
+            }
+            if !account.is_api_key_auth() && matches!(name.as_str(), "user-agent" | "originator") {
                 continue;
             }
             let header_name = HeaderName::from_bytes(name.as_bytes())
@@ -22436,21 +24514,12 @@ async fn send_upstream_request_with_authorization_url(
         }
 
         request = request.header(AUTHORIZATION, authorization);
-        if !account.is_api_key_auth() && !headers.contains_key("user-agent") {
+        if !account.is_api_key_auth() {
             request = request.header(USER_AGENT, DEFAULT_CODEX_USER_AGENT);
-        }
-        if !account.is_api_key_auth()
-            && !headers.contains_key("session_id")
-            && !headers.contains_key("session-id")
-        {
-            let user_agent =
-                header_value(headers, "user-agent").unwrap_or(DEFAULT_CODEX_USER_AGENT);
-            if user_agent.contains("Mac OS") {
-                request = request.header("Session_id", uuid::Uuid::new_v4().to_string());
-            }
-        }
-        if !account.is_api_key_auth() && !headers.contains_key("originator") {
             request = request.header("Originator", DEFAULT_CODEX_ORIGINATOR);
+        }
+        if let Some(session_id) = session_id {
+            request = request.header("Session-Id", session_id);
         }
         if !account.is_api_key_auth() {
             if let Some(account_id) = resolve_upstream_account_id(account) {
@@ -22494,6 +24563,322 @@ async fn send_upstream_request_with_authorization_url(
     }
 
     Err("请求 Codex 上游失败: 未知错误".to_string())
+}
+
+const MAX_OPENAI_RESPONSES_REJECTED_FIELD_RETRIES: usize = 6;
+
+struct OpenAIResponsesRejectedFieldRetryState {
+    attempts: usize,
+    seen_body_hashes: HashSet<[u8; 32]>,
+}
+
+impl OpenAIResponsesRejectedFieldRetryState {
+    fn new(initial_body: &[u8]) -> Self {
+        let mut state = Self {
+            attempts: 0,
+            seen_body_hashes: HashSet::with_capacity(
+                MAX_OPENAI_RESPONSES_REJECTED_FIELD_RETRIES + 1,
+            ),
+        };
+        state.remember(initial_body);
+        state
+    }
+
+    fn allow(&mut self, next_body: &[u8]) -> bool {
+        if next_body.is_empty() || self.attempts >= MAX_OPENAI_RESPONSES_REJECTED_FIELD_RETRIES {
+            return false;
+        }
+        let body_hash: [u8; 32] = Sha256::digest(next_body).into();
+        if !self.seen_body_hashes.insert(body_hash) {
+            return false;
+        }
+        self.attempts += 1;
+        true
+    }
+
+    fn remember(&mut self, body: &[u8]) {
+        if !body.is_empty() {
+            self.seen_body_hashes.insert(Sha256::digest(body).into());
+        }
+    }
+}
+
+fn normalize_openai_responses_rejected_field_retry_body(
+    status: StatusCode,
+    body: &[u8],
+    response_body: &[u8],
+) -> Result<Option<(Vec<u8>, &'static str)>, String> {
+    if status != StatusCode::BAD_REQUEST || body.is_empty() || response_body.is_empty() {
+        return Ok(None);
+    }
+    let response: Value = match serde_json::from_slice(response_body) {
+        Ok(response) => response,
+        Err(_) => return Ok(None),
+    };
+    let code = response
+        .pointer("/error/code")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let message = response
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if code != "unknown_parameter"
+        && code != "unsupported_parameter"
+        && !message.contains("unknown parameter")
+        && !message.contains("unsupported parameter")
+    {
+        return Ok(None);
+    }
+    let mut param = response
+        .pointer("/error/param")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if param.is_empty() {
+        let pattern = regex::Regex::new(
+            r#"(?i)(?:unknown|unsupported)[ _-]+parameter\s*(?::|=|is)?\s*[\"']?(max_output_tokens|input\[\d+\]\.namespace)(?:[\"']|\b)"#,
+        )
+        .map_err(|error| format!("编译 Responses 拒绝字段匹配规则失败: {error}"))?;
+        param = pattern
+            .captures(&message)
+            .and_then(|captures| captures.get(1))
+            .map(|value| value.as_str().trim().to_ascii_lowercase())
+            .unwrap_or_default();
+    }
+
+    let mut request: Value = serde_json::from_slice(body)
+        .map_err(|error| format!("解析 Responses 拒绝字段重试请求失败: {error}"))?;
+    if param == "max_output_tokens" {
+        let Some(object) = request.as_object_mut() else {
+            return Ok(None);
+        };
+        if object.remove("max_output_tokens").is_none() {
+            return Ok(None);
+        }
+        return serde_json::to_vec(&request)
+            .map(|body| Some((body, "max_output_tokens parameter rejection")))
+            .map_err(|error| format!("序列化 Responses 拒绝字段重试请求失败: {error}"));
+    }
+
+    let namespace_pattern = regex::Regex::new(r"(?i)^input\[(\d+)\]\.namespace$")
+        .map_err(|error| format!("编译 Responses namespace 匹配规则失败: {error}"))?;
+    let Some(index) = namespace_pattern
+        .captures(&param)
+        .and_then(|captures| captures.get(1))
+        .and_then(|value| value.as_str().parse::<usize>().ok())
+    else {
+        return Ok(None);
+    };
+    let Some(item) = request
+        .get_mut("input")
+        .and_then(Value::as_array_mut)
+        .and_then(|input| input.get_mut(index))
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(None);
+    };
+    let item_type = item
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(
+        item_type.as_str(),
+        "function_call" | "tool_call" | "custom_tool_call" | "mcp_tool_call"
+    ) || item.remove("namespace").is_none()
+    {
+        return Ok(None);
+    }
+    serde_json::to_vec(&request)
+        .map(|body| Some((body, "indexed namespace parameter rejection")))
+        .map_err(|error| format!("序列化 Responses namespace 重试请求失败: {error}"))
+}
+
+#[cfg(test)]
+mod openai_responses_rejected_field_retry_tests {
+    use super::*;
+
+    #[test]
+    fn retries_only_explicit_max_output_tokens_rejection() {
+        let body = br#"{"max_output_tokens":128,"input":[]}"#;
+        let explicit = br#"{"error":{"code":"unknown_parameter","param":"max_output_tokens","message":"Unknown parameter"}}"#;
+        let (retry, reason) = normalize_openai_responses_rejected_field_retry_body(
+            StatusCode::BAD_REQUEST,
+            body,
+            explicit,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(reason, "max_output_tokens parameter rejection");
+        assert!(serde_json::from_slice::<Value>(&retry)
+            .unwrap()
+            .get("max_output_tokens")
+            .is_none());
+
+        let ambiguous = br#"{"error":{"message":"invalid max_output_tokens"}}"#;
+        assert!(normalize_openai_responses_rejected_field_retry_body(
+            StatusCode::BAD_REQUEST,
+            body,
+            ambiguous,
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    fn rejects_ambiguous_rejected_field_errors() {
+        let cases: &[(&[u8], &[u8])] = &[
+            (
+                br#"{"input":[{"type":"message","namespace":"keep"}]}"#,
+                br#"{"error":{"code":"unknown_parameter","message":"Unknown parameter: 'input[0].namespace'.","param":"input[0].namespace"}}"#,
+            ),
+            (
+                br#"{"max_output_tokens":4096}"#,
+                br#"{"error":{"code":"invalid_request_error","message":"max_output_tokens must be positive","param":"max_output_tokens"}}"#,
+            ),
+            (
+                br#"{"input":[{"type":"function_call","namespace":"keep","arguments":"{}"}]}"#,
+                br#"{"error":{"code":"unknown_parameter","message":"Unknown parameter: 'input[0].namespace'.","param":"tools"}}"#,
+            ),
+            (
+                br#"{"max_output_tokens":4096,"input":[{"type":"message","content":{"max_output_tokens":"keep"}}]}"#,
+                br#"{"error":{"code":"unknown_parameter","message":"Unknown parameter: input[0].content.max_output_tokens","param":"input[0].content.max_output_tokens"}}"#,
+            ),
+        ];
+
+        for (body, response_body) in cases {
+            assert!(normalize_openai_responses_rejected_field_retry_body(
+                StatusCode::BAD_REQUEST,
+                body,
+                response_body,
+            )
+            .unwrap()
+            .is_none());
+        }
+    }
+
+    #[test]
+    fn finds_rejected_namespace_path_in_message() {
+        let body = br#"{"input":[{"type":"function_call","namespace":"keep","arguments":"{}"},{"type":"function_call","namespace":"remove","arguments":"{}"}]}"#;
+        let response = br#"{"error":{"code":"unknown_parameter","message":"input[0] was accepted; Unknown parameter: 'input[1].namespace'."}}"#;
+        let (retry, _) = normalize_openai_responses_rejected_field_retry_body(
+            StatusCode::BAD_REQUEST,
+            body,
+            response,
+        )
+        .unwrap()
+        .unwrap();
+        let retry: Value = serde_json::from_slice(&retry).unwrap();
+        assert_eq!(
+            retry.pointer("/input/0/namespace").and_then(Value::as_str),
+            Some("keep")
+        );
+        assert!(retry.pointer("/input/1/namespace").is_none());
+    }
+
+    #[test]
+    fn binds_rejected_namespace_path_to_rejection_phrase() {
+        let body = br#"{"input":[{"type":"function_call","namespace":"keep","arguments":"{}"},{"type":"function_call","namespace":"remove","arguments":"{}"}]}"#;
+        let response = br#"{"error":{"code":"unknown_parameter","message":"input[0].namespace is supported; Unknown parameter: input[1].namespace."}}"#;
+        let (retry, _) = normalize_openai_responses_rejected_field_retry_body(
+            StatusCode::BAD_REQUEST,
+            body,
+            response,
+        )
+        .unwrap()
+        .unwrap();
+        let retry: Value = serde_json::from_slice(&retry).unwrap();
+        assert_eq!(
+            retry.pointer("/input/0/namespace").and_then(Value::as_str),
+            Some("keep")
+        );
+        assert!(retry.pointer("/input/1/namespace").is_none());
+    }
+
+    #[test]
+    fn does_not_treat_max_output_tokens_suggestion_as_rejection() {
+        let body = br#"{"max_tokens":4096,"max_output_tokens":2048}"#;
+        let response = br#"{"error":{"code":"unknown_parameter","message":"Unknown parameter: max_tokens. Use max_output_tokens instead."}}"#;
+        assert!(normalize_openai_responses_rejected_field_retry_body(
+            StatusCode::BAD_REQUEST,
+            body,
+            response,
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    fn composes_distinct_rejected_field_retries() {
+        let initial = br#"{"max_output_tokens":2048,"input":[{"type":"function_call","namespace":"keep","arguments":"{}"},{"type":"custom_tool_call","namespace":"remove","input":"{}"}]}"#;
+        let namespace_response = br#"{"error":{"code":"unknown_parameter","message":"Unknown parameter: 'input[1].namespace'.","param":"input[1].namespace"}}"#;
+        let max_tokens_response = br#"{"error":{"code":"unsupported_parameter","message":"Unsupported parameter: max_output_tokens","param":"max_output_tokens"}}"#;
+        let mut state = OpenAIResponsesRejectedFieldRetryState::new(initial);
+
+        let (without_namespace, _) = normalize_openai_responses_rejected_field_retry_body(
+            StatusCode::BAD_REQUEST,
+            initial,
+            namespace_response,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(state.allow(&without_namespace));
+        let first_retry: Value = serde_json::from_slice(&without_namespace).unwrap();
+        assert!(first_retry.pointer("/input/1/namespace").is_none());
+        assert_eq!(
+            first_retry.get("max_output_tokens").and_then(Value::as_u64),
+            Some(2048)
+        );
+
+        let (without_both, _) = normalize_openai_responses_rejected_field_retry_body(
+            StatusCode::BAD_REQUEST,
+            &without_namespace,
+            max_tokens_response,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(state.allow(&without_both));
+        let second_retry: Value = serde_json::from_slice(&without_both).unwrap();
+        assert!(second_retry.pointer("/input/1/namespace").is_none());
+        assert!(second_retry.get("max_output_tokens").is_none());
+    }
+
+    #[test]
+    fn removes_only_rejected_tool_call_namespace() {
+        let body = br#"{"input":[{"type":"function_call","namespace":"collaboration"},{"type":"message","namespace":"keep"}]}"#;
+        let response = br#"{"error":{"code":"unsupported_parameter","param":"input[0].namespace","message":"Unsupported parameter"}}"#;
+        let (retry, _) = normalize_openai_responses_rejected_field_retry_body(
+            StatusCode::BAD_REQUEST,
+            body,
+            response,
+        )
+        .unwrap()
+        .unwrap();
+        let retry: Value = serde_json::from_slice(&retry).unwrap();
+        assert!(retry.pointer("/input/0/namespace").is_none());
+        assert_eq!(
+            retry.pointer("/input/1/namespace").and_then(Value::as_str),
+            Some("keep")
+        );
+    }
+
+    #[test]
+    fn retry_state_rejects_duplicate_and_seventh_mutation() {
+        let initial = br#"{"input":[]}"#;
+        let mut state = OpenAIResponsesRejectedFieldRetryState::new(initial);
+        assert!(!state.allow(initial));
+        for attempt in 0..MAX_OPENAI_RESPONSES_REJECTED_FIELD_RETRIES {
+            assert!(state.allow(format!(r#"{{"attempt":{attempt}}}"#).as_bytes()));
+        }
+        assert!(!state.allow(br#"{"attempt":99}"#));
+    }
 }
 
 async fn proxy_request_with_account_pool(
@@ -22694,6 +25079,9 @@ async fn proxy_request_with_account_pool(
             );
 
             let mut single_account_status_retry_attempt = 0usize;
+            let mut upstream_request_body = request.body.clone();
+            let mut rejected_field_retry_state = is_responses_request(&request.target)
+                .then(|| OpenAIResponsesRejectedFieldRetryState::new(&upstream_request_body));
             loop {
                 let upstream_send_started_at = Instant::now();
                 legacy_debug_log(
@@ -22712,7 +25100,7 @@ async fn proxy_request_with_account_pool(
                     &request.method,
                     &upstream_target,
                     &request.headers,
-                    &request.body,
+                    &upstream_request_body,
                     &account,
                     collection.upstream_proxy_url.as_deref(),
                     upstream_connect_timeout,
@@ -22848,7 +25236,7 @@ async fn proxy_request_with_account_pool(
                                 &request.method,
                                 &upstream_target,
                                 &request.headers,
-                                &request.body,
+                                &upstream_request_body,
                                 &account,
                                 collection.upstream_proxy_url.as_deref(),
                                 upstream_connect_timeout,
@@ -22940,6 +25328,34 @@ async fn proxy_request_with_account_pool(
 
                 let status = response.status();
                 let body = response.text().await.unwrap_or_default();
+                if let Some(state) = rejected_field_retry_state.as_mut() {
+                    if let Some((next_body, reason)) =
+                        normalize_openai_responses_rejected_field_retry_body(
+                            status,
+                            &upstream_request_body,
+                            body.as_bytes(),
+                        )
+                        .map_err(|message| ProxyDispatchError {
+                            status: StatusCode::BAD_REQUEST.as_u16(),
+                            message,
+                            account_id: Some(account.id.clone()),
+                            account_email: Some(account.email.clone()),
+                            error_category: Some("bad_request".to_string()),
+                        })?
+                    {
+                        if state.allow(&next_body) {
+                            legacy_debug_log(
+                                collection.debug_logs,
+                                format!(
+                                    "responses_rejected_field_retry account_id={} attempt={} reason={}",
+                                    account.id, state.attempts, reason
+                                ),
+                            );
+                            upstream_request_body = next_body;
+                            continue;
+                        }
+                    }
+                }
                 let category = classify_upstream_error_category(status, &body);
                 let message = if category == Some("image_generation_not_enabled") {
                     friendly_image_generation_capability_error(&account.email)
@@ -23554,8 +25970,16 @@ async fn connect_upstream_websocket(
         WebSocketConnectError::upstream(format!("创建上游 WebSocket 请求失败: {}", e))
     })?;
 
+    let session_id = header_value(&request.headers, "session-id")
+        .or_else(|| header_value(&request.headers, "session_id"));
     for (name, value) in &request.headers {
         if should_skip_websocket_upstream_header(name.as_str()) {
+            continue;
+        }
+        if matches!(name.as_str(), "session_id" | "session-id") {
+            continue;
+        }
+        if !account.is_api_key_auth() && matches!(name.as_str(), "user-agent" | "originator") {
             continue;
         }
         let header_name = WsHeaderName::from_bytes(name.as_bytes()).map_err(|e| {
@@ -23573,18 +25997,22 @@ async fn connect_upstream_websocket(
         websocket_header_value(format!("Bearer {}", upstream_token))
             .map_err(WebSocketConnectError::upstream)?,
     );
-    if !account.is_api_key_auth() && header_value(&request.headers, "user-agent").is_none() {
+    if !account.is_api_key_auth() {
         upstream_request.headers_mut().insert(
             "User-Agent",
             websocket_header_value(DEFAULT_CODEX_USER_AGENT)
                 .map_err(WebSocketConnectError::upstream)?,
         );
-    }
-    if !account.is_api_key_auth() && header_value(&request.headers, "originator").is_none() {
         upstream_request.headers_mut().insert(
             "Originator",
             websocket_header_value(DEFAULT_CODEX_ORIGINATOR)
                 .map_err(WebSocketConnectError::upstream)?,
+        );
+    }
+    if let Some(session_id) = session_id {
+        upstream_request.headers_mut().insert(
+            "Session-Id",
+            websocket_header_value(session_id).map_err(WebSocketConnectError::upstream)?,
         );
     }
     if !account.is_api_key_auth() {
@@ -23928,6 +26356,9 @@ fn websocket_capture_from_message(message: &Message, capture: &mut ResponseCaptu
     }
     if capture.response_id.is_none() {
         capture.response_id = extract_response_id(&value);
+    }
+    if capture.response_model.is_none() {
+        capture.response_model = extract_response_model(&value);
     }
 }
 
@@ -24320,6 +26751,7 @@ async fn handle_websocket_connection(
         api_key_label: resolved_api_key.label.clone(),
     };
     let stats_service_tier = service_tier_from_request_body(&parsed.body);
+    let stats_reasoning_effort = reasoning_effort_from_request_body(&parsed.body);
     let routing_hint = build_request_routing_hint(&parsed);
 
     match proxy_websocket_with_account_pool(
@@ -24347,6 +26779,10 @@ async fn handle_websocket_connection(
                 }),
             )
             .await?;
+            let response_model_id = stats_model_id_from_response_capture(
+                stats_context.model_id.as_str(),
+                &bridge_result.capture,
+            );
             if let Some(upstream_error) = bridge_result.upstream_error {
                 mark_account_failure(
                     &account,
@@ -24383,7 +26819,7 @@ async fn handle_websocket_connection(
                     Some(account_email.as_str()),
                     Some(stats_context.api_key_id.as_str()),
                     Some(stats_context.api_key_label.as_str()),
-                    Some(stats_context.model_id.as_str()),
+                    Some(response_model_id.as_str()),
                     stats_context.request_kind,
                     false,
                     Some(upstream_error.category.as_str()),
@@ -24391,6 +26827,7 @@ async fn handle_websocket_connection(
                     bridge_result.capture.usage,
                     RequestStatsMeta {
                         service_tier: stats_service_tier.as_deref(),
+                        reasoning_effort: stats_reasoning_effort.as_deref(),
                         ..RequestStatsMeta::default()
                     },
                 )
@@ -24424,7 +26861,7 @@ async fn handle_websocket_connection(
                 Some(account_email.as_str()),
                 Some(stats_context.api_key_id.as_str()),
                 Some(stats_context.api_key_label.as_str()),
-                Some(stats_context.model_id.as_str()),
+                Some(response_model_id.as_str()),
                 stats_context.request_kind,
                 true,
                 None,
@@ -24432,6 +26869,7 @@ async fn handle_websocket_connection(
                 bridge_result.capture.usage,
                 RequestStatsMeta {
                     service_tier: stats_service_tier.as_deref(),
+                    reasoning_effort: stats_reasoning_effort.as_deref(),
                     ..RequestStatsMeta::default()
                 },
             )
@@ -24469,6 +26907,7 @@ async fn handle_websocket_connection(
                 None,
                 RequestStatsMeta {
                     service_tier: stats_service_tier.as_deref(),
+                    reasoning_effort: stats_reasoning_effort.as_deref(),
                     ..RequestStatsMeta::default()
                 },
             )
@@ -24650,6 +27089,58 @@ async fn handle_connection(
         return Ok(());
     };
     touch_local_access_api_key(&resolved_api_key.id).await;
+    let started_at = Instant::now();
+
+    if !is_local_models_request(&parsed.target) {
+        if let Some((token_used, token_limit)) = api_key_token_limit_exceeded(&resolved_api_key) {
+            let request_kind = request_kind_from_target(&parsed.target);
+            let model_id = stats_model_id_for_request_kind(&parsed.body, request_kind);
+            let message = format!(
+                "API key token limit exceeded ({} of {} tokens used)",
+                token_used, token_limit
+            );
+            let latency_ms = started_at.elapsed().as_millis() as u64;
+            write_json_error_response(
+                &mut stream,
+                Some(&addr),
+                Some(&parsed),
+                429,
+                "Too Many Requests",
+                message.as_str(),
+                None,
+                None,
+                Some(latency_ms),
+            )
+            .await?;
+            let stats_service_tier = service_tier_from_request_body(&parsed.body);
+            if let Err(err) = record_request_stats_with_meta(
+                None,
+                None,
+                Some(resolved_api_key.id.as_str()),
+                Some(resolved_api_key.label.as_str()),
+                Some(model_id.as_str()),
+                request_kind,
+                false,
+                Some("token_limit_exceeded"),
+                latency_ms,
+                None,
+                RequestStatsMeta {
+                    http_status: Some(429),
+                    error_message: Some(message.as_str()),
+                    service_tier: stats_service_tier.as_deref(),
+                    ..RequestStatsMeta::default()
+                },
+            )
+            .await
+            {
+                logger::log_codex_api_warn(&format!(
+                    "[CodexLocalAccess] failed to record token-limit rejection: {}",
+                    err
+                ));
+            }
+            return Ok(());
+        }
+    }
 
     if is_websocket_upgrade_request(&parsed) {
         if !is_backend_codex_responses_websocket_request(&parsed.target)
@@ -24692,7 +27183,14 @@ async fn handle_connection(
 
         let model_ids = visible_codex_model_ids_for_api_key(&collection, &resolved_api_key, None);
         let response_body = if codex_protocol::is_codex_client_models_request(&parsed.target) {
-            build_codex_client_models_response(&model_ids)
+            let windows = model_context_windows_for_account_ids(&scoped_collection_account_ids(
+                &collection,
+                &resolved_api_key,
+            ));
+            apply_explicit_context_windows_to_client_models(
+                build_codex_client_models_response(&model_ids),
+                &windows,
+            )
         } else {
             build_local_models_response(&model_ids)
         };
@@ -24704,7 +27202,6 @@ async fn handle_connection(
         return Ok(());
     }
 
-    let started_at = Instant::now();
     if collection.image_generation_mode == CodexLocalAccessImageGenerationMode::Disabled
         && (is_images_generations_request(&parsed.target)
             || is_images_edits_request(&parsed.target))
@@ -24726,6 +27223,7 @@ async fn handle_connection(
         )
         .await?;
         let stats_service_tier = service_tier_from_request_body(&parsed.body);
+        let stats_reasoning_effort = reasoning_effort_from_request_body(&parsed.body);
         if let Err(err) = record_request_stats_with_meta(
             None,
             None,
@@ -24739,6 +27237,7 @@ async fn handle_connection(
             None,
             RequestStatsMeta {
                 service_tier: stats_service_tier.as_deref(),
+                reasoning_effort: stats_reasoning_effort.as_deref(),
                 ..RequestStatsMeta::default()
             },
         )
@@ -24775,6 +27274,7 @@ async fn handle_connection(
         )
         .await?;
         let stats_service_tier = service_tier_from_request_body(&parsed.body);
+        let stats_reasoning_effort = reasoning_effort_from_request_body(&parsed.body);
         if let Err(stats_err) = record_request_stats_with_meta(
             None,
             None,
@@ -24788,6 +27288,7 @@ async fn handle_connection(
             None,
             RequestStatsMeta {
                 service_tier: stats_service_tier.as_deref(),
+                reasoning_effort: stats_reasoning_effort.as_deref(),
                 ..RequestStatsMeta::default()
             },
         )
@@ -24856,6 +27357,7 @@ async fn handle_connection(
     let stats_context =
         build_request_stats_context(&prepared_request, &response_adapter, &resolved_api_key);
     let stats_service_tier = service_tier_from_request_body(&prepared_request.body);
+    let stats_reasoning_effort = reasoning_effort_from_request_body(&prepared_request.body);
     legacy_debug_log(
         collection.debug_logs,
         format!(
@@ -24928,6 +27430,7 @@ async fn handle_connection(
                             None,
                             RequestStatsMeta {
                                 service_tier: stats_service_tier.as_deref(),
+                                reasoning_effort: stats_reasoning_effort.as_deref(),
                                 ..RequestStatsMeta::default()
                             },
                         )
@@ -24942,6 +27445,10 @@ async fn handle_connection(
                     return Err(err);
                 }
             };
+            let response_model_id = stats_model_id_from_response_capture(
+                stats_context.model_id.as_str(),
+                &response_capture,
+            );
             if let Some(response_id) = response_capture.response_id.as_deref() {
                 bind_response_affinity(response_id, &account_id).await;
             }
@@ -24959,7 +27466,7 @@ async fn handle_connection(
                 Some(account_email.as_str()),
                 Some(stats_context.api_key_id.as_str()),
                 Some(stats_context.api_key_label.as_str()),
-                Some(stats_context.model_id.as_str()),
+                Some(response_model_id.as_str()),
                 stats_context.request_kind,
                 true,
                 None,
@@ -24967,6 +27474,7 @@ async fn handle_connection(
                 response_capture.usage,
                 RequestStatsMeta {
                     service_tier: stats_service_tier.as_deref(),
+                    reasoning_effort: stats_reasoning_effort.as_deref(),
                     ..RequestStatsMeta::default()
                 },
             )
@@ -25045,6 +27553,7 @@ async fn handle_connection(
                 None,
                 RequestStatsMeta {
                     service_tier: stats_service_tier.as_deref(),
+                    reasoning_effort: stats_reasoning_effort.as_deref(),
                     ..RequestStatsMeta::default()
                 },
             )
@@ -25062,6 +27571,7 @@ async fn handle_connection(
 
 #[cfg(test)]
 mod tests {
+    const CODEX_TEST_MODEL_ID: &str = "custom-model";
 
     #[test]
     fn sidecar_scheduler_state_updates_runtime_cooldown_and_health() {
@@ -25157,6 +27667,99 @@ mod tests {
     }
 
     #[test]
+    fn catalog_context_windows_keep_official_and_override_third_party() {
+        let official = super::ProviderGatewayModelSlot {
+            client_model: "gpt-5.4".to_string(),
+            upstream_model: "gpt-5.4".to_string(),
+        };
+        let remapped = super::ProviderGatewayModelSlot {
+            client_model: "gpt-5.6-sol".to_string(),
+            upstream_model: "custom-flash".to_string(),
+        };
+        let deepseek = super::ProviderGatewayModelSlot {
+            client_model: "gpt-5.5".to_string(),
+            upstream_model: "deepseek-v4-flash".to_string(),
+        };
+        let catalog = serde_json::json!({
+            "models": [
+                { "slug": "gpt-5.4", "context_window": 272000, "max_context_window": 272000 },
+                { "slug": "gpt-5.6-sol", "context_window": 372000, "max_context_window": 372000 },
+                { "slug": "gpt-5.5", "context_window": 1048576, "max_context_window": 1048576 }
+            ]
+        })
+        .to_string();
+        let mut explicit = std::collections::HashMap::new();
+        explicit.insert("custom-flash".to_string(), 900_000);
+        let decorated = super::decorate_catalog_context_windows(
+            &catalog,
+            &[official, remapped, deepseek],
+            &explicit,
+            Some(516_000),
+        )
+        .expect("decorate catalog");
+        let parsed: serde_json::Value = serde_json::from_str(&decorated).expect("parse decorated");
+        let window = |slug: &str| {
+            parsed["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|model| model["slug"] == slug)
+                .and_then(|model| model["context_window"].as_i64())
+        };
+        assert_eq!(window("gpt-5.4"), Some(272000));
+        assert_eq!(window("gpt-5.6-sol"), Some(900_000));
+        assert_eq!(window("gpt-5.5"), Some(1048576));
+    }
+
+    #[test]
+    fn api_service_catalog_applies_explicit_windows_and_keeps_official_defaults() {
+        let catalog = super::build_codex_client_models_response(&[
+            "gpt-5.4".to_string(),
+            "gpt-5.6-sol".to_string(),
+        ]);
+        let official_window = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["slug"] == "gpt-5.4")
+            .and_then(|model| model["context_window"].as_i64());
+        let mut windows = std::collections::HashMap::new();
+        windows.insert("gpt-5.6-sol".to_string(), 900_000);
+        let decorated = super::apply_explicit_context_windows_to_client_models(catalog, &windows);
+        let window = |slug: &str| {
+            decorated["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|model| model["slug"] == slug)
+                .and_then(|model| model["context_window"].as_i64())
+        };
+        assert_eq!(window("gpt-5.4"), official_window);
+        assert_eq!(window("gpt-5.6-sol"), Some(900_000));
+    }
+
+    #[test]
+    fn sidecar_account_manifest_includes_model_context_windows() {
+        let mut account = crate::models::codex::CodexAccount::new_api_key(
+            "deepseek-window-1".to_string(),
+            "deepseek@example.com".to_string(),
+            "sk-test".to_string(),
+            crate::models::codex::CodexApiProviderMode::Custom,
+            Some("https://api.deepseek.com".to_string()),
+            Some("deepseek".to_string()),
+            Some("DeepSeek".to_string()),
+            vec!["deepseek-v4-flash".to_string()],
+        );
+        account
+            .api_model_context_windows
+            .insert("gpt-5.6-sol".to_string(), 900_000);
+        let collection = test_local_access_collection(vec![account.id.clone()]);
+        let manifest =
+            super::sidecar_account_manifest_value(&account, Some("auth.json"), &collection);
+        assert_eq!(manifest["modelContextWindows"]["gpt-5.6-sol"], 900_000);
+    }
+
+    #[test]
     fn sidecar_localized_messages_include_chinese_and_english() {
         let value =
             super::sidecar_localized_messages("codex.localAccess.gatewayErrors.authUnavailable");
@@ -25202,6 +27805,103 @@ mod tests {
     }
 
     #[test]
+    fn account_window_stats_match_local_account_id_not_shared_team_id() {
+        // Multiple members can share one official Team/Workspace account_id.
+        // Request logs must remain isolated by the local account record ID.
+        assert!(super::account_window_stat_identity_matches(
+            "codex-member-a",
+            "codex-member-a"
+        ));
+        assert!(super::account_window_stat_identity_matches(
+            "codex-member-b",
+            "codex-member-b"
+        ));
+        assert!(!super::account_window_stat_identity_matches(
+            "codex-member-a",
+            "codex-member-b"
+        ));
+        assert!(!super::account_window_stat_identity_matches(
+            "codex-member-a",
+            ""
+        ));
+    }
+
+    #[test]
+    fn account_window_stats_isolate_local_accounts_with_shared_team_id() {
+        let dir = make_temp_dir("codex-local-access-window-identity");
+        let db_path = dir.join("request_logs.sqlite");
+        let conn = open_local_access_logs_db_once(&db_path, true).expect("open logs db");
+        let mut events = Vec::new();
+        for (request_id, account_id, input_tokens) in [
+            ("req-member-a", "local-member-a", 11),
+            ("req-member-b", "local-member-b", 22),
+        ] {
+            let usage = UsageCapture {
+                input_tokens,
+                output_tokens: 1,
+                total_tokens: input_tokens + 1,
+                cached_tokens: 0,
+                reasoning_tokens: 0,
+                token_breakdown: None,
+            };
+            let event = append_usage_event(
+                &mut events,
+                1_700_000_000_000,
+                Some(request_id),
+                Some(account_id),
+                Some("shared-team@example.com"),
+                Some("key-1"),
+                Some("shared-team"),
+                None,
+                Some("gpt-5.4"),
+                Some(CodexLocalAccessGatewayMode::Sidecar),
+                CodexLocalAccessRequestKind::Text,
+                None,
+                None,
+                true,
+                Some(200),
+                None,
+                None,
+                1,
+                Some(&usage),
+                None,
+                1,
+                0.0,
+            );
+            insert_local_access_usage_event(&conn, &event).expect("insert request log");
+        }
+
+        let rows = super::query_local_access_account_window_stats_from_conn(
+            &conn,
+            vec![
+                CodexLocalAccessAccountWindowQuery {
+                    account_id: "local-member-a".to_string(),
+                    window_key: "primary".to_string(),
+                    start_at: 1_699_999_999_000,
+                    end_at: 1_700_000_001_000,
+                },
+                CodexLocalAccessAccountWindowQuery {
+                    account_id: "local-member-b".to_string(),
+                    window_key: "primary".to_string(),
+                    start_at: 1_699_999_999_000,
+                    end_at: 1_700_000_001_000,
+                },
+            ],
+        )
+        .expect("query account window stats");
+
+        let stats = rows
+            .into_iter()
+            .map(|row| (row.account_id, row.input_tokens))
+            .collect::<HashMap<_, _>>();
+        assert_eq!(stats.get("local-member-a"), Some(&11));
+        assert_eq!(stats.get("local-member-b"), Some(&22));
+
+        drop(conn);
+        fs::remove_dir_all(dir).expect("cleanup logs db");
+    }
+
+    #[test]
     fn port_in_reserved_ranges_detects_membership() {
         assert!(super::port_in_reserved_ranges(1450, &[(1400, 1500)]));
         assert!(!super::port_in_reserved_ranges(1399, &[(1400, 1500)]));
@@ -25225,17 +27925,34 @@ mod tests {
             "msg={msg}"
         );
     }
+
+    #[test]
+    fn sidecar_bind_errors_are_retryable() {
+        assert!(super::is_retryable_sidecar_bind_error(
+            r#"API 服务 sidecar 在 ready 前退出: exit status: 1; ready_seen=false, last_stdout={"message":"listen tcp 127.0.0.1:61331: bind: An attempt was made to access a socket in a way forbidden by its access permissions.","type":"error"}, last_stderr=未捕获 stderr"#
+        ));
+        assert!(super::is_retryable_sidecar_bind_error(
+            "listen tcp 127.0.0.1:61331: bind: address already in use"
+        ));
+        assert!(!super::is_retryable_sidecar_bind_error(
+            "API 服务 sidecar 配置文件解析失败"
+        ));
+    }
+
     use base64::{engine::general_purpose, Engine as _};
     use ed25519_dalek::{pkcs8::EncodePrivateKey, SigningKey};
 
     use super::{
         account_model_rule_blocks_model, account_requires_bound_oauth_local_gateway,
-        account_requires_provider_gateway, account_upstream_base_url, align_codex_prompt_cache,
-        api_key_inherits_account_pool, api_key_priority_account_ids,
-        append_eligible_local_access_account_ids, append_usage_event, apply_codex_official_headers,
-        apply_routing_strategy, backup_current_profile_model_before_provider_gateway,
-        bound_oauth_quota_refresh_failures, bound_oauth_quota_reserve_blocks_account,
-        bridge_websocket_streams, build_account_scoped_upstream_body, build_base_url_with_host,
+        account_requires_provider_gateway, account_upstream_base_url, account_usage_priority,
+        add_api_key_token_usage, align_codex_prompt_cache, api_key_inherits_account_pool,
+        api_key_priority_account_ids, api_key_token_limit_exceeded,
+        append_eligible_local_access_account_ids, append_usage_event,
+        apply_account_usage_priority_ids, apply_codex_image_model_visibility,
+        apply_codex_official_headers, apply_routing_strategy,
+        backup_current_profile_model_before_provider_gateway, bound_oauth_quota_refresh_failures,
+        bound_oauth_quota_reserve_blocks_account, bridge_websocket_streams,
+        build_account_scoped_upstream_body, build_base_url_with_host,
         build_chat_completion_payload, build_chat_completion_stream_body,
         build_codex_client_models_response, build_collection_base_url, build_images_api_payload,
         build_local_access_api_key, build_local_models_response,
@@ -25274,12 +27991,12 @@ mod tests {
         read_http_request, read_request_log_reprice_batch, recompute_time_windows,
         recover_invalid_stats_file, remove_account_refs_from_collection,
         remove_codex_local_access_config, reprice_request_logs_for_collection,
-        request_image_generation_mode, request_ordered_account_ids,
-        resolve_effective_model_pricing, resolve_plan_rank, resolve_sidecar_upstream_base_url,
-        resolve_sidecar_upstream_base_url_with, resolve_supported_model_alias,
-        resolve_upstream_target, restore_config_toml_from_takeover_backup,
-        sanitize_collection_with_accounts, scutil_proxy_map,
-        selected_account_ids_have_image_generation_capacity,
+        request_image_generation_mode, request_logs_has_column, request_ordered_account_ids,
+        resolve_collection_api_key, resolve_effective_model_pricing, resolve_plan_rank,
+        resolve_sidecar_upstream_base_url, resolve_sidecar_upstream_base_url_with,
+        resolve_supported_model_alias, resolve_upstream_target,
+        restore_config_toml_from_takeover_backup, sanitize_collection_with_accounts,
+        scutil_proxy_map, selected_account_ids_have_image_generation_capacity,
         send_agent_identity_wakeup_request_with_base_urls,
         should_retry_single_account_upstream_status, should_treat_response_as_stream,
         should_try_next_account, sidecar_account_manifest_value,
@@ -25289,20 +28006,24 @@ mod tests {
         sidecar_client_api_keys, sidecar_codex_api_key_auth_id, sidecar_codex_key_config_value,
         sidecar_config_fingerprint, sidecar_local_account_usable_for_start,
         sidecar_payload_default_service_tier, sidecar_quota_reserve_snapshot_value,
-        sidecar_routing_strategy_value, sidecar_stable_id, supported_codex_model_ids,
+        sidecar_routing_strategy_value, sidecar_stable_id, sidecar_usage_event_is_client_canceled,
+        sidecar_usage_event_should_auto_restart, supported_codex_model_ids,
         system_proxy_target_scheme, system_proxy_value_url,
-        tool_declares_image_generation_capability, validate_api_key_account_scope_update,
-        validate_client_model_visible, validate_loaded_local_access_bound_oauth_account,
-        visible_codex_model_ids_for_api_key, visible_codex_model_ids_for_api_key_with_accounts,
-        websocket_accept_value, websocket_connect_error_from_http_response,
-        windows_proxy_url_from_server, windows_reg_dword_enabled, windows_reg_query_map,
+        tool_declares_image_generation_capability, usage_event_from_row,
+        validate_api_key_account_scope_update, validate_client_model_visible,
+        validate_loaded_local_access_bound_oauth_account, visible_codex_model_ids_for_api_key,
+        visible_codex_model_ids_for_api_key_with_accounts, websocket_accept_value,
+        websocket_connect_error_from_http_response, windows_proxy_url_from_server,
+        windows_reg_dword_enabled, windows_reg_query_map,
         write_local_access_profile_model_override, write_local_access_profile_takeover,
         write_provider_gateway_model_catalog, write_string_atomic, write_string_atomic_if_changed,
-        CodexLocalAccessCollection, CodexLocalAccessGatewayMode, CodexLocalAccessScope,
-        CodexModelProviderGatewayChatTestRequest, GatewayResponseAdapter, ParsedRequest,
-        ResolvedLocalApiKey, ResponseUsageCollector, RoutingCandidate, SidecarUsageDetails,
-        SidecarUsageEvent, UsageCapture, BOUND_OAUTH_QUOTA_RESERVE_MAX_SNAPSHOT_AGE_SECONDS,
-        CODEX_AUTO_REVIEW_MODEL_ID, CODEX_IMAGEGEN_ACTOR_HEADER, CODEX_IMAGE_MODEL_ID,
+        AccountUsagePriority, CodexLocalAccessCollection, CodexLocalAccessGatewayMode,
+        CodexLocalAccessScope, CodexModelProviderGatewayChatTestRequest, GatewayResponseAdapter,
+        ParsedRequest, ResolvedLocalApiKey, ResponseUsageCollector, RoutingCandidate,
+        SidecarUsageDetails, SidecarUsageEvent, UsageCapture,
+        BOUND_OAUTH_QUOTA_RESERVE_MAX_SNAPSHOT_AGE_SECONDS, CODEX_AUTO_REVIEW_MODEL_ID,
+        CODEX_IMAGEGEN_ACTOR_HEADER, CODEX_IMAGE_MODEL_ID,
+        CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE, CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE,
         CODEX_LOCAL_ACCESS_DISABLE_HOSTED_IMAGE_GENERATION_HEADER,
         CODEX_LOCAL_ACCESS_DISABLE_HOSTED_IMAGE_GENERATION_HEADER_VALUE,
         CODEX_LOCAL_ACCESS_MODEL_CATALOG_FILE, CODEX_PROFILE_AUTH_FILE, CODEX_PROFILE_CONFIG_FILE,
@@ -25320,12 +28041,12 @@ mod tests {
         CodexQuotaErrorInfo, CodexTokens,
     };
     use crate::models::codex_local_access::{
-        CodexLocalAccessAccountModelRule, CodexLocalAccessApiKey,
-        CodexLocalAccessClientBaseUrlHost, CodexLocalAccessCustomRoutingRule,
-        CodexLocalAccessImageGenerationMode, CodexLocalAccessProviderGateway,
-        CodexLocalAccessQuotaReserve, CodexLocalAccessRequestKind, CodexLocalAccessRoutingStrategy,
-        CodexLocalAccessStats, CodexLocalAccessStatsWindow, CodexLocalAccessTimeouts,
-        CodexLocalAccessUsageEvent,
+        CodexLocalAccessAccountModelRule, CodexLocalAccessAccountWindowQuery,
+        CodexLocalAccessApiKey, CodexLocalAccessClientBaseUrlHost,
+        CodexLocalAccessCustomRoutingRule, CodexLocalAccessImageGenerationMode,
+        CodexLocalAccessProviderGateway, CodexLocalAccessQuotaReserve, CodexLocalAccessRequestKind,
+        CodexLocalAccessRoutingStrategy, CodexLocalAccessStats, CodexLocalAccessStatsWindow,
+        CodexLocalAccessTimeouts, CodexLocalAccessUsageEvent, CodexTokenBreakdown,
     };
     use crate::models::{
         DefaultInstanceSettings, InstanceLaunchMode, InstanceProfile, InstanceStore,
@@ -25333,6 +28054,7 @@ mod tests {
     use futures_util::{SinkExt, StreamExt};
     use rand::rngs::OsRng;
     use reqwest::StatusCode;
+    use rusqlite::Connection;
     use serde_json::{json, Value};
     use std::{
         collections::{HashMap, HashSet},
@@ -25625,6 +28347,48 @@ mod tests {
         assert!(!collection.responses_websockets_enabled);
     }
 
+    #[test]
+    fn api_key_token_limit_defaults_and_accumulates_across_requests() {
+        let mut collection = test_local_access_collection(vec!["account-1".to_string()]);
+        let mut api_key = build_local_access_api_key(Some("Limited"));
+        api_key.id = "limited-key".to_string();
+        api_key.token_limit = Some(10_000_000);
+        collection.api_keys = vec![api_key];
+
+        assert!(add_api_key_token_usage(
+            &mut collection,
+            "limited-key",
+            4_000_000
+        ));
+        assert!(add_api_key_token_usage(
+            &mut collection,
+            "limited-key",
+            6_000_000
+        ));
+        let resolved = resolve_collection_api_key(&collection, collection.api_keys[0].key.as_str())
+            .expect("limited key should resolve");
+        assert_eq!(resolved.token_used, 10_000_000);
+        assert_eq!(
+            api_key_token_limit_exceeded(&resolved),
+            Some((10_000_000, 10_000_000))
+        );
+
+        let legacy_value = json!({
+            "id": "legacy-key",
+            "label": "Legacy",
+            "key": "legacy-secret",
+            "allowedModels": [],
+            "excludedModels": [],
+            "enabled": true,
+            "createdAt": 1,
+            "updatedAt": 1
+        });
+        let legacy_key: CodexLocalAccessApiKey =
+            serde_json::from_value(legacy_value).expect("legacy key should deserialize");
+        assert_eq!(legacy_key.token_limit, None);
+        assert_eq!(legacy_key.token_used, 0);
+    }
+
     fn test_oauth_account_with_quota(
         account_id: &str,
         hourly_percentage: i32,
@@ -25701,6 +28465,21 @@ mod tests {
             Some(false)
         );
 
+        collection.api_keys[0].token_limit = Some(10_000_000);
+        collection.api_keys[0].token_used = 2_500_000;
+        let limited = sidecar_api_key_manifest_values(&collection)
+            .into_iter()
+            .find(|value| value.get("key").and_then(Value::as_str) == Some("team-a-key"))
+            .expect("limited key should be emitted");
+        assert_eq!(
+            limited.get("tokenLimit").and_then(Value::as_u64),
+            Some(10_000_000)
+        );
+        assert_eq!(
+            limited.get("tokenUsed").and_then(Value::as_u64),
+            Some(2_500_000)
+        );
+
         collection.bound_oauth_account_id = Some("oauth-account".to_string());
         let oauth_bound = sidecar_api_key_manifest_values(&collection)
             .into_iter()
@@ -25750,6 +28529,8 @@ mod tests {
             model_prefix: None,
             allowed_models: Vec::new(),
             excluded_models: Vec::new(),
+            token_limit: None,
+            token_used: 0,
         };
 
         assert_eq!(
@@ -26034,6 +28815,98 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
     }
 
     #[test]
+    fn official_deepseek_responses_uses_shell_remap_gateway() {
+        let mut account = CodexAccount::new_api_key(
+            "local-account-id".to_string(),
+            "deepseek@example.com".to_string(),
+            "sk-test".to_string(),
+            CodexApiProviderMode::Custom,
+            Some("https://api.deepseek.com".to_string()),
+            Some("deepseek".to_string()),
+            Some("DeepSeek".to_string()),
+            vec![
+                "deepseek-v4-flash".to_string(),
+                "deepseek-v4-pro".to_string(),
+            ],
+        );
+        account.api_wire_api = Some("responses".to_string());
+        account.api_sync_model_catalog_to_codex = true;
+
+        assert!(account_requires_provider_gateway(&account));
+        assert_eq!(
+            provider_gateway_model_slots(&provider_gateway_models_for_account(&account))
+                .iter()
+                .map(|slot| (slot.client_model.as_str(), slot.upstream_model.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("gpt-5.5", "deepseek-v4-flash"),
+                ("gpt-5.4", "deepseek-v4-pro"),
+            ]
+        );
+
+        account.api_instance_access_mode = Some("direct".to_string());
+        assert!(!account_requires_provider_gateway(&account));
+
+        account.api_instance_access_mode = Some("cdp".to_string());
+        assert!(!account_requires_provider_gateway(&account));
+    }
+
+    #[test]
+    fn official_template_catalog_keeps_shell_slug_and_upstream_metadata() {
+        let slots = provider_gateway_model_slots(&[
+            "deepseek-v4-flash".to_string(),
+            "deepseek-v4-pro".to_string(),
+        ]);
+        let official = r#"{
+            "models": [
+                {
+                    "slug": "deepseek-v4-flash",
+                    "display_name": "DeepSeek-V4-Flash",
+                    "apply_patch_tool_type": "freeform",
+                    "shell_type": "shell_command",
+                    "base_instructions": "flash-instr"
+                },
+                {
+                    "slug": "deepseek-v4-pro",
+                    "display_name": "DeepSeek-V4-Pro",
+                    "apply_patch_tool_type": "freeform",
+                    "shell_type": "shell_command",
+                    "base_instructions": "pro-instr"
+                }
+            ]
+        }"#;
+        let json = super::build_official_template_mapped_catalog_json(&slots, official)
+            .expect("build mapped catalog");
+        let catalog: Value = serde_json::from_str(&json).expect("parse mapped catalog");
+        let models = catalog
+            .get("models")
+            .and_then(Value::as_array)
+            .expect("models");
+        assert_eq!(
+            models[0].get("slug").and_then(Value::as_str),
+            Some("gpt-5.5")
+        );
+        assert_eq!(
+            models[0].get("display_name").and_then(Value::as_str),
+            Some("DeepSeek-V4-Flash")
+        );
+        assert_eq!(
+            models[0]
+                .get("apply_patch_tool_type")
+                .and_then(Value::as_str),
+            Some("freeform")
+        );
+        assert_eq!(
+            models[1].get("slug").and_then(Value::as_str),
+            Some("gpt-5.4")
+        );
+        assert_eq!(
+            models[1].get("display_name").and_then(Value::as_str),
+            Some("DeepSeek-V4-Pro")
+        );
+    }
+
+    #[test]
     fn responses_bound_oauth_api_key_uses_local_access_pool() {
         let mut account = CodexAccount::new_api_key(
             "local-account-id".to_string(),
@@ -26273,7 +29146,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             .collect::<Vec<_>>();
         backup_current_profile_model_before_provider_gateway(&profile_dir, &client_models)
             .expect("track provider models");
-        write_local_access_profile_model_override(&profile_dir, "gpt-5.6-sol")
+        write_local_access_profile_model_override(&profile_dir, "gpt-5.5")
             .expect("write model override");
         write_provider_gateway_model_catalog(&profile_dir, &slots)
             .expect("write provider model catalog");
@@ -26288,8 +29161,8 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             .and_then(Value::as_array)
             .expect("models should be an array");
         for (model_id, display_name) in [
-            ("gpt-5.6-sol", "deepseek-v4-pro"),
-            ("gpt-5.6-terra", "deepseek-v4-flash"),
+            ("gpt-5.5", "deepseek-v4-flash"),
+            ("gpt-5.4", "deepseek-v4-pro"),
         ] {
             assert!(models.iter().any(|model| {
                 model.get("slug").and_then(Value::as_str) == Some(model_id)
@@ -26303,7 +29176,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             "model_catalog_json = \"{}\"",
             CODEX_PROVIDER_MODEL_CATALOG_FILE
         )));
-        assert!(config.contains("model = \"gpt-5.6-sol\""));
+        assert!(config.contains("model = \"gpt-5.5\""));
 
         cleanup_provider_gateway_profile_model_overrides(&profile_dir).expect("cleanup overrides");
 
@@ -26311,7 +29184,12 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             fs::read_to_string(profile_dir.join(CODEX_PROFILE_CONFIG_FILE)).expect("read config");
         assert!(!config.contains("model_catalog_json"));
         assert!(!config.contains("model = \"gpt-5.6-sol\""));
-        assert!(!profile_dir.join(CODEX_PROVIDER_MODEL_CATALOG_FILE).exists());
+        assert!(!profile_dir
+            .join(CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE)
+            .exists());
+        assert!(!profile_dir
+            .join(CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE)
+            .exists());
         assert!(!profile_dir.join(CODEX_PROVIDER_MODEL_BACKUP_FILE).exists());
 
         let _ = fs::remove_dir_all(&profile_dir);
@@ -26326,7 +29204,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
         fs::create_dir_all(&profile_dir).expect("create temp profile");
 
         fs::write(
-            profile_dir.join(CODEX_PROVIDER_MODEL_CATALOG_FILE),
+            profile_dir.join(CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE),
             r#"{"models":[{"slug":"deepseek-v4-pro"},{"slug":"deepseek-v4-flash"}]}"#,
         )
         .expect("write stale model catalog");
@@ -26341,7 +29219,12 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
 
         cleanup_provider_gateway_profile_model_overrides(&profile_dir).expect("cleanup overrides");
 
-        assert!(!profile_dir.join(CODEX_PROVIDER_MODEL_CATALOG_FILE).exists());
+        assert!(!profile_dir
+            .join(CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE)
+            .exists());
+        assert!(!profile_dir
+            .join(CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE)
+            .exists());
         let config =
             fs::read_to_string(profile_dir.join(CODEX_PROFILE_CONFIG_FILE)).expect("read config");
         assert!(!config.contains("model_catalog_json"));
@@ -26502,12 +29385,14 @@ wire_api = "responses"
                 priority: 10,
                 weight: 2,
                 is_backup: false,
+                is_preferred: false,
             },
             CodexLocalAccessCustomRoutingRule {
                 account_id: "account-c".to_string(),
                 priority: 5,
                 weight: 1,
                 is_backup: false,
+                is_preferred: false,
             },
         ];
         collection.account_model_rules = vec![CodexLocalAccessAccountModelRule {
@@ -26687,6 +29572,8 @@ wire_api = "responses"
             model_prefix: None,
             allowed_models: Vec::new(),
             excluded_models: Vec::new(),
+            token_limit: None,
+            token_used: 0,
         };
 
         let models = visible_codex_model_ids_for_api_key_with_accounts(
@@ -26728,6 +29615,25 @@ wire_api = "responses"
         assert_ne!(
             sidecar_config_fingerprint(config, manifest_b),
             sidecar_config_fingerprint(config, manifest_c)
+        );
+    }
+
+    #[test]
+    fn sidecar_fingerprint_ignores_token_usage_but_tracks_token_limit() {
+        let config = r#"{"host":"127.0.0.1","port":58393}"#;
+        let manifest_a = r#"{"apiKeys":[{"id":"key-1","tokenLimit":1000,"tokenUsed":100}]}"#;
+        let manifest_b = r#"{"apiKeys":[{"id":"key-1","tokenLimit":1000,"tokenUsed":900}]}"#;
+        let manifest_c = r#"{"apiKeys":[{"id":"key-1","tokenLimit":2000,"tokenUsed":900}]}"#;
+
+        assert_eq!(
+            sidecar_config_fingerprint(config, manifest_a),
+            sidecar_config_fingerprint(config, manifest_b),
+            "usage updates must not restart active sidecar streams"
+        );
+        assert_ne!(
+            sidecar_config_fingerprint(config, manifest_a),
+            sidecar_config_fingerprint(config, manifest_c),
+            "limit changes must restart the sidecar to apply the new policy"
         );
     }
 
@@ -27367,6 +30273,14 @@ wire_api = "responses"
             Some(4_102_444_800i64)
         );
         assert_eq!(
+            auth_json.get("refresh_token").and_then(Value::as_str),
+            Some("")
+        );
+        assert_eq!(
+            auth_json.get("refresh_owner").and_then(Value::as_str),
+            Some("cockpit_token_authority")
+        );
+        assert_eq!(
             auth_json.get("websockets").and_then(Value::as_bool),
             Some(false)
         );
@@ -27533,6 +30447,8 @@ wire_api = "responses"
             model_prefix: None,
             allowed_models: Vec::new(),
             excluded_models: Vec::new(),
+            token_limit: None,
+            token_used: 0,
             enabled: true,
             created_at: 0,
             updated_at: 0,
@@ -27560,7 +30476,7 @@ wire_api = "responses"
 
     #[test]
     fn sidecar_auth_json_marks_personal_access_token_accounts() {
-        let account = CodexAccount::new(
+        let mut account = CodexAccount::new(
             "account-at".to_string(),
             "at@example.com".to_string(),
             CodexTokens {
@@ -27598,6 +30514,17 @@ wire_api = "responses"
         assert_eq!(
             auth_json.get("refresh_token").and_then(Value::as_str),
             Some("")
+        );
+        assert!(
+            auth_json.get("account_id").is_none(),
+            "Cockpit storage id must not be used as ChatGPT account id"
+        );
+
+        account.account_id = Some("workspace-at".to_string());
+        let auth_json = sidecar_auth_json_for_account(&account, &collection, None);
+        assert_eq!(
+            auth_json.get("account_id").and_then(Value::as_str),
+            Some("workspace-at")
         );
     }
 
@@ -27727,12 +30654,30 @@ wire_api = "responses"
                 refresh_token: None,
             },
         );
+        let expired_id_refreshable_account = CodexAccount::new(
+            "account-expired-id-refreshable".to_string(),
+            "expired-id-refreshable@example.com".to_string(),
+            CodexTokens {
+                id_token: make_test_jwt(json!({
+                    "sub": "id-expired-refreshable",
+                    "exp": 1i64,
+                })),
+                access_token: make_test_jwt(json!({
+                    "sub": "access-fresh-refreshable",
+                    "exp": 4_102_444_800i64,
+                })),
+                refresh_token: Some("refresh-token".to_string()),
+            },
+        );
 
         assert!(!sidecar_account_needs_background_refresh(&expired_account));
         assert!(sidecar_account_needs_background_refresh(
             &expired_refreshable_account
         ));
         assert!(!sidecar_account_needs_background_refresh(&valid_account));
+        assert!(!sidecar_account_needs_background_refresh(
+            &expired_id_refreshable_account
+        ));
         assert!(!sidecar_local_account_usable_for_start(&expired_account));
         assert!(sidecar_local_account_usable_for_start(
             &expired_refreshable_account
@@ -27742,6 +30687,12 @@ wire_api = "responses"
         let mut reauth_account = expired_refreshable_account;
         reauth_account.requires_reauth = true;
         assert!(!sidecar_local_account_usable_for_start(&reauth_account));
+
+        let mut api_only_reauth_account = valid_account;
+        api_only_reauth_account.requires_reauth = true;
+        assert!(sidecar_local_account_usable_for_start(
+            &api_only_reauth_account
+        ));
     }
 
     fn test_instance(
@@ -28080,6 +31031,7 @@ wire_api = "responses"
             total_tokens: 3_000,
             cached_tokens: 400,
             reasoning_tokens: 0,
+            token_breakdown: None,
         };
         let pricing = model_pricing(
             "gpt-5.4",
@@ -28116,6 +31068,7 @@ wire_api = "responses"
             Some("gpt-5.4"),
             Some(CodexLocalAccessGatewayMode::Sidecar),
             CodexLocalAccessRequestKind::Text,
+            None,
             None,
             false,
             Some(502),
@@ -28154,6 +31107,104 @@ wire_api = "responses"
         assert_eq!(loaded.1, long_error);
         assert!(loaded.1.contains("tail-marker"));
         assert_eq!(loaded.2, 7);
+
+        drop(conn);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn request_log_db_persists_canonical_token_breakdown() {
+        let dir = make_temp_dir("codex-local-access-token-breakdown");
+        let db_path = dir.join("request_logs.sqlite");
+        let conn = open_local_access_logs_db_once(&db_path, true).expect("open logs db");
+        let mut breakdown = CodexTokenBreakdown::default();
+        breakdown.schema_version = 2;
+        breakdown.quality = "complete".to_string();
+        breakdown.total_tokens = 1_200;
+        breakdown.input.total_tokens = 1_000;
+        breakdown.input.uncached_tokens = 600;
+        breakdown.input.cache_read_tokens = 300;
+        breakdown.input.cache_write_tokens = 100;
+        breakdown.output.total_tokens = 200;
+        breakdown.output.non_reasoning_tokens = 150;
+        breakdown.output.reasoning_tokens = 50;
+        let usage = UsageCapture {
+            input_tokens: 1_000,
+            output_tokens: 200,
+            total_tokens: 1_200,
+            cached_tokens: 300,
+            reasoning_tokens: 50,
+            token_breakdown: Some(breakdown.clone()),
+        };
+        let mut events = Vec::new();
+        let event = append_usage_event(
+            &mut events,
+            1_700_000_000_000,
+            Some("req-token-breakdown"),
+            Some("acc-1"),
+            Some("user@example.com"),
+            Some("key-1"),
+            Some("Production Key"),
+            None,
+            Some("gpt-5.4"),
+            Some(CodexLocalAccessGatewayMode::Sidecar),
+            CodexLocalAccessRequestKind::Text,
+            None,
+            None,
+            true,
+            Some(200),
+            None,
+            None,
+            42,
+            Some(&usage),
+            None,
+            2,
+            0.0,
+        );
+        insert_local_access_usage_event(&conn, &event).expect("insert request log");
+
+        let loaded = conn
+            .query_row(
+                "SELECT * FROM request_logs WHERE request_id = ?1",
+                ["req-token-breakdown"],
+                usage_event_from_row,
+            )
+            .expect("read request log");
+        let loaded_breakdown = loaded.token_breakdown.expect("token breakdown");
+        assert_eq!(loaded_breakdown.schema_version, breakdown.schema_version);
+        assert_eq!(loaded_breakdown.quality, breakdown.quality);
+        assert_eq!(loaded_breakdown.total_tokens, breakdown.total_tokens);
+        assert_eq!(
+            loaded_breakdown.input.cache_read_tokens,
+            breakdown.input.cache_read_tokens
+        );
+        assert_eq!(
+            loaded_breakdown.input.cache_write_tokens,
+            breakdown.input.cache_write_tokens
+        );
+        assert_eq!(
+            loaded_breakdown.output.reasoning_tokens,
+            breakdown.output.reasoning_tokens
+        );
+
+        drop(conn);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn request_log_db_adds_token_breakdown_to_existing_schema() {
+        let dir = make_temp_dir("codex-local-access-token-breakdown-migration");
+        let db_path = dir.join("request_logs.sqlite");
+        let conn = Connection::open(&db_path).expect("open legacy logs db");
+        conn.execute_batch(
+            "CREATE TABLE request_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, event_key TEXT NOT NULL DEFAULT '', timestamp INTEGER NOT NULL DEFAULT 0)",
+        )
+        .expect("create legacy request logs table");
+        drop(conn);
+
+        let conn = open_local_access_logs_db_once(&db_path, true).expect("migrate logs db");
+        assert!(request_logs_has_column(&conn, "token_breakdown_json")
+            .expect("inspect token breakdown column"));
 
         drop(conn);
         let _ = fs::remove_dir_all(dir);
@@ -28199,12 +31250,23 @@ wire_api = "responses"
         let db_path = dir.join("request_logs.sqlite");
         let mut conn = open_local_access_logs_db_once(&db_path, true).expect("open logs db");
         let mut events = Vec::new();
+        let mut breakdown = CodexTokenBreakdown::default();
+        breakdown.schema_version = 2;
+        breakdown.quality = "complete".to_string();
+        breakdown.total_tokens = 1_500_000;
+        breakdown.input.total_tokens = 1_000_000;
+        breakdown.input.uncached_tokens = 700_000;
+        breakdown.input.cache_read_tokens = 200_000;
+        breakdown.input.cache_write_tokens = 100_000;
+        breakdown.output.total_tokens = 500_000;
+        breakdown.output.non_reasoning_tokens = 500_000;
         let usage = UsageCapture {
             input_tokens: 1_000_000,
             output_tokens: 500_000,
             total_tokens: 1_500_000,
-            cached_tokens: 200_000,
+            cached_tokens: 400_000,
             reasoning_tokens: 0,
+            token_breakdown: Some(breakdown),
         };
         let event = append_usage_event(
             &mut events,
@@ -28218,6 +31280,7 @@ wire_api = "responses"
             Some("custom-model"),
             Some(CodexLocalAccessGatewayMode::Sidecar),
             CodexLocalAccessRequestKind::Text,
+            None,
             None,
             true,
             Some(200),
@@ -28299,6 +31362,7 @@ wire_api = "responses"
             total_tokens: 1_500,
             cached_tokens: 200,
             reasoning_tokens: 0,
+            token_breakdown: None,
         };
         for (request_id, timestamp, pricing_version) in [
             ("req-stale", 1_700_000_000_000, 7),
@@ -28316,6 +31380,7 @@ wire_api = "responses"
                 Some("gpt-5.4"),
                 Some(CodexLocalAccessGatewayMode::Sidecar),
                 CodexLocalAccessRequestKind::Text,
+                None,
                 None,
                 true,
                 Some(200),
@@ -28361,6 +31426,7 @@ wire_api = "responses"
             total_tokens: 272_001,
             cached_tokens: 0,
             reasoning_tokens: 0,
+            token_breakdown: None,
         };
         let long_usage = UsageCapture {
             input_tokens: 272_001,
@@ -28409,11 +31475,86 @@ wire_api = "responses"
         let terra =
             resolve_effective_model_pricing(None, Some("gpt-5.6-terra"), Some(&short_usage), None)
                 .expect("gpt-5.6-terra pricing");
-        assert_eq!(terra.input_usd_per_million, 2.5);
+        assert_eq!(terra.input_usd_per_million, 2.0);
+        assert_eq!(terra.output_usd_per_million, 12.0);
+        assert_eq!(terra.cached_input_usd_per_million, Some(0.2));
         let luna =
             resolve_effective_model_pricing(None, Some("gpt-5.6-luna"), Some(&short_usage), None)
                 .expect("gpt-5.6-luna pricing");
-        assert_eq!(luna.input_usd_per_million, 1.0);
+        assert_eq!(luna.input_usd_per_million, 0.2);
+        assert_eq!(luna.output_usd_per_million, 1.2);
+        assert_eq!(luna.cached_input_usd_per_million, Some(0.02));
+    }
+
+    #[test]
+    fn drops_legacy_default_56_overrides_but_keeps_custom_rates() {
+        let kept = super::drop_superseded_default_56_model_pricings(vec![
+            model_pricing(
+                "gpt-5.6-terra",
+                Some(272_000),
+                codex_price(2.5, 0.25, 15.0),
+                None,
+                Some(codex_price(5.0, 0.5, 30.0)),
+                None,
+            ),
+            model_pricing(
+                "gpt-5.6-luna",
+                Some(272_000),
+                codex_price(1.0, 0.1, 6.0),
+                None,
+                Some(codex_price(2.0, 0.2, 12.0)),
+                None,
+            ),
+            model_pricing(
+                "gpt-5.6-luna",
+                Some(272_000),
+                codex_price(9.9, 0.9, 19.0),
+                None,
+                None,
+                None,
+            ),
+            model_pricing(
+                "gpt-5.5",
+                Some(272_000),
+                codex_price(5.0, 0.5, 30.0),
+                None,
+                Some(codex_price(10.0, 1.0, 60.0)),
+                None,
+            ),
+        ]);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].model_id, "gpt-5.6-luna");
+        assert_eq!(kept[0].input_usd_per_million, 9.9);
+        assert_eq!(kept[1].model_id, "gpt-5.5");
+
+        let mut collection = test_local_access_collection(vec!["account-a".to_string()]);
+        collection.model_pricings = vec![model_pricing(
+            "gpt-5.6-luna",
+            Some(272_000),
+            codex_price(1.0, 0.1, 6.0),
+            None,
+            Some(codex_price(2.0, 0.2, 12.0)),
+            None,
+        )];
+        let usage = UsageCapture {
+            input_tokens: 100,
+            output_tokens: 10,
+            total_tokens: 110,
+            cached_tokens: 0,
+            reasoning_tokens: 0,
+            token_breakdown: None,
+        };
+        collection.model_pricings =
+            super::drop_superseded_default_56_model_pricings(collection.model_pricings);
+        let luna = resolve_effective_model_pricing(
+            Some(&collection),
+            Some("gpt-5.6-luna"),
+            Some(&usage),
+            None,
+        )
+        .expect("legacy snapshot should fall back to new book");
+        assert_eq!(luna.input_usd_per_million, 0.2);
+        assert_eq!(luna.output_usd_per_million, 1.2);
     }
 
     #[test]
@@ -28424,6 +31565,7 @@ wire_api = "responses"
             total_tokens: 150,
             cached_tokens: 20,
             reasoning_tokens: 0,
+            token_breakdown: None,
         };
 
         let flex =
@@ -28463,6 +31605,7 @@ wire_api = "responses"
             total_tokens: 304_000,
             cached_tokens: 0,
             reasoning_tokens: 0,
+            token_breakdown: None,
         };
         let pricing = resolve_effective_model_pricing(None, Some("gpt-5.4"), Some(&usage), None)
             .expect("pricing");
@@ -29304,6 +32447,7 @@ data: {"type":"response.completed","response":{"id":"resp_123","usage":{"input_t
         let event = SidecarUsageEvent {
             request_id: "req-1".to_string(),
             model: "gpt-5.4".to_string(),
+            alias: String::new(),
             account_id: "account-1".to_string(),
             account_email: "user@example.com".to_string(),
             api_key_id: "key-1".to_string(),
@@ -29311,6 +32455,7 @@ data: {"type":"response.completed","response":{"id":"resp_123","usage":{"input_t
             client_instance_id: "instance-1".to_string(),
             request_kind: "text".to_string(),
             service_tier: None,
+            reasoning_effort: None,
             success: false,
             status: Some(200),
             error_category: Some("request_failed".to_string()),
@@ -29323,6 +32468,87 @@ data: {"type":"response.completed","response":{"id":"resp_123","usage":{"input_t
             normalized_sidecar_error_category(&event).as_deref(),
             Some("upstream_response_failed")
         );
+    }
+
+    #[test]
+    fn sidecar_timeout_event_requests_automatic_restart() {
+        let event: SidecarUsageEvent = serde_json::from_value(json!({
+            "success": false,
+            "status": 504,
+            "errorCategory": "gateway_context_canceled",
+            "errorMessage": "Post https://chatgpt.com/backend-api/codex/responses: context canceled"
+        }))
+        .expect("timeout event should deserialize");
+
+        assert!(sidecar_usage_event_should_auto_restart(&event));
+        assert!(!sidecar_usage_event_is_client_canceled(&event));
+        assert_eq!(
+            normalized_sidecar_error_category(&event).as_deref(),
+            Some("gateway_context_canceled")
+        );
+    }
+
+    #[test]
+    fn sidecar_client_disconnect_does_not_request_automatic_restart() {
+        let event: SidecarUsageEvent = serde_json::from_value(json!({
+            "success": false,
+            "status": 504,
+            "errorCategory": "client_canceled",
+            "errorMessage": "client disconnected while streaming response"
+        }))
+        .expect("client disconnect event should deserialize");
+
+        assert!(!sidecar_usage_event_should_auto_restart(&event));
+    }
+
+    #[test]
+    fn sidecar_usage_reasoning_effort_deserializes_and_round_trips_to_sqlite() {
+        let sidecar_event: SidecarUsageEvent =
+            serde_json::from_str(r#"{"reasoningEffort":"xhigh"}"#)
+                .expect("sidecar reasoning effort should deserialize");
+        assert_eq!(sidecar_event.reasoning_effort.as_deref(), Some("xhigh"));
+
+        let dir = make_temp_dir("codex-sidecar-reasoning-effort");
+        let db_path = dir.join("request_logs.sqlite");
+        let conn = open_local_access_logs_db_once(&db_path, true).expect("open logs db");
+        let mut events = Vec::new();
+        let persisted = append_usage_event(
+            &mut events,
+            1_700_000_000_000,
+            Some("req-reasoning"),
+            Some("acc-1"),
+            Some("user@example.com"),
+            None,
+            None,
+            None,
+            Some("gpt-5.4"),
+            Some(CodexLocalAccessGatewayMode::Sidecar),
+            CodexLocalAccessRequestKind::Text,
+            None,
+            sidecar_event.reasoning_effort.as_deref(),
+            true,
+            Some(200),
+            None,
+            None,
+            20,
+            None,
+            None,
+            1,
+            0.0,
+        );
+        insert_local_access_usage_event(&conn, &persisted).expect("insert request log");
+
+        let loaded = conn
+            .query_row(
+                "SELECT * FROM request_logs WHERE request_id = ?1",
+                ["req-reasoning"],
+                usage_event_from_row,
+            )
+            .expect("read request log");
+        assert_eq!(loaded.reasoning_effort.as_deref(), Some("xhigh"));
+
+        drop(conn);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -29469,18 +32695,21 @@ data: {"type":"response.completed","response":{"id":"resp_123","usage":{"input_t
                 priority: 10,
                 weight: 1,
                 is_backup: false,
+                is_preferred: false,
             },
             CodexLocalAccessCustomRoutingRule {
                 account_id: "acc-high-a".to_string(),
                 priority: 40,
                 weight: 1,
                 is_backup: false,
+                is_preferred: false,
             },
             CodexLocalAccessCustomRoutingRule {
                 account_id: "acc-high-b".to_string(),
                 priority: 40,
                 weight: 1,
                 is_backup: false,
+                is_preferred: false,
             },
         ];
 
@@ -29503,12 +32732,14 @@ data: {"type":"response.completed","response":{"id":"resp_123","usage":{"input_t
                 priority: 100,
                 weight: 1,
                 is_backup: true,
+                is_preferred: false,
             },
             CodexLocalAccessCustomRoutingRule {
                 account_id: "regular".to_string(),
                 priority: 0,
                 weight: 1,
                 is_backup: false,
+                is_preferred: false,
             },
         ];
 
@@ -29526,6 +32757,113 @@ data: {"type":"response.completed","response":{"id":"resp_123","usage":{"input_t
         );
 
         assert_eq!(affinity_ordered, vec!["regular", "backup"]);
+    }
+
+    #[test]
+    fn usage_priority_wraps_every_routing_strategy_and_affinity() {
+        let account_ids = vec![
+            "lowest".to_string(),
+            "normal".to_string(),
+            "highest".to_string(),
+        ];
+        let rules = vec![
+            CodexLocalAccessCustomRoutingRule {
+                account_id: "lowest".to_string(),
+                priority: 100,
+                weight: 1,
+                is_backup: true,
+                is_preferred: false,
+            },
+            CodexLocalAccessCustomRoutingRule {
+                account_id: "normal".to_string(),
+                priority: 50,
+                weight: 1,
+                is_backup: false,
+                is_preferred: false,
+            },
+            CodexLocalAccessCustomRoutingRule {
+                account_id: "highest".to_string(),
+                priority: 0,
+                weight: 1,
+                is_backup: false,
+                is_preferred: true,
+            },
+        ];
+
+        for strategy in [
+            CodexLocalAccessRoutingStrategy::Auto,
+            CodexLocalAccessRoutingStrategy::Random,
+            CodexLocalAccessRoutingStrategy::SingleAccount,
+            CodexLocalAccessRoutingStrategy::Custom,
+        ] {
+            let ordered = apply_routing_strategy(&account_ids, strategy, &rules, 0);
+            assert_eq!(ordered.first().map(String::as_str), Some("highest"));
+            assert_eq!(ordered.last().map(String::as_str), Some("lowest"));
+
+            let affinity_ordered = pin_account_to_front_for_strategy(
+                ordered,
+                &["lowest".to_string()],
+                strategy,
+                &rules,
+            );
+            assert_eq!(affinity_ordered, vec!["highest", "normal", "lowest"]);
+        }
+    }
+
+    #[test]
+    fn account_usage_priority_ids_are_exclusive_and_preserve_unspecified_tier() {
+        let mut collection = test_local_access_collection(vec![
+            "lowest".to_string(),
+            "normal".to_string(),
+            "highest".to_string(),
+        ]);
+
+        apply_account_usage_priority_ids(
+            &mut collection,
+            Some(&["lowest".to_string()]),
+            Some(&["highest".to_string()]),
+        );
+
+        let rules = collection
+            .custom_routing_rules
+            .iter()
+            .map(|rule| {
+                (
+                    rule.account_id.as_str(),
+                    (rule.is_backup, rule.is_preferred),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        assert_eq!(rules.get("lowest"), Some(&(true, false)));
+        assert_eq!(rules.get("highest"), Some(&(false, true)));
+        assert!(!rules.contains_key("normal"));
+
+        apply_account_usage_priority_ids(&mut collection, Some(&[]), None);
+        let highest = collection
+            .custom_routing_rules
+            .iter()
+            .find(|rule| rule.account_id == "highest")
+            .expect("highest rule");
+        assert!(!highest.is_backup);
+        assert!(highest.is_preferred);
+    }
+
+    #[test]
+    fn legacy_backup_rule_defaults_to_lowest_without_preferred_field() {
+        let rule = serde_json::from_value::<CodexLocalAccessCustomRoutingRule>(serde_json::json!({
+            "accountId": "legacy-backup",
+            "priority": 10,
+            "weight": 1,
+            "isBackup": true
+        }))
+        .expect("legacy custom routing rule");
+
+        assert!(rule.is_backup);
+        assert!(!rule.is_preferred);
+        assert_eq!(
+            account_usage_priority(Some(&rule)),
+            AccountUsagePriority::Lowest
+        );
     }
 
     #[test]
@@ -29606,12 +32944,14 @@ data: {"type":"response.completed","response":{"id":"resp_123","usage":{"input_t
                 priority: 20,
                 weight: 3,
                 is_backup: false,
+                is_preferred: false,
             },
             CodexLocalAccessCustomRoutingRule {
                 account_id: "acc-light".to_string(),
                 priority: 20,
                 weight: 1,
                 is_backup: false,
+                is_preferred: false,
             },
         ];
 
@@ -29651,24 +32991,28 @@ data: {"type":"response.completed","response":{"id":"resp_123","usage":{"input_t
                 priority: 120,
                 weight: 0,
                 is_backup: true,
+                is_preferred: false,
             },
             CodexLocalAccessCustomRoutingRule {
                 account_id: "acc-a".to_string(),
                 priority: 20,
                 weight: 10,
                 is_backup: false,
+                is_preferred: false,
             },
             CodexLocalAccessCustomRoutingRule {
                 account_id: "acc-removed".to_string(),
                 priority: 30,
                 weight: 5,
                 is_backup: false,
+                is_preferred: false,
             },
             CodexLocalAccessCustomRoutingRule {
                 account_id: "acc-b".to_string(),
                 priority: -5,
                 weight: 500,
                 is_backup: false,
+                is_preferred: false,
             },
         ];
 
@@ -29682,12 +33026,14 @@ data: {"type":"response.completed","response":{"id":"resp_123","usage":{"input_t
                     priority: 100,
                     weight: 1,
                     is_backup: true,
+                    is_preferred: false,
                 },
                 CodexLocalAccessCustomRoutingRule {
                     account_id: "acc-b".to_string(),
                     priority: 0,
                     weight: 100,
                     is_backup: false,
+                    is_preferred: false,
                 },
             ]
         );
@@ -29790,6 +33136,8 @@ data: {"type":"response.completed","response":{"id":"resp_123","usage":{"input_t
             model_prefix: Some("team".to_string()),
             allowed_models: vec!["gpt-*".to_string()],
             excluded_models: vec!["codex-*".to_string()],
+            token_limit: None,
+            token_used: 0,
         };
 
         let models = visible_codex_model_ids_for_api_key(&collection, &api_key, None);
@@ -29821,6 +33169,8 @@ data: {"type":"response.completed","response":{"id":"resp_123","usage":{"input_t
             model_prefix: None,
             allowed_models: Vec::new(),
             excluded_models: Vec::new(),
+            token_limit: None,
+            token_used: 0,
         };
 
         let models = visible_codex_model_ids_for_api_key(&collection, &api_key, None);
@@ -29832,6 +33182,51 @@ data: {"type":"response.completed","response":{"id":"resp_123","usage":{"input_t
         let restricted = visible_codex_model_ids_for_api_key(&collection, &api_key, None);
         assert!(restricted.iter().any(|model| model == "gpt-5.4"));
         assert!(!restricted.iter().any(|model| model.starts_with("gpt-5.6-")));
+    }
+
+    #[test]
+    fn api_service_custom_models_are_added_without_aliasing() {
+        let models = super::merge_api_service_experimental_model_ids(
+            vec!["gpt-5.6-sol".to_string()],
+            &["custom-model".to_string(), "custom-model-2".to_string()],
+        );
+        assert_eq!(
+            models,
+            vec![
+                "gpt-5.6-sol".to_string(),
+                "custom-model".to_string(),
+                "custom-model-2".to_string(),
+            ]
+        );
+
+        let collection = test_local_access_collection(vec!["account-1".to_string()]);
+        let api_key = ResolvedLocalApiKey {
+            id: "key-1".to_string(),
+            label: "Key".to_string(),
+            provider_gateway: None,
+            inherit_account_pool: true,
+            account_ids: Vec::new(),
+            model_prefix: None,
+            allowed_models: Vec::new(),
+            excluded_models: Vec::new(),
+            token_limit: None,
+            token_used: 0,
+        };
+        assert_eq!(
+            canonical_model_for_client_model("custom-model", &collection, &api_key),
+            "custom-model"
+        );
+    }
+
+    #[test]
+    fn experimental_model_catalog_keeps_image_model_visible_when_capacity_allows_it() {
+        let catalog = vec!["gpt-5.6-sol".to_string(), "custom-model".to_string()];
+        let visible = apply_codex_image_model_visibility(catalog.clone(), true);
+        assert!(visible.iter().any(|model| model == CODEX_IMAGE_MODEL_ID));
+        assert_eq!(visible.len(), catalog.len() + 1);
+
+        let hidden = apply_codex_image_model_visibility(visible, false);
+        assert!(!hidden.iter().any(|model| model == CODEX_IMAGE_MODEL_ID));
     }
 
     #[test]
@@ -29858,6 +33253,8 @@ data: {"type":"response.completed","response":{"id":"resp_123","usage":{"input_t
             model_prefix: None,
             allowed_models: Vec::new(),
             excluded_models: Vec::new(),
+            token_limit: None,
+            token_used: 0,
         };
 
         let models = visible_codex_model_ids_for_api_key(&collection, &api_key, None);
@@ -30826,6 +34223,53 @@ data: {"type":"response.completed","response":{"id":"resp_123","usage":{"input_t
     }
 
     #[test]
+    fn oauth_responses_removes_nested_hosted_tool_for_nested_image_gen_namespace() {
+        let account = test_account_with_plan("plus");
+        let body = br#"{
+            "model":"gpt-5.6-sol",
+            "input":[
+                {
+                    "type":"additional_tools",
+                    "tools":[
+                        {
+                            "type":"namespace",
+                            "namespace":"image_gen",
+                            "tools":[{"type":"function","name":"imagegen","parameters":{}}]
+                        }
+                    ]
+                }
+            ],
+            "response":{
+                "tool_choice":{"type":"image_generation"},
+                "tools":[{"type":"image_generation","output_format":"png"}]
+            }
+        }"#;
+
+        let mapped_body = build_account_scoped_upstream_body(
+            "/responses",
+            body,
+            &account,
+            CodexLocalAccessImageGenerationMode::Enabled,
+            CodexLocalAccessRequestKind::Text,
+        )
+        .expect("oauth body should build");
+        let parsed: Value =
+            serde_json::from_slice(mapped_body.as_ref()).expect("body should remain json");
+
+        assert_eq!(
+            parsed
+                .pointer("/input/0/tools/0/namespace")
+                .and_then(Value::as_str),
+            Some("image_gen")
+        );
+        assert!(parsed.pointer("/response/tool_choice").is_none());
+        assert!(parsed
+            .pointer("/response/tools")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty));
+    }
+
+    #[test]
     fn image_generation_header_scopes_capability_to_images_endpoints() {
         let mut headers = HashMap::new();
 
@@ -31359,6 +34803,8 @@ data: {"error":{"code":"server_error","type":"upstream","message":"stream aborte
             model_prefix: None,
             allowed_models: Vec::new(),
             excluded_models: Vec::new(),
+            token_limit: None,
+            token_used: 0,
         };
         let mut request = ParsedRequest {
             method: "POST".to_string(),
@@ -31375,7 +34821,7 @@ data: {"error":{"code":"server_error","type":"upstream","message":"stream aborte
         align_codex_prompt_cache(&mut request, &api_key).unwrap();
         let body = serde_json::from_slice::<Value>(&request.body).unwrap();
         assert_eq!(
-            request.headers.get("session_id").map(String::as_str),
+            request.headers.get("session-id").map(String::as_str),
             Some("cache-123")
         );
         assert_eq!(
@@ -31399,6 +34845,8 @@ data: {"error":{"code":"server_error","type":"upstream","message":"stream aborte
             model_prefix: None,
             allowed_models: Vec::new(),
             excluded_models: Vec::new(),
+            token_limit: None,
+            token_used: 0,
         };
         let mut request = ParsedRequest {
             method: "POST".to_string(),
@@ -31449,6 +34897,14 @@ data: {"error":{"code":"server_error","type":"upstream","message":"stream aborte
             Some("cache-123")
         );
         assert_eq!(
+            request.headers.get("thread-id").map(String::as_str),
+            Some("cache-123")
+        );
+        assert_eq!(
+            request.headers.get("x-codex-window-id").map(String::as_str),
+            Some("cache-123:0")
+        );
+        assert_eq!(
             request
                 .headers
                 .get("x-codex-turn-metadata")
@@ -31475,6 +34931,8 @@ data: {"error":{"code":"server_error","type":"upstream","message":"stream aborte
             model_prefix: None,
             allowed_models: Vec::new(),
             excluded_models: Vec::new(),
+            token_limit: None,
+            token_used: 0,
         };
         let cases = [
             (
@@ -31537,6 +34995,8 @@ data: {"error":{"code":"server_error","type":"upstream","message":"stream aborte
             model_prefix: None,
             allowed_models: Vec::new(),
             excluded_models: Vec::new(),
+            token_limit: None,
+            token_used: 0,
         };
         let mut valid_signature_bytes = vec![0x80];
         valid_signature_bytes.extend([0u8; 8]);
@@ -31604,6 +35064,9 @@ data: {"error":{"code":"server_error","type":"upstream","message":"stream aborte
             "x-codex-turn-metadata",
             "x-client-request-id",
             "x-responsesapi-include-timing-metrics",
+            "session-id",
+            "thread-id",
+            "x-codex-window-id",
         ] {
             assert_eq!(request.headers.get(key).map(String::as_str), Some(""));
         }
@@ -31611,8 +35074,9 @@ data: {"error":{"code":"server_error","type":"upstream","message":"stream aborte
 
     #[test]
     fn default_codex_identity_headers_match_official_tui() {
-        assert!(super::DEFAULT_CODEX_USER_AGENT.starts_with("codex-tui/"));
+        assert!(super::DEFAULT_CODEX_USER_AGENT.starts_with("codex-tui/0.146.0"));
         assert_eq!(super::DEFAULT_CODEX_ORIGINATOR, "codex-tui");
+        assert!(super::DEFAULT_CODEX_USER_AGENT.contains("(codex-tui; 0.146.0)"));
         assert!(!super::DEFAULT_CODEX_USER_AGENT.contains("codex_cli_rs"));
     }
 
@@ -31675,6 +35139,42 @@ data: {"error":{"code":"server_error","type":"upstream","message":"stream aborte
         assert_eq!(
             account_upstream_base_url(&account),
             "https://relay.example/v1"
+        );
+    }
+
+    #[test]
+    fn deepseek_responses_api_key_accounts_are_not_eligible_for_local_access_pool() {
+        let mut account = CodexAccount::new_api_key(
+            "deepseek-1".to_string(),
+            "deepseek@example.com".to_string(),
+            "sk-deepseek".to_string(),
+            CodexApiProviderMode::Custom,
+            Some("https://api.deepseek.com".to_string()),
+            Some("deepseek".to_string()),
+            Some("DeepSeek".to_string()),
+            vec!["deepseek-v4-flash".to_string()],
+        );
+        account.api_wire_api = Some("responses".to_string());
+
+        assert!(!is_local_access_eligible_account(&account, false));
+        assert_eq!(
+            local_access_ineligible_reason(&account, false),
+            Some("deepseek_unsupported")
+        );
+        let (_, synced_ids, added_ids, skipped) = append_eligible_local_access_account_ids(
+            &[],
+            vec![account.id.clone()],
+            &[account.clone()],
+            false,
+        );
+        assert!(synced_ids.is_empty());
+        assert!(added_ids.is_empty());
+        assert_eq!(
+            skipped
+                .iter()
+                .map(|item| (item.account_id.as_str(), item.reason.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("deepseek-1", "deepseek_unsupported")]
         );
     }
 
@@ -31831,7 +35331,95 @@ data: {"error":{"code":"server_error","type":"upstream","message":"stream aborte
             spark.get("prefer_websockets").and_then(Value::as_bool),
             Some(false)
         );
-        assert!(!profile_dir.join(CODEX_PROVIDER_MODEL_CATALOG_FILE).exists());
+        assert!(!profile_dir
+            .join(CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE)
+            .exists());
+        assert!(!profile_dir
+            .join(CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE)
+            .exists());
+
+        fs::remove_dir_all(&profile_dir).expect("cleanup temp dir");
+    }
+
+    #[tokio::test]
+    async fn local_access_takeover_preserves_enabled_model_catalog() {
+        let profile_dir = make_temp_dir("codex-local-access-model-catalog-test");
+        fs::write(
+            profile_dir.join(".cockpit-experimental-model-catalog-enabled"),
+            "enabled\n",
+        )
+        .expect("write model catalog policy marker");
+        fs::write(
+            profile_dir.join(".cockpit-experimental-model-catalog-config.json"),
+            serde_json::to_string_pretty(&json!({
+                "version": 4,
+                "models": [{
+                    "model_id": CODEX_TEST_MODEL_ID,
+                    "display_name": CODEX_TEST_MODEL_ID
+                }]
+            }))
+            .expect("serialize model catalog definitions"),
+        )
+        .expect("write model catalog definitions");
+        fs::write(
+            profile_dir.join(CODEX_PROVIDER_MODEL_CATALOG_FILE),
+            serde_json::to_string_pretty(&json!({
+                "models": [{ "slug": CODEX_TEST_MODEL_ID }]
+            }))
+            .expect("serialize initial model catalog"),
+        )
+        .expect("write initial model catalog");
+        fs::write(
+            profile_dir.join(CODEX_PROFILE_CONFIG_FILE),
+            format!(
+                "model_catalog_json = \"{}\"\nmodel = \"{}\"\n",
+                CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE, CODEX_TEST_MODEL_ID
+            ),
+        )
+        .expect("write initial model config");
+        let mut collection = test_local_access_collection(Vec::new());
+        collection.api_key = "local-service-key".to_string();
+
+        write_local_access_profile_takeover(&profile_dir, &collection, None)
+            .await
+            .expect("write local access takeover");
+
+        let config =
+            fs::read_to_string(profile_dir.join(CODEX_PROFILE_CONFIG_FILE)).expect("read config");
+        assert!(config.contains("model_provider = \"codex_local_access\""));
+        assert!(config.contains(&format!(
+            "model_catalog_json = \"{}\"",
+            CODEX_PROVIDER_MODEL_CATALOG_FILE
+        )));
+        assert!(!config.contains("model = "));
+        let catalog: Value = serde_json::from_str(
+            &fs::read_to_string(profile_dir.join(CODEX_PROVIDER_MODEL_CATALOG_FILE))
+                .expect("read model catalog"),
+        )
+        .expect("parse model catalog");
+        let model = catalog
+            .get("models")
+            .and_then(Value::as_array)
+            .and_then(|models| {
+                models.iter().find(|model| {
+                    model.get("slug").and_then(Value::as_str) == Some(CODEX_TEST_MODEL_ID)
+                })
+            })
+            .expect("model should be present in the managed catalog");
+        assert_eq!(
+            model.get("display_name").and_then(Value::as_str),
+            Some(CODEX_TEST_MODEL_ID)
+        );
+        assert_eq!(
+            model.get("prefer_websockets").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert!(!profile_dir
+            .join(CODEX_LEGACY_PROVIDER_MODEL_CATALOG_FILE)
+            .exists());
+        assert!(!profile_dir
+            .join(CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE)
+            .exists());
 
         fs::remove_dir_all(&profile_dir).expect("cleanup temp dir");
     }
@@ -31862,6 +35450,8 @@ data: {"error":{"code":"server_error","type":"upstream","message":"stream aborte
             model_prefix: None,
             allowed_models: Vec::new(),
             excluded_models: Vec::new(),
+            token_limit: None,
+            token_used: 0,
             enabled: true,
             created_at: 0,
             updated_at: 0,
@@ -31875,6 +35465,76 @@ data: {"error":{"code":"server_error","type":"upstream","message":"stream aborte
         let config =
             fs::read_to_string(profile_dir.join(CODEX_PROFILE_CONFIG_FILE)).expect("read config");
         assert!(config.contains("supports_websockets = false"));
+        fs::remove_dir_all(&profile_dir).expect("cleanup temp dir");
+    }
+
+    #[tokio::test]
+    async fn stale_profile_websocket_capabilities_trigger_reconciliation() {
+        let profile_dir = make_temp_dir("codex-local-access-stale-websocket-test");
+        let mut collection = test_local_access_collection(Vec::new());
+        collection.api_key = "local-service-key".to_string();
+
+        write_local_access_profile_takeover(&profile_dir, &collection, None)
+            .await
+            .expect("write local access takeover");
+        assert!(!super::local_access_profile_takeover_needs_websocket_sync(
+            &profile_dir,
+            &collection
+        ));
+
+        let config_path = profile_dir.join(CODEX_PROFILE_CONFIG_FILE);
+        let config = fs::read_to_string(&config_path).expect("read config");
+        fs::write(
+            &config_path,
+            config.replace("supports_websockets = false", "supports_websockets = true"),
+        )
+        .expect("write stale config");
+
+        let catalog_path = profile_dir.join(CODEX_LOCAL_ACCESS_MODEL_CATALOG_FILE);
+        let mut catalog: Value =
+            serde_json::from_str(&fs::read_to_string(&catalog_path).expect("read model catalog"))
+                .expect("parse model catalog");
+        for model in catalog
+            .get_mut("models")
+            .and_then(Value::as_array_mut)
+            .expect("model catalog array")
+        {
+            model["prefer_websockets"] = json!(true);
+        }
+        fs::write(
+            &catalog_path,
+            serde_json::to_string_pretty(&catalog).expect("serialize model catalog"),
+        )
+        .expect("write stale model catalog");
+
+        assert!(super::local_access_profile_takeover_needs_websocket_sync(
+            &profile_dir,
+            &collection
+        ));
+        super::ensure_profile_takeover(&profile_dir, &collection)
+            .await
+            .expect("reconcile stale local access takeover");
+        assert!(!super::local_access_profile_takeover_needs_websocket_sync(
+            &profile_dir,
+            &collection
+        ));
+
+        let repaired_config = fs::read_to_string(&config_path).expect("read repaired config");
+        assert!(repaired_config.contains("supports_websockets = false"));
+        let repaired_catalog: Value = serde_json::from_str(
+            &fs::read_to_string(&catalog_path).expect("read repaired model catalog"),
+        )
+        .expect("parse repaired model catalog");
+        assert!(repaired_catalog
+            .get("models")
+            .and_then(Value::as_array)
+            .is_some_and(|models| {
+                !models.is_empty()
+                    && models.iter().all(|model| {
+                        model.get("prefer_websockets").and_then(Value::as_bool) == Some(false)
+                    })
+            }));
+
         fs::remove_dir_all(&profile_dir).expect("cleanup temp dir");
     }
 
@@ -32032,6 +35692,12 @@ data: {"error":{"code":"server_error","type":"upstream","message":"stream aborte
                 .get("streaming")
                 .and_then(|streaming| streaming.get("bootstrap-retries")),
             Some(&json!(2))
+        );
+        assert_eq!(
+            config
+                .get("codex")
+                .and_then(|codex| codex.get("optimize-multi-agent-v2")),
+            Some(&json!(true))
         );
 
         fs::remove_dir_all(&dir).expect("cleanup temp dir");
@@ -32198,6 +35864,50 @@ data: {"error":{"code":"server_error","type":"upstream","message":"stream aborte
     }
 
     #[test]
+    fn sidecar_codex_key_uses_account_model_mappings() {
+        let mut account = CodexAccount::new_api_key(
+            "deepseek-map-1".to_string(),
+            "deepseek@example.com".to_string(),
+            "sk-test".to_string(),
+            CodexApiProviderMode::Custom,
+            Some("https://api.deepseek.com".to_string()),
+            Some("deepseek".to_string()),
+            Some("DeepSeek".to_string()),
+            vec!["deepseek-v4-flash".to_string()],
+        );
+        account.api_wire_api = Some("responses".to_string());
+        account.api_model_mappings = vec![crate::models::codex::CodexApiModelMapping {
+            client_model: "gpt-5.6-sol".to_string(),
+            upstream_model: "deepseek-v4-flash".to_string(),
+        }];
+        let collection = test_local_access_collection(vec![account.id.clone()]);
+        let config =
+            sidecar_codex_key_config_value(&account, &collection, None).expect("sidecar key");
+        let models = config
+            .get("models")
+            .and_then(Value::as_array)
+            .expect("models");
+        assert_eq!(models.len(), 1);
+        assert_eq!(
+            models[0].get("alias").and_then(Value::as_str),
+            Some("gpt-5.6-sol")
+        );
+        assert_eq!(
+            models[0].get("name").and_then(Value::as_str),
+            Some("deepseek-v4-flash")
+        );
+        let excluded = config
+            .get("excluded-models")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert!(excluded.iter().any(|item| item.as_str() == Some("gpt-5.4")));
+        assert!(!excluded
+            .iter()
+            .any(|item| item.as_str() == Some("gpt-5.6-sol")));
+    }
+
+    #[test]
     fn skips_sidecar_key_when_gateway_url_cannot_be_recovered() {
         let mut collection = test_local_access_collection(Vec::new());
         collection.port = 53549;
@@ -32216,9 +35926,11 @@ data: {"error":{"code":"server_error","type":"upstream","message":"stream aborte
     }
 
     #[test]
-    fn sidecar_codex_key_skips_loopback_base_url_without_provider_recovery() {
+    fn sidecar_codex_key_skips_same_port_gateway_loopback_without_provider_recovery() {
+        let mut collection = test_local_access_collection(Vec::new());
+        collection.port = 53549;
         let account = CodexAccount::new_api_key(
-            "api-loopback-1".to_string(),
+            "api-loopback-self-1".to_string(),
             "api-key@example.com".to_string(),
             "sk-test".to_string(),
             CodexApiProviderMode::Custom,
@@ -32227,8 +35939,133 @@ data: {"error":{"code":"server_error","type":"upstream","message":"stream aborte
             Some("Relay".to_string()),
             Vec::new(),
         );
-        let collection = test_local_access_collection(vec![account.id.clone()]);
+        // Same port as the running API Service ⇒ self-reference, still rejected.
+        assert!(resolve_sidecar_upstream_base_url(&account, &collection).is_none());
         assert!(sidecar_codex_key_config_value(&account, &collection, None).is_none());
+    }
+
+    #[test]
+    fn sidecar_codex_key_allows_loopback_upstream_on_different_port() {
+        let mut collection = test_local_access_collection(Vec::new());
+        collection.port = 63266;
+        let account = CodexAccount::new_api_key(
+            "api-loopback-other-1".to_string(),
+            "local-upstream@example.com".to_string(),
+            "sk-local-upstream".to_string(),
+            CodexApiProviderMode::Custom,
+            Some("http://127.0.0.1:8317/v1".to_string()),
+            Some("local-compat".to_string()),
+            Some("Local Compat".to_string()),
+            Vec::new(),
+        );
+        assert_eq!(
+            resolve_sidecar_upstream_base_url(&account, &collection).as_deref(),
+            Some("http://127.0.0.1:8317/v1")
+        );
+        let config = sidecar_codex_key_config_value(&account, &collection, None)
+            .expect("different-port loopback upstream should be accepted");
+        assert_eq!(
+            config.get("base-url").and_then(Value::as_str),
+            Some("http://127.0.0.1:8317/v1")
+        );
+        assert_eq!(
+            config.get("api-key").and_then(Value::as_str),
+            Some("sk-local-upstream")
+        );
+    }
+
+    #[test]
+    fn sidecar_codex_key_syncs_account_supports_websockets() {
+        let collection = test_local_access_collection(Vec::new());
+        let mut account = CodexAccount::new_api_key(
+            "api-ws-1".to_string(),
+            "ws-upstream@example.com".to_string(),
+            "sk-ws-upstream".to_string(),
+            CodexApiProviderMode::Custom,
+            Some("https://sub2api.example/v1".to_string()),
+            Some("sub2api".to_string()),
+            Some("Sub2API".to_string()),
+            Vec::new(),
+        );
+
+        // Default API Key accounts do not advertise upstream WebSocket.
+        let disabled =
+            sidecar_codex_key_config_value(&account, &collection, None).expect("api key config");
+        assert_eq!(
+            disabled.get("websockets").and_then(Value::as_bool),
+            Some(false),
+            "missing supportsWebsockets must serialize as websockets=false so cliproxy stays on HTTP"
+        );
+
+        // Provider supportsWebsockets=true must flow into codex-api-key.websockets so the
+        // second hop (Cockpit → OpenAI-compatible upstream) can keep Responses WebSocket.
+        account.api_supports_websockets = true;
+        let enabled = sidecar_codex_key_config_value(&account, &collection, None)
+            .expect("api key config with websockets");
+        assert_eq!(
+            enabled.get("websockets").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            enabled.get("base-url").and_then(Value::as_str),
+            Some("https://sub2api.example/v1")
+        );
+    }
+
+    #[test]
+    fn sidecar_codex_key_allows_localhost_upstream_on_different_port() {
+        let mut collection = test_local_access_collection(Vec::new());
+        collection.port = 63266;
+        let account = CodexAccount::new_api_key(
+            "api-loopback-other-2".to_string(),
+            "local-upstream2@example.com".to_string(),
+            "sk-local-upstream-2".to_string(),
+            CodexApiProviderMode::Custom,
+            Some("http://localhost:8317/v1".to_string()),
+            None,
+            None,
+            Vec::new(),
+        );
+        assert_eq!(
+            resolve_sidecar_upstream_base_url(&account, &collection).as_deref(),
+            Some("http://localhost:8317/v1")
+        );
+        let config = sidecar_codex_key_config_value(&account, &collection, None)
+            .expect("localhost different-port upstream should be accepted");
+        assert_eq!(
+            config.get("base-url").and_then(Value::as_str),
+            Some("http://localhost:8317/v1")
+        );
+    }
+
+    #[test]
+    fn resolves_sidecar_upstream_from_provider_when_account_holds_different_port_loopback() {
+        let data_dir = make_temp_dir("codex-sidecar-loopback-provider");
+        fs::write(
+            data_dir.join("codex_model_providers.json"),
+            r#"[{"id":"local","name":"Local","baseUrl":"http://127.0.0.1:8317/v1"}]"#,
+        )
+        .expect("write providers");
+
+        let mut collection = test_local_access_collection(Vec::new());
+        collection.port = 63266;
+        // Account base is polluted to the gateway; provider still has the real local upstream.
+        let account = CodexAccount::new_api_key(
+            "api-polluted-loopback".to_string(),
+            "polluted-local@example.com".to_string(),
+            "sk-test".to_string(),
+            CodexApiProviderMode::Custom,
+            Some("http://127.0.0.1:63266/v1".to_string()),
+            Some("local".to_string()),
+            Some("Local".to_string()),
+            vec![],
+        );
+
+        let resolved = resolve_sidecar_upstream_base_url_with(&account, &collection, |id, name| {
+            lookup_codex_model_provider_base_url_in_dir(&data_dir, id, name)
+        });
+        assert_eq!(resolved.as_deref(), Some("http://127.0.0.1:8317/v1"));
+        fs::remove_dir_all(&data_dir).expect("cleanup temp dir");
     }
 
     #[test]
@@ -32383,6 +36220,21 @@ data: {"error":{"code":"server_error","type":"upstream","message":"stream aborte
                 CodexLocalAccessImageGenerationMode::Enabled
             );
         }
+    }
+
+    #[test]
+    fn sanitize_collection_migrates_legacy_gateway_to_sidecar() {
+        let mut collection = test_local_access_collection(Vec::new());
+        collection.gateway_mode = CodexLocalAccessGatewayMode::Legacy;
+
+        let (changed, _) = sanitize_collection_with_accounts(&mut collection, &[])
+            .expect("collection should sanitize");
+
+        assert!(changed);
+        assert_eq!(
+            collection.gateway_mode,
+            CodexLocalAccessGatewayMode::Sidecar
+        );
     }
 
     #[test]
@@ -32576,5 +36428,18 @@ data: {"error":{"code":"server_error","type":"upstream","message":"stream aborte
             build_upstream_websocket_url(&http_account, "/responses").unwrap(),
             "ws://127.0.0.1:8080/v1/responses"
         );
+    }
+
+    #[test]
+    fn request_log_time_bounds_accept_unix_seconds_and_millis() {
+        assert_eq!(
+            super::normalize_request_log_time_bound(1_800_000_000),
+            1_800_000_000_000
+        );
+        assert_eq!(
+            super::normalize_request_log_time_bound(1_800_000_000_000),
+            1_800_000_000_000
+        );
+        assert_eq!(super::normalize_request_log_time_bound(0), 0);
     }
 }

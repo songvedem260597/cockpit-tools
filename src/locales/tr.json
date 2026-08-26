@@ -26,6 +26,44 @@
     "detail": "Detaylar",
     "editable": "Düzenlenebilir",
     "preview": "Önizleme",
+    "advancedSettings": "Gelişmiş ayarlar",
+    "windowsOperation": {
+      "title": "Windows işlemi tamamlanmadı",
+      "accessDeniedDescription": "Windows bu işlemi reddetti. Hedef daha yüksek yetkiyle çalışıyor veya korumalı bir konumda olabilir.",
+      "fileInUseDescription": "Hedef dosya başka bir program tarafından kullanılıyor. Programı kapatıp yeniden deneyin.",
+      "programNotFoundDescription": "Windows gerekli programı bulamadı. Kurulumu veya ayarlanan yolu kontrol edin.",
+      "portDeniedDescription": "Windows bağlantı noktasına erişimi engelledi. Bir sistem ilkesi veya başka bir program kullanıyor olabilir.",
+      "genericDescription": "Sistem işlemi tamamlanmadı. Yeniden deneyin veya asıl nedeni giderip devam edin.",
+      "originalReason": "Asıl neden",
+      "copyError": "Hatayı kopyala",
+      "openTarget": "Konumu aç",
+      "viewDetails": "Ayrıntıları göster",
+      "hideDetails": "Ayrıntıları gizle",
+      "operationLabel": "İşlem",
+      "targetLabel": "Hedef",
+      "attemptedRecoveries": "Denenenler",
+      "manualContinue": "Çözdüm, devam et",
+      "retry": "Yeniden dene",
+      "authorizeContinue": "Yetki ver ve devam et",
+      "authorizationCancelled": "Windows yetkilendirmesi iptal edildi. İşlem devam etmedi."
+    },
+    "codexFingerprint": {
+      "modeLabel": "Cihaz parmak izi modu",
+      "modeHint": "Yalnızca OAuth; varsayılan Oturum. Kurulum/oturumu hesaba göre ayırır ve çalışma alanını yeniden yazar; yerel hesaplar bağlanmasın.",
+      "session": "Oturum (önerilen)",
+      "device": "Cihaz",
+      "full": "Tam",
+      "off": "Kapalı",
+      "batchAction": "Parmak izini ayarla",
+      "batchSaved": "{{count}} OAuth hesabı için cihaz parmak izi modu güncellendi",
+      "batchFailed": "Cihaz parmak izi modu güncellenemedi: {{error}}",
+      "short": "Parmak izi",
+      "settingsTitle": "Codex parmak izi ayarları",
+      "accountHint": "{{account}} için cihaz ve oturum kimliklerinin yakınsamasını ayarlayın.",
+      "batchHint": "Seçili {{count}} OAuth hesabı için cihaz ve oturum kimliklerinin yakınsamasını ayarlayın.",
+      "saved": "Cihaz parmak izi modu kaydedildi",
+      "saveFailed": "Cihaz parmak izi modu kaydedilemedi: {{error}}"
+    },
     "shared": {
       "addAccount": "Hesap ekle",
       "columns": {
@@ -126,6 +164,13 @@
       },
       "oauth": {
         "failed": "Yetkilendirme başarısız",
+        "deviceAuth": "Cihaz yetkilendirmesi",
+        "deviceCode": "Cihaz kodu",
+        "browserAuth": "Tarayıcı yetkilendirmesi",
+        "deviceAuthWaiting": "Aşağıdaki adımları tamamlayın; uygulama otomatik olarak devam eder",
+        "deviceAuthPrerequisite": "Cihaz koduyla yetkilendirme etkin değilse önce ChatGPT Güvenlik ayarlarında Codex için etkinleştirin.",
+        "openSecuritySettings": "Ayarları aç",
+        "deviceAuthFootnote": "Cihaz yetkilendirmesi yerel 1455 callback portunu kullanmaz.",
         "hint": "Yetkilendirme tamamlanınca bu pencere otomatik güncellenir",
         "openBrowser": "Tarayıcıda aç",
         "normalWindow": "Normal pencere",
@@ -218,6 +263,11 @@
       "clear": "Temizle",
       "loginSuccess": "Giriş başarılı",
       "switchAccount": "Hesap Değiştir"
+    },
+    "sessionSharing": {
+      "title": "Geçişte yerel oturumları paylaş",
+      "fullDesc": "Hesap değiştirirken bu cihazdaki {{platform}} hesapları arasında yerel oturumları ve geri yükleme durumunu birleştirir. Dosyalar yerelde kalır ve içerik yüklenmez.",
+      "workspaceDesc": "Hesap değiştirirken bu cihazdaki {{platform}} hesapları arasında workspace oturum dizinlerini ve geri yükleme durumunu kopyalayıp birleştirir. Şifreli Builder/Agent oturum veritabanı değiştirilmez ve içerik yüklenmez."
     },
     "topRightAd": {
       "ariaLabel": "Genel sağ üst reklam alanı",
@@ -500,6 +550,41 @@
       "codexManagedStoreLaunchUnsafe": "Windows Store örnek dizinini güvenilir biçimde aktaramadığı için varsayılan hesabın açılması engellendi. Bu örneği CLI başlatma moduna geçirip yeniden deneyin. Ayrıntılar: {{detail}}",
       "speedUpdated": "Hız güncellendi"
     },
+    "accountLease": {
+      "title": "Codex örneği başlatılıyor",
+      "progress": "Başlatma ilerlemesi",
+      "conflictTitle": "Hesap kullanımda",
+      "completedTitle": "Örnek başlatıldı",
+      "failedTitle": "Örnek başlatılamadı",
+      "conflictAccount": "Hesap: {{account}}",
+      "conflictDescription": "Bu hesap {{owners}} içinde çalışıyor. Resmî örneklerin refresh_token için yarışmasını önlemek amacıyla bir OAuth hesabı yalnızca bir örnekte çalışabilir.",
+      "locate": "Örneği bul",
+      "selectOther": "Başka hesap seç",
+      "transfer": "Durdur ve aktar",
+      "steps": {
+        "checkInstance": "Hedef örneği denetle",
+        "checkAccount": "Bağlı hesabı denetle",
+        "checkOccupancy": "Hesap kullanımını denetle",
+        "stopPrevious": "Önceki örneği durdur",
+        "prepareCredentials": "Kimlik bilgilerini hazırla",
+        "writeProfile": "Örnek profilini yaz",
+        "startClient": "Codex istemcisini başlat"
+      },
+      "detail": {
+        "checkingInstance": "Örnek yapılandırması okunuyor...",
+        "checkingAccount": "OAuth hesabı ve tokenlar denetleniyor...",
+        "noOAuthAccount": "Bağlı OAuth hesabı yok; kullanım denetimi gerekmiyor",
+        "accountInUse": "Bu OAuth hesabı çalışan bir örnek tarafından kullanılıyor",
+        "accountAvailable": "Başka çalışan bir örnek bu hesabı kullanmıyor",
+        "transferSkipped": "Hesap kullanımını aktarmak gerekmiyor",
+        "stoppingOwners": "Güvenle durduruluyor: {{owners}}",
+        "stoppingPrevious": "Önceki örnek güvenle durduruluyor ve en güncel kimlik bilgileri alınıyor...",
+        "preparingCredentials": "Tokenlar denetleniyor ve gerekirse tüm kimlik bilgileri güncelleniyor...",
+        "profileReady": "Örneğin auth.json / anahtarlığı güvenle güncellendi",
+        "cliPrepared": "CLI başlatma komutu hazır",
+        "startingClient": "Codex istemci işlemi başlatılıyor ve doğrulanıyor..."
+      }
+    },
     "runningDialog": {
       "title": "Oturum zaten çalışıyor",
       "desc": "Bu oturum zaten başlatıldı. Pencereye geçiş yapabilir veya mevcut stratejiye göre yeniden başlatabilirsiniz.",
@@ -659,6 +744,8 @@
       "codexAppUiInjectionPoolLabel": "Hesaplar",
       "codexAppUiInjectionWeeklyLabel": "Hafta",
       "codexAppUiInjectionFiveHourLabel": "5 sa",
+      "codexLoginPageGuard": "Oturum açma sayfası koruması",
+      "codexLoginPageGuardDesc": "Yönetilen Codex örneği yeniden başlatıldıktan sonra CDP çalışan konuşma sayfasını korur ve kabuk OAuth durumunun sayfayı oturum açma ekranıyla değiştirmesini engeller. Yalnızca sayfa geçişini engeller, süresi dolmuş OAuth kimlik bilgilerini onarmaz.",
       "codexWslConfigDir": "WSL Codex dizini",
       "codexWslConfigDirDesc": "WSL içindeki .codex dizinini girin. \\\\wsl.localhost\\ yolları desteklenir.",
       "codexWslConfigDirPlaceholder": "Örnek: \\\\wsl.localhost\\Ubuntu-24.04\\home\\user\\.codex",
@@ -673,6 +760,18 @@
       "commonTitle": "Genel",
       "antigravitySettingsTitle": "Antigravity IDE Ayarları",
       "codexSettingsTitle": "Codex Ayarları",
+      "codexClientPolicyTitle": "Codex app-server istemcilerine genel izin ver",
+      "codexClientPolicyDesc": "Etkinleştirildiğinde yalnızca resmi istemcilere izin veren OAuth hesapları üçüncü taraf app-server istemcilerini de kabul eder.",
+      "codexAccountPolicies": "Codex OAuth hesap politikaları",
+      "codexAccountPoliciesDesc": "Yalnızca standart OpenAI OAuth hesaplarına uygulanır. Değerler yerel olarak saklanır ve yerel API hizmetiyle eşitlenir.",
+      "codexNoOauthAccounts": "Yapılandırılabilir OpenAI OAuth hesabı yok",
+      "codexOfficialOnly": "Yalnızca resmi istemciler",
+      "codexAppServer": "app-server'a izin ver",
+      "codexFingerprintMode": "Parmak izi yakınsaması",
+      "codexFingerprintOff": "Kapalı",
+      "codexFingerprintDevice": "Yalnızca cihaz",
+      "codexFingerprintSession": "Cihaz + oturum",
+      "codexFingerprintFull": "Tam yakınsama",
       "githubCopilotSettingsTitle": "GitHub Copilot Ayarları",
       "ghcpAutoRefresh": "GitHub Copilot kota otomatik yenileme",
       "ghcpAutoRefreshDesc": "Arka plan güncelleme sıklığı",
@@ -706,9 +805,9 @@
       "codebuddyAutoRefresh": "CodeBuddy Kota Otomatik Yenileme",
       "codebuddyAutoRefreshDesc": "Arka plan otomatik yenileme aralığı",
       "codebuddyShareSessionsOnSwitch": "Geçişte yerel oturumları paylaş",
-    "codebuddyShareSessionsOnSwitchDesc": "Bu cihazdaki CodeBuddy hesapları arasında yerel oturumları ve geri yükleme durumunu birleştirir. Oturum içeriği yalnızca yerel olarak okunup yazılır ve yüklenmez.",
-    "workbuddyShareSessionsOnSwitch": "Geçişte yerel oturumları paylaş",
-    "workbuddyShareSessionsOnSwitchDesc": "Bu cihazdaki WorkBuddy hesapları arasında yerel oturumları ve geri yükleme durumunu birleştirir. Oturum içeriği yalnızca yerel olarak okunup yazılır ve yüklenmez.",
+      "codebuddyShareSessionsOnSwitchDesc": "Bu cihazdaki CodeBuddy hesapları arasında yerel oturumları ve geri yükleme durumunu birleştirir. Oturum içeriği yalnızca yerel olarak okunup yazılır ve yüklenmez.",
+      "workbuddyShareSessionsOnSwitch": "Geçişte yerel oturumları paylaş",
+      "workbuddyShareSessionsOnSwitchDesc": "Bu cihazdaki WorkBuddy hesapları arasında yerel oturumları ve geri yükleme durumunu birleştirir. Oturum içeriği yalnızca yerel olarak okunup yazılır ve yüklenmez.",
       "codebuddyAppPath": "CodeBuddy Başlatma Yolu",
       "codebuddyAppPathDesc": "Varsayılan yol için boş bırakın",
       "codebuddyAppPathPlaceholder": "Varsayılan yol",
@@ -731,6 +830,11 @@
       "openclawAuthOverwriteDesc": "Kapalıyken yalnızca Codex açılır ve OpenClaw mevcut oturum açma durumunu korur",
       "ghcpOpencodeAuthOverwrite": "GitHub Copilot değiştirirken OpenCode oturum açma bilgilerinin üzerine yazın",
       "ghcpOpencodeRestart": "GitHub Copilot değiştirildiğinde OpenCode'u yeniden başlat",
+      "grokOpencodeAuthOverwrite": "Grok değiştirirken OpenCode oturum açma bilgilerinin üzerine yazın",
+      "grokOpencodeAuthOverwriteDesc": "Kapalıyken yalnızca Grok değiştirilir ve OpenCode mevcut oturumu korur",
+      "grokOpencodeRestart": "Grok değiştirildiğinde OpenCode'u yeniden başlat",
+      "grokOpencodeRestartDesc": "OpenCode oturumu üzerine yazıldıktan sonra hemen uygulamak için yeniden başlatın",
+      "grokOpencodeRestartRequiresOverwrite": "Önce \"Grok değiştirirken OpenCode oturum açma bilgilerinin üzerine yazın\" seçeneğini açın",
       "ghcpLaunchOnSwitch": "GitHub Copilot değiştirirken GitHub Copilot App'i otomatik başlat",
       "zedAutoRefresh": "Zed kotasını otomatik yenile",
       "zedAutoRefreshDesc": "Arka plan güncelleme sıklığı",
@@ -750,7 +854,7 @@
       "antigravityDualSwitchNoRestart": "Yeniden başlatmadan çift geçiş",
       "antigravityDualSwitchNoRestartDesc": "Hesap değiştirirken yerel hesap verisi yazımı ve eklentinin kesintisiz geçişi tek akışta yürütülür; Antigravity IDE yeniden başlatılmaz.",
       "appAutoLaunch": "Oturum açıldığında Cockpit Tools'u başlat",
-      "appAutoLaunchDesc": "Sistem oturumundan sonra uygulamayı otomatik başlat",
+      "appAutoLaunchDesc": "Oturum açınca başlat. Windows açılışında PowerShell hatası görürseniz kapatın.",
       "startupWakeupDisabled": "Devre dışı",
       "startupWakeupImmediate": "Hemen uyandır",
       "startupWakeupDelayed": "Gecikmeli uyandır",
@@ -851,7 +955,22 @@
       "externalNetwork": "Harici ağa izin ver",
       "externalNetworkDesc": "Kapalı: WebDAV, OpenRouter kullanımı, duyurular ve otomatik güncelleme kontrolünü engeller (yerel sürer).",
       "webdavAllowedDomains": "WebDAV alan adı listesi",
-      "webdavAllowedDomainsDesc": "Virgülle ayır; boş = sınır yok"
+      "webdavAllowedDomainsDesc": "Virgülle ayır; boş = sınır yok",
+      "claudeQuotaDisplayRemaining": "Claude kotayı kalan % olarak göster",
+      "claudeQuotaDisplayRemainingDesc": "Varsayılan: kullanılan %. Açık = kalan %. Otomatik geçiş ve uyarılar kullanıma göre.",
+      "menuBarQuota": "Menü çubuğunda canlı kota",
+      "menuBarQuotaDesc": "Açıldığında, seçilen platformun geçerli hesabının kalan kotasını menü çubuğu simgesinin yanında gösterir. Platform seçenekleri iletişim kutusunda.",
+      "menuBarQuotaEnabledDesc": "Açık · {{platform}} · o platformun geçerli hesabı kalan (kotların en düşüğü)",
+      "menuBarQuotaConfigure": "Yapılandır",
+      "menuBarQuotaModalTitle": "Menü çubuğu kotası",
+      "menuBarQuotaModalDesc": "Yalnızca bu özellik için: geçerli hesabı izler. Codex API hizmeti: “API + havuz kalan %”; API Key hesabı: “API + kalan bakiye”; normal: e-posta öneki + % (en düşük; kırmızı/turuncu/yeşil).",
+      "menuBarQuotaPlatform": "Kota hesabı platformu",
+      "menuBarQuotaPlatformDesc": "O platformun etkin hesabını kullanır; yenileme veya geçişten sonra güncellenir",
+      "menuBarAccountPrefix": "E-postanın ilk 4 karakteri",
+      "menuBarAccountPrefixDesc": "Yalnızca normal hesaplar: kapalı e-posta önekini gizler. Codex API hizmeti / API Key yine API etiketini gösterir",
+      "menuBarQuotaConfirmEnable": "Etkinleştir",
+      "codexHideRelayQuota": "Relay kotasını gizle",
+      "codexHideRelayQuotaDesc": "Codex hesap özetinde relay / New API kota panellerini gizler."
     },
     "network": {
       "apiTitle": "Yerçekimine Karşı Kokpit API'si",
@@ -947,6 +1066,54 @@
         "retentionUnit": "gün",
         "directoryTitle": "Yedek klasörü",
         "directoryDesc": "Yedekler her zaman projenin backups klasörüne kaydedilir.",
+        "changeDirectory": "Klasörü değiştir",
+        "migrating": "Taşınıyor...",
+        "migrationConfirm": "Mevcut yedekler {{oldPath}} konumundan {{newPath}} konumuna taşınsın mı?\n\nİptal, eski dosyaları taşımadan klasörü değiştirir.",
+        "usageTitle": "Yedek disk kullanımı",
+        "usageDesc": "Zamanlanmış yedeklerin ve platform davranış anlık görüntülerinin yerel kullanımını gösterir.",
+        "usageEmpty": "Yerel yedek dosyası bulunamadı.",
+        "cleanupBehavior": "Eski davranış yedeklerini temizle",
+        "behaviorCleanupConfirm": "Eski davranış yedekleri temizlensin mi? Platform ve örnek başına yalnızca en yeni yedek tutulur; zamanlanmış JSON/ZIP silinmez.",
+        "sources": {
+          "scheduled": "Zamanlanmış JSON/ZIP",
+          "behavior": "Davranış anlık görüntüleri",
+          "claude": "Claude",
+          "codex": "Codex",
+          "workbuddy": "WorkBuddy",
+          "codebuddy": "CodeBuddy",
+          "trae": "Trae",
+          "other": "Diğer"
+        },
+        "migrationConfirmTitle": "Yedek klasörünü değiştir",
+        "migrationConfirmDesc": "Mevcut yedekler tarandı. Eski klasörü boşaltmak için taşıyın veya yalnızca gelecekteki yedeklerin konumunu değiştirin.",
+        "migrationOldPath": "Eski klasör",
+        "migrationNewPath": "Yeni klasör",
+        "migrationTotalSize": "Taşınacak veri",
+        "migrationTotalFiles": "Taşınacak dosya",
+        "migrationSafetyNote": "Dosyalar önce geçici alana kopyalanıp doğrulanır; ardından klasör değiştirilir ve eski yedekler kaldırılır.",
+        "switchOnly": "Yalnızca değiştir",
+        "migrateAndSwitch": "Taşı ve değiştir",
+        "migrationProgress": {
+          "title": "Yedek klasörünü taşı",
+          "filesUnit": "dosya",
+          "currentSource": "Geçerli kaynak",
+          "completedSummary": "{{count}} dosya ({{size}}) taşındı ve yeni klasör etkinleştirildi.",
+          "switchOnlyCompleted": "Yeni yedekler {{path}} konumuna kaydedilecek. Mevcut yedekler taşınmadı.",
+          "cleanupPartial": "Yeni klasör etkin, ancak şu eski klasörler kaldırılamadı. Daha sonra elle silin:",
+          "cancelledDesc": "Taşıma iptal edildi. Eski klasör değişmedi ve geçici dosyalar kaldırıldı.",
+          "cancelling": "İptal ediliyor...",
+          "cancelAction": "Taşımayı iptal et",
+          "finishing": "Tamamlanıyor...",
+          "phases": {
+            "scanning": "Yedekler taranıyor...",
+            "copying": "Yedekler kopyalanıyor...",
+            "verifying": "Dosyalar doğrulanıyor...",
+            "switching": "Klasör değiştiriliyor...",
+            "cleaning": "Eski yedekler kaldırılıyor...",
+            "completed": "Taşıma tamamlandı",
+            "cancelled": "Taşıma iptal edildi"
+          }
+        },
         "openFolder": "Klasörü aç",
         "listTitle": "Yedek listesi",
         "listDesc": "Bir yedeği doğrudan içe aktarın veya eski dosyaları kaldırın.",
@@ -973,7 +1140,15 @@
           "cleanupFailed": "Süresi geçmiş yedekler temizlenemedi: {{error}}",
           "openFolderFailed": "Yedek klasörü açılamadı: {{error}}",
           "downloadSuccess": "Yedek {{path}} konumuna indirildi",
-          "downloadFailed": "Yedek indirilemedi: {{error}}"
+          "downloadFailed": "Yedek indirilemedi: {{error}}",
+          "migrating": "Yedek klasörü taşınıyor...",
+          "migrationDone": "{{count}} dosya {{path}} konumuna taşındı",
+          "directoryChanged": "Yedek klasörü {{path}} olarak değiştirildi",
+          "directoryChangeFailed": "Yedek klasörü değiştirilemedi: {{error}}",
+          "behaviorCleaning": "Eski davranış yedekleri temizleniyor...",
+          "behaviorCleanupDone": "{{count}} yedek temizlendi, {{size}} boşaltıldı",
+          "behaviorCleanupFailed": "Davranış yedekleri temizlenemedi: {{error}}",
+          "scanningMigration": "Taşınacak yedekler taranıyor..."
         },
         "errors": {
           "invalidRetention": "Saklama süresi 1 ile 365 gün arasında olmalıdır"
@@ -1101,7 +1276,7 @@
       "title": "Uygulama yolu bulunamadı",
       "desc": "{{app}} uygulama yolu bulunamadı. Devam etmek için şimdi ayarlayın.",
       "action": "Şimdi ayarla",
-      "codexLaunchHint": "Kapattığınızda hesap değiştirme ve giriş üzerine yazma çalışmaya devam eder, ancak Codex uygulaması artık başlatılmaz ve bu yol istemi tekrar gösterilmez.",
+      "codexLaunchHint": "Hesap değişimi tamamlandı. Başlatmak için yolu ayarlayın. Değişimden sonra başlatılmasını istemiyorsanız Ayarlar'da «Codex değiştirirken Codex App'i otomatik başlat» seçeneğini kapatın.",
       "claudeMultiInstanceRequiresExe": "Claude çoklu örnekleri gerçek Claude.exe yolunu gerektirir. Microsoft Store hedefleri yalnızca varsayılan masaüstü profili içindir.",
       "scanApps": "Uygulamaları tara",
       "scanRoots": "Tarama araligi",
@@ -1213,6 +1388,64 @@
       "globalDeleteHint": "Bu etiketi genel olarak sil",
       "globalDeleteFailed": "Etiket genel olarak silinemedi",
       "globalRenameHint": "Bu etiketi genel olarak yeniden adlandır"
+    },
+    "accountNote": {
+      "title": "Hesap Notu",
+      "desc": "{{account}} için parola, 2FA, posta URL’si, telefon ve diğer notları ekleyin.",
+      "label": "Hesap Notu",
+      "placeholder": "Teslim notları, kurtarma e-postası veya hesap ayrıntıları",
+      "saved": "Hesap notu kaydedildi",
+      "saveFailed": "Hesap notu kaydedilemedi: {{error}}",
+      "emptyTitle": "Hesap notu ekle",
+      "workspaceIdLabel": "ChatGPT çalışma alanı kimliği",
+      "workspaceIdPlaceholder": "Ekip / çalışma alanı UUID’sini girin",
+      "workspaceIdHint": "Yalnızca at-* kişisel erişim belirteçleri içindir; API Hizmeti bunu ChatGPT-Account-Id olarak gönderir.",
+      "fingerprintModeLabel": "Cihaz parmak izi modu",
+      "fingerprintModeHint": "Yalnızca OAuth; varsayılan Oturum. Kurulum/oturumu hesaba göre ayırır ve çalışma alanını yeniden yazar; yerel hesaplar bağlanmasın.",
+      "fingerprintModeSession": "Oturum (önerilir)",
+      "fingerprintModeDevice": "Cihaz",
+      "fingerprintModeFull": "Tam",
+      "fingerprintModeOff": "Kapalı",
+      "twoFactorSecretLabel": "2FA sırrı",
+      "twoFactorSecretShort": "2FA",
+      "twoFactorSecretPlaceholder": "Base32 sırrı veya otpauth:// URI",
+      "twoFactorSecretInvalid": "Geçersiz 2FA sırrı. Base32 sırrı veya otpauth:// URI girin.",
+      "currentOtp": "Geçerli kod",
+      "otpShort": "Kod",
+      "otpRemaining": "{{seconds}} sn",
+      "passwordLabel": "Parola",
+      "passwordShort": "Parola",
+      "passwordPlaceholder": "Giriş parolası veya geçici parola",
+      "phoneNumberLabel": "Telefon",
+      "phoneShort": "Telefon",
+      "phoneNumberPlaceholder": "Bağlı telefon numarası",
+      "mailUrlLabel": "Posta URL’si",
+      "mailUrlPlaceholder": "Açılabilir posta sorgu sayfası URL’sini girin",
+      "mailPreviewRefresh": "Postayı yenile",
+      "mailPreviewOpen": "Tarayıcıda aç",
+      "mailPreviewLoading": "Posta okunuyor...",
+      "mailPreviewNoCode": "Kesintisiz 6 haneli kod bulunamadı",
+      "mailPreviewFetchFailed": "Posta okunamadı: {{error}}",
+      "mailPreviewUrlRequired": "Posta URL’si girin",
+      "mailPreviewUrlInvalid": "Posta URL’si geçersiz. Tam bir http:// veya https:// adresi girin.",
+      "mailPreviewUnsupportedProtocol": "Posta URL’si yalnızca http veya https destekler.",
+      "mailPreviewHttpFailed": "Posta URL isteği başarısız: HTTP {{status}}",
+      "mailPreviewCode": "Son e-posta kodu",
+      "mailPreviewStatusInitial": "{{time}} tarihinde alındı",
+      "mailPreviewStatusChanged": "Yeni kod · {{time}}",
+      "mailPreviewStatusUnchanged": "Değişmedi · {{time}}",
+      "mailPreviewTruncated": "İçerik kısaltıldı",
+      "mailOpenFailed": "Posta URL’si açılamadı: {{error}}",
+      "otherNoteLabel": "Diğer notlar",
+      "otherNoteShort": "Not",
+      "exportSensitiveNotice": "Dışa aktarım 2FA sırları, parolalar, telefon numaraları veya posta URL’leri içerir. Yalnızca güvenilir bir konuma kaydedin.",
+      "exportSensitiveIncluded": "Hassas notları dahil et",
+      "exportSensitiveExcluded": "Hassas notları hariç tut",
+      "exportSensitiveToggleHint": "Dışa aktarılan JSON’un 2FA sırlarını, parolaları, telefon numaralarını ve posta URL’lerini içerip içermeyeceğini kontrol eder.",
+      "show": "Göster",
+      "hide": "Gizle",
+      "short": "Not",
+      "addShort": "Ekle"
     },
     "groupByTag": "Etikete göre grupla",
     "untagged": "Etiketsiz",
@@ -1729,7 +1962,79 @@
     "other_group": "Diğer modeller"
   },
   "codex": {
+    "oauthPolicy": {
+      "globalTitle": "Üçüncü taraf app-server'a izin ver",
+      "globalDescription": "Etkinleştirildiğinde mevcut politika özeti gösterilir; hesapları toplu veya tek tek yapılandırmak için Yönet'i kullanın.",
+      "manage": "Ayarlar",
+      "title": "Codex OAuth hesap politikaları",
+      "description": "Seçili hesaplara politika uygulayın veya tek bir hesabı doğrudan değiştirin.",
+      "noAccounts": "Yapılandırılabilir Codex OAuth hesabı yok",
+      "selectAll": "Tümünü seç",
+      "selectedCount": "{{count}} hesap seçildi",
+      "selectAccounts": "En az bir hesap seçin.",
+      "selectBatchPolicy": "En az bir politika seçin.",
+      "officialOnly": "Yalnızca resmi istemciler",
+      "officialOnlyShort": "Yalnızca resmi",
+      "officialOnlyUnchanged": "Resmi istemciler: değişmeden bırak",
+      "officialOnlyOn": "Resmi istemciler: aç",
+      "officialOnlyOff": "Resmi istemciler: kapat",
+      "appServer": "app-server'a izin ver",
+      "appServerShort": "app-server'a izin ver",
+      "appServerUnchanged": "app-server: değişmeden bırak",
+      "appServerOn": "app-server: aç",
+      "appServerOff": "app-server: kapat",
+      "fingerprint": "Cihaz parmak izi",
+      "fingerprintMode": "Parmak izi modu",
+      "fingerprintUnchanged": "Parmak izi: değişmeden bırak",
+      "fingerprintOn": "Parmak izi: modu ayarla",
+      "fingerprintOff": "Parmak izi: kapat",
+      "applyBatch": "Seçilenlere uygula"
+    },
     "title": "Codex Hesap Yönetimi",
+    "experimentalModelCatalog": {
+      "title": "Görünür modeller",
+      "description": "Görünür modelleri, akıl yürütme düzeyini, bağlamı ve sıkıştırma eşiğini tek yerden yönetin.",
+      "enabledHint": "Güncel görünür model listesini kullanır. Uygulamak için Codex’i yeniden başlatın.",
+      "models": {
+        "title": "Model listesi",
+        "model": "Model adı",
+        "default": "Varsayılan model",
+        "add": "Model ekle",
+        "remove": "Modeli kaldır",
+        "setDefault": "Varsayılan yap",
+        "modelId": "Model kimliği",
+        "displayName": "Görünen ad",
+        "reasoning": "Akıl yürütme düzeyi",
+        "followOfficial": "Resmiyi takip et",
+        "operation": "İşlemler",
+        "manage": "Yönet",
+        "inheritHint": "Resmi modeller yetenek alanlarını korur; özel modeller genel bir şablon kullanır. Görünür modeller eklenebilir veya silinebilir.",
+        "validation": {
+          "required": "En az bir model bırakın.",
+          "modelId": "Model kimlikleri yalnızca harf, sayı, nokta, kısa çizgi, alt çizgi, eğik çizgi ve iki nokta içerebilir.",
+          "displayName": "En fazla 100 karakterlik bir görünen ad girin.",
+          "duplicate": "Model kimlikleri benzersiz olmalıdır.",
+          "reasoningEffort": "Geçersiz akıl yürütme seçeneği.",
+          "reserved": "Bu model kimliği resmi bir modelle çakışıyor. Farklı bir kimlik kullanın.",
+          "contextPair": "Bağlam penceresi ve sıkıştırma eşiği birlikte girilmelidir.",
+          "contextWindow": "Bağlam penceresi 0’dan büyük bir tam sayı olmalıdır.",
+          "autoCompact": "Sıkıştırma eşiği 0’dan büyük bir tam sayı olmalıdır.",
+          "autoCompactRange": "Sıkıştırma eşiği bağlam penceresinden küçük olmalıdır."
+        },
+        "contextConfig": "Bağlam ve sıkıştırma",
+        "contextDefault": "Modeli izle",
+        "contextDefaultShort": "Varsayılan",
+        "contextCustomShort": "Özel",
+        "contextWindow": "Bağlam penceresi",
+        "autoCompactLimit": "Sıkıştırma eşiği"
+      },
+      "unavailable": {
+        "cacheMissing": "models_cache.json bulunamadı.",
+        "modelNotCached": "Yerel model kataloğu okunamadı.",
+        "catalogConflict": "Başka bir model_catalog_json zaten yapılandırılmış ve üzerine yazılmayacak.",
+        "cacheInvalid": "models_cache.json okunamıyor veya biçimi geçersiz."
+      }
+    },
     "newApi": {
       "quota": {
         "available": "Kota",
@@ -1783,6 +2088,26 @@
     "refreshFailed": "Kota yenileme başarısız: {{error}}",
     "refreshAllSuccess": "Yenileme tamamlandı, {{count}} hesap başarılı",
     "refreshAllPartialFailed": "Yenileme tamamlandı, {{success}} / {{total}} hesap başarılı, bazıları başarısız",
+    "launchPreview": {
+      "title": "Codex Başlatma Önizlemesi",
+      "description": "Önce yapılandırın ve denetleyin; istemci yalnızca Değiştir veya Başlat seçildikten sonra değişir.",
+      "notApplied": "Henüz uygulanmadı",
+      "safeHint": "Bu pencereyi açmak Token yenilemez, istemciyi kapatmaz veya oturum açma bilgilerini yazmaz.",
+      "modelConfigHint": "Bağlam penceresi ve sıkıştırma eşiği, model başına Cockpit tarafından yönetilen model kataloğuna yazılır.",
+      "enablePerModelHint": "Model başına yapılandırma için görünür modeller gerekir. Kaydedene veya başlatana kadar yalnızca taslak değişir.",
+      "enablePerModel": "Model başına ayarları etkinleştir",
+      "unsavedConfig": "Model ayarlarında kaydedilmemiş değişiklikler var; değiştirme veya başlatmadan önce kaydedilecekler.",
+      "switchAndStart": "Değiştir ve başlat",
+      "startInstance": "Başlatmaya devam et",
+      "modelConfigEnabled": "Model bazlı ayarlar etkin",
+      "modelConfigDisabled": "Model bazlı ayarlar henüz etkin değil",
+      "manageModelConfig": "Model ayarlarını yönet",
+      "modelConfigTitle": "Codex Model Ayarları",
+      "modelConfigDialogDescription": "Her model için görünür modelleri, akıl yürütme düzeylerini, bağlam pencerelerini ve sıkıştırma eşiklerini yapılandırın.",
+      "applyModelConfig": "Ayarları uygula",
+      "defaultModel": "Varsayılan model",
+      "repairCompleted": "Oturum görünürlüğü onarıldı"
+    },
     "switch": "Değiştir",
     "switched": "{{email}} hesabına geçildi",
     "switchFailed": "Değiştirme başarısız: {{error}}",
@@ -1794,6 +2119,24 @@
       "invalidGrant": "Codex giriş yetkisi geçersiz ve otomatik yenilenemiyor. Codex hesabına yeniden oturum açın.",
       "staleAccount": "Bu hesap artık yerel hesap deposunda yok. Hesap listesi yenilendi. Bu Codex hesabını yeniden içe aktarın veya tekrar oturum açın.",
       "unsupportedCountryRegion": "Geçerli ağ bölgesi Codex yetkilendirmesini yenilemeyi desteklemiyor. OpenAI yetkilendirme servisi bu ağ çıkışını reddetti. Desteklenen bir bölgeye geçip yeniden deneyin."
+    },
+    "switchAuth": {
+      "apiOnlyTitle": "İstemci girişi gerekli",
+      "reauthorizeTitle": "Codex yetkilendirmesi sona erdi",
+      "apiOnlyDescription": "Mevcut access_token API hizmetinde geçici olarak kullanılabilir, ancak istemci giriş bilgileri yenilenemediği için resmi Codex/ChatGPT istemcisine geçilmedi.",
+      "reauthorizeDescription": "Giriş bilgileri yenilenemedi ve access_token artık API hizmetinde kullanılamıyor. Devam etmek için hesabı yeniden yetkilendirin.",
+      "idTokenUnavailable": "İstemci kimliği sona erdi ve otomatik yenileme geçerli bir id_token döndürmedi.",
+      "reasonLabel": "Neden",
+      "accessTokenExpiry": "Geçici API erişimi: {{time}} tarihine kadar",
+      "apiServiceAddFailed": "Hesap API hizmetine eklenemedi: {{error}}",
+      "switchingAfterReauth": "Yetkilendirme güncellendi. Hesap geçişi sürdürülüyor...",
+      "switchAfterReauthFailed": "Yetkilendirme güncellendi ancak hesap geçişi başarısız oldu: {{error}}",
+      "reauthGenerationMissing": "Yeni yetkilendirilen kimlik bilgilerinin sürümü doğrulanamadı. Hesabı yeniden değiştirin.",
+      "reauthorizedAndSwitched": "Yeniden yetkilendirildi ve geçildi",
+      "startingInstanceAfterReauth": "Yetkilendirme güncellendi. Örnek yeniden başlatılıyor...",
+      "startInstanceAfterReauthFailed": "Yetkilendirme güncellendi ancak örnek başlatılamadı: {{error}}",
+      "reauthorizedAndStartedInstance": "Yeniden yetkilendirildi ve örnek başlatıldı",
+      "apiOnlyBadge": "Giriş gerekli"
     },
     "current": "Geçerli",
     "empty": {
@@ -1835,22 +2178,28 @@
       "formatBatchLabel": "Toplu örnek"
     },
     "agentIdentityRegistration": {
-      "noticeTitle": "Web Session içe aktarma bildirimi",
-      "noticeMessage": "{{count}} Web Session hesabı algılandı. Devam edildiğinde bunlar otomatik olarak Agent Identity şeklinde kaydedilir.",
-      "noticeApiOnly": "Bu hesaplar yalnızca API Hizmeti içindir ve hesap havuzuna otomatik olarak eklenir.",
-      "noticeNoSwitch": "Normal Codex hesap geçişi, resmi istemciyi ya da CLI'ı doğrudan başlatmak veya OAuth ile bağlanan hesap olarak kullanılamazlar.",
-      "noticeCredential": "Uygulama Agent Identity özel anahtarını yerel olarak oluşturur ve saklar. Dışa aktarılan yedekleri parola gibi koruyun.",
-      "noticeConfirm": "Anladım, devam et",
       "apiOnlyActionError": "Agent Identity hesapları yalnızca API Hizmeti üzerinden kullanılabilir; doğrudan geçiş yapılamaz veya başlatılamaz.",
       "oauthBindingUnsupported": "Agent Identity hesapları yalnızca API Hizmeti içindir ve OAuth ile bağlanan hesap olarak kullanılamaz."
+    },
+    "webSessionImport": {
+      "noticeTitle": "Web Session içe aktarma",
+      "noticeMessage": "{{count}} Web Session. Gerçek kullanım yok; yalnızca kota.",
+      "noticeQuotaOnly": "Yalnızca kota. İstemci/CLI/geçiş yok.",
+      "noticeNoApi": "API havuzu veya OAuth yok.",
+      "noticeConfirm": "Anladım, devam",
+      "actionBlocked": "Web Session yalnızca kota.",
+      "apiIneligible": "Web Session yalnızca kota; API yok",
+      "oauthBindingUnsupported": "Web Session OAuth için değil."
     },
     "exportFormat": {
       "label": "Dışa aktarma biçimi",
       "cockpitTools": "Cockpit Tools​",
+      "authJson": "Resmi auth.json",
       "sub2api": "sub2api biçimi",
       "cpa": "cpa biçimi",
       "agentIdentityCpaUnsupported": "Agent Identity hesapları cpa biçiminde dışa aktarılamaz. Cockpit Tools veya sub2api kullanın.",
       "agentIdentityPrivateKeyNotice": "Bu dışa aktarım, hesabı başka bir cihazda geri yükleyebilen bir Agent Identity özel anahtarı içerir. Parola gibi koruyun.",
+      "buildFailed": "Dışa aktarım oluşturulamıyor: seçilen hesaplarda desteklenmeyen bir tür veya eksik kimlik bilgileri var.",
       "downloadAll": "Tümünü indir",
       "cpaCardTitle": "Hesap {{index}}",
       "savedFolder": "Kaydedilen klasör",
@@ -1903,6 +2252,7 @@
         "sessionAffinityConfirmTitle": "Oturum bağlılığını aç?",
         "sessionAffinityDescription": "Açıldığında aynı konuşma mümkün olduğunca aynı hesabı kullanır. Hesap kullanılamazsa yönlendirme başka hesaba geçebilir; süre dolunca hesap yeniden seçilir.",
         "chatApiKeyUnsupported": "Chat Completions desteklenmez",
+        "deepseekUnsupported": "DeepSeek henüz yok",
         "pendingOauthUnsupported": "Bekleyen eklenemez",
         "freeNoticeRestricted": "Free hesaplar sınırlıdır. Seçmek için bunu kapatın.",
         "freeNoticeUnstable": "Free hesap proxy'si kararsız olabilir. Dikkatli kullanın.",
@@ -1954,6 +2304,11 @@
       "summaryMeta": "{{count}} hesap · {{scope}}",
       "summaryMetaUnconfigured": "Yapılandırılmadı · {{scope}}",
       "memberTitle": "Koleksiyon üyeleri",
+      "memberPriorityLabel": "Öncelik",
+      "memberPriorityLowest": "En düşük",
+      "memberPriorityNormal": "Olağan",
+      "memberPriorityHighest": "En yüksek",
+      "memberPriorityDesc": "En yüksek önce kullanılır, Olağan mevcut kuralları izler, En düşük ise yalnızca diğer hesaplar kullanılamadığında kullanılır.",
       "stats": {
         "requests": "İstekler",
         "requestsDetail": "OK {{success}} / Hata {{failed}} / İptal {{canceled}} / Kaynak {{upstreamFailed}} / Eksik {{incomplete}}",
@@ -1971,7 +2326,8 @@
         "images": "Görsel istekleri",
         "imagesDetail": "Üret {{generate}} / Düzenle {{edit}} / Yetki {{blocked}}",
         "estimatedCost": "Tahmini değer",
-        "estimatedCostDetail": "Her isteğin fiyat anlık görüntüsünden toplanır"
+        "estimatedCostDetail": "Her isteğin fiyat anlık görüntüsünden toplanır",
+        "successRateLabel": "Başarı oranı"
       },
       "routingLabel": "Yönlendirme",
       "routingSaveSuccess": "API hizmeti yönlendirmesi güncellendi",
@@ -1990,6 +2346,10 @@
       "killPortSuccess": "Port temizlendi ({{count}} işlem kapatıldı)",
       "killPortSuccessNone": "Port kontrol edildi. Harici bir işlem kullanmıyor.",
       "killPortSuccessUnknown": "API hizmeti portu temizlendi",
+      "restartAction": "Sidecar'ı Yeniden Başlat",
+      "restartTitle": "API Hizmetini Yeniden Başlat",
+      "restartConfirmMessage": "Yalnızca API hizmeti Sidecar'ı yeniden başlatılacak. Hesaplar, token'lar, API anahtarları ve hesap havuzu ayarları değiştirilmeyecek. Devam eden istekler kesilebilir. Devam edilsin mi?",
+      "restartSuccess": "API hizmeti Sidecar'ı yeniden başlatıldı",
       "refreshStats": "İstatistikleri Yenile",
       "refreshStatsSuccess": "API hizmeti istatistikleri yenilendi",
       "routingStrategy": {
@@ -2159,7 +2519,7 @@
         "recoverSuccess": "{{count}} hesap için kurtarma istendi",
         "dialog": {
           "title": "Sorunlu Hesaplar",
-          "description": "Bu durumlar Sidecar OAuth zamanlayıcısından gelir. Kurtarma beklemeyi temizler ve hesabı yeniden dener.",
+          "description": "Bu durumlar Sidecar zamanlayıcısından gelir. Kurtarma beklemeyi temizler ve hesabı yeniden dener.",
           "noIssues": "Sorunlu hesap yok",
           "missing": "Hesap eksik",
           "cooldown": "Beklemede",
@@ -2188,7 +2548,8 @@
       "testChatSend": "Gönder",
       "testChatInputRequired": "Test mesajı girin",
       "testChatModelRequired": "Model ID seçin",
-      "testChatEmptyResponse": "Boş yanıt"
+      "testChatEmptyResponse": "Boş yanıt",
+      "removeAction": "API’den kaldır"
     },
     "local": {
       "desc": "~/.codex/auth.json'dan mevcut hesabı içe aktar",
@@ -2202,9 +2563,17 @@
     "quota": {
       "hourly": "5 saatlik kota",
       "weekly": "Haftalık kota",
+      "monthlyCredits": "Bakiye",
+      "monthlyCreditsValue": "{{remaining}} / {{total}}",
+      "creditBalance": "{{balance}}",
+      "unlimitedCredits": "∞",
       "additional": "Ek kota",
       "reset": "Sıfırla",
       "weeklyBlocksHourly": "Haftalık kota 0 olduğu için 5 saatlik kota kullanılamaz",
+      "windowStats": "Harcanan {{tokens}} · {{cost}}",
+      "windowStatsHint": "Bu pencere dolduktan sonra hesabın API hizmetindeki istek, token ve hesap ücreti",
+      "windowUsed": "Harcanan {{tokens}} · {{cost}}",
+      "windowReq": "{{count}} ist.",
       "resetCredits": "Sıfırlama {{count}}",
       "resetCreditsTitle": "5 saatlik pencere için kalan sıfırlama: {{count}}",
       "resetCreditConfirm": "Onayla?",
@@ -2226,11 +2595,22 @@
       "resetCreditNoRecords": "Sıfırlama kaydı yok",
       "resetCreditRecordsLoadFailed": "Sıfırlama kayıtları yüklenemedi: {{error}}",
       "resetCreditGrantedAt": "Verildi",
-      "resetCreditExpiresAt": "Biter"
+      "resetCreditExpiresAt": "Biter",
+      "windowAccountCostHint": "Hesap ücreti (model fiyatından tahmin)",
+      "windowUserCostHint": "Kullanıcı ücreti",
+      "windowWeeks": "{{count}} haftalık kota",
+      "windowDays": "{{count}} günlük kota",
+      "windowHours": "{{count}} saatlik kota",
+      "windowMinutes": "{{count}} dakikalık kota",
+      "codeReview": "Kod inceleme",
+      "codeReviewShort": "İnceleme",
+      "monthlyCreditsHint": "Kalan aylık kredi",
+      "monthlyCreditsInline": "Kredi: {{value}}"
     },
     "quotaError": {
       "badge": "Kota hatası",
       "refreshFailedBadge": "Yenileme başarısız",
+      "authRefreshDeferred": "refresh_token geçersiz. Mevcut access_token API hizmetinde çalışmaya devam eder ancak resmî istemciye geçilemez. Geçişten önce yeniden yetkilendirin.",
       "generic": "Kota yenileme başarısız, lütfen daha sonra tekrar deneyin",
       "deactivatedWorkspace": "Çalışma alanı devre dışı, hesap değiştirin veya yeniden yetkilendirin",
       "requestFailedManualRetry": "Ağı kontrol edin. En güncel kota alınamadı. Yenileyip tekrar deneyin.",
@@ -2605,8 +2985,8 @@
         "modeTitle": "Onarım modu",
         "modeQuick": "Hızlı onarım",
         "modeQuickDesc": "Resmi state DB'yi ve oturum meta verisinin ilk satırını düzeltir. Rutin hesap geçişlerinden sonra uygundur.",
-        "modeDeep": "Derin onarım",
-        "modeDeepDesc": "Hızlı onarım yetmediğinde test için mevcut tam meta veri onarımını korur.",
+        "modeDeep": "Tam onarım",
+        "modeDeepDesc": "Tüm geçmiş sağlayıcı verilerini taşır ve katalogları, çalışma alanlarını ve alt ajan dizinlerini onarır. Önce hedef örneği kapatın.",
         "scopeTitle": "Oturum kapsamı",
         "scopeAll": "Tüm oturumlar",
         "scopeAllDesc": "Geçerli listedeki {{count}} oturumu onarır.",
@@ -2636,7 +3016,11 @@
         "previewAgain": "Tekrar önizle",
         "preview": "Değişiklikleri önizle",
         "previewFailedWithError": "Oturum onarımı önizlemesi başarısız: {{error}}",
-        "confirmRepair": "Onarımı onayla"
+        "confirmRepair": "Onarımı onayla",
+        "title": "Geçmişi onar",
+        "description": "Geçmiş oturumları hedef örneğin geçerli sağlayıcısına taşır; oturum dosyalarını, SQLite dizinlerini, yerel oturum kataloğunu ve çalışma alanı durumunu onarır. Önce yerel bir yedek oluşturulur.",
+        "stopInstanceHint": "Tam onarımdan önce seçili Codex App/ChatGPT örneğini tamamen kapatın. Değişiklikleri yine de önce önizleyebilirsiniz.",
+        "encryptedContentWarning": "Başka bir sağlayıcı veya hesap tarafından şifrelenmiş geçmiş algılandı. Meta veriler taşınabilir ancak bu oturumları sürdürme veya sıkıştırma başarısız olabilir; özgün sağlayıcıya/hesaba dönün ya da yeni oturum başlatın."
       },
       "importModal": {
         "title": "Oturumları içe aktar",
@@ -2724,6 +3108,82 @@
         "all": "Tüm türler"
       },
       "pickInstancePrompt": "Oturum birden fazla örnekte var. Örnek kimliğini girin:"
+    },
+    "sessionUsage": {
+      "tab": "Kullanım",
+      "listTab": "Oturumlar",
+      "title": "Oturum kullanımı",
+      "desc": "Yerel Codex oturum günlüklerinden gerçek token kullanımını toplar; resmi kota veya API hizmeti istek günlükleri kullanılmaz.",
+      "hint": "Resmi kota plan limitidir. API hizmeti günlükleri yalnızca yerel ağ geçidini kapsar. Burada JSONL istek artışları toplanır.",
+      "range": {
+        "label": "Aralık",
+        "7d": "7 gün",
+        "30d": "30 gün",
+        "month": "Bu ay",
+        "all": "Tümü"
+      },
+      "instance": {
+        "label": "Örnek",
+        "all": "Tüm örnekler"
+      },
+      "actions": {
+        "refresh": "Yenile",
+        "rebuild": "Yeniden tara"
+      },
+      "status": {
+        "idle": "Henüz taranmadı",
+        "scanning": "Oturum günlükleri taranıyor…",
+        "ready": "{{files}} dosya, {{requests}} istek",
+        "lastSynced": "Son senkron {{time}}",
+        "deferred": "{{count}} çatal ebeveyni bekliyor",
+        "errors": "{{count}} dosya okunamadı"
+      },
+      "cards": {
+        "input": "Giriş token",
+        "cached": "Önbellek token",
+        "output": "Çıkış token",
+        "total": "Toplam token",
+        "requests": "İstekler",
+        "cost": "Tahmini ücret"
+      },
+      "tables": {
+        "model": "Modele göre",
+        "instance": "Örneğe göre",
+        "day": "Güne göre",
+        "modelName": "Ad",
+        "instanceName": "Örnek",
+        "dayName": "Tarih",
+        "input": "Giriş token",
+        "cached": "Önbellek token",
+        "output": "Çıkış token",
+        "total": "Toplam token",
+        "requests": "İst."
+      },
+      "empty": {
+        "title": "Henüz oturum kullanımı yok",
+        "desc": "Bu sayfa açılınca yerel Codex günlükleri ve ek örnekler arka planda taranır. Az önce kullandıysanız Yenile’ye basın."
+      },
+      "rebuildConfirm": {
+        "title": "Yeniden tara",
+        "message": "Oturum kullanımı önbelleği silinir ve tüm günlükler yeniden okunur. Resmi kota ve API hizmeti günlükleri değişmez. Devam edilsin mi?"
+      },
+      "errors": {
+        "loadFailed": "Oturum kullanımı okunamadı: {{error}}",
+        "syncFailed": "Oturum kullanımı taranamadı: {{error}}"
+      },
+      "summary": {
+        "title": "30 gün",
+        "scanning": "Taranıyor",
+        "updating": "Güncelleniyor",
+        "detail": "Ayrıntı",
+        "back": "Geri",
+        "input": "Giriş",
+        "cached": "Önbellek",
+        "output": "Çıkış",
+        "total": "Toplam",
+        "requests": "İst.",
+        "cost": "Ücret"
+      }
     },
     "api": {
       "baseUrl": "Temel URL",
@@ -2856,14 +3316,35 @@
         }
       }
     },
+    "deepSeek": {
+      "start": {
+        "title": "DeepSeek başlat",
+        "hint": "Başlamadan önce bağlantıyı ve modeli seçin. Ağ geçidi ve CDP, resmi Codex listesinde Flash / Pro değiştirir; doğrudan bağlantı ağ geçidi olmadan burada seçilen modelle başlar.",
+        "accessMode": "Bağlantı",
+        "gatewayMode": "Ağ geçidi",
+        "gatewayDesc": "Örnek yerel ağ geçidi yalnızca model adını yeniden yazar. Codex’te Flash / Pro görüp değiştirebilirsiniz.",
+        "directMode": "Resmi API",
+        "directDesc": "Ağ geçidi yok, resmi API’ye doğrudan. Codex içinde değişmez; her başlangıçta burada seçin.",
+        "chatOnlyHint": "Chat Completions yalnızca yerel ağ geçidini kullanır. Başlangıç modelini burada seçin.",
+        "model": "Başlangıç modeli",
+        "confirm": "Başlat",
+        "chooseAtStart": "Başlarken",
+        "cdpMode": "CDP enjeksiyonu",
+        "cdpDesc": "Ağ geçidi olmadan resmi API. CDP, resmi Codex model listesini alır; Flash / Pro geçidi gibi değiştirilir."
+      }
+    },
     "modelProviders": {
       "tab": "Model sağlayıcıları",
       "desc": "Model sağlayıcılarını ve birden çok API anahtarını tek bir yerde yönetin, ardından Codex API anahtarı hesapları eklerken bunları doğrudan yeniden kullanın.",
       "add": "Sağlayıcı ekle",
+      "managePresets": "Model ön ayarları",
       "loadFailed": "Model sağlayıcıları yüklenemedi: {{error}}",
       "emptyTitle": "Henüz model sağlayıcısı yok",
       "emptyDesc": "Başlamak için sağ üstteki \"Sağlayıcı ekle\" düğmesine tıklayın.",
       "baseUrl": "Temel URL",
+      "modelCatalog": "Modeller",
+      "modelCatalogEmpty": "Model kataloğu yok",
+      "gatewayHint": "Üçüncü taraf sağlayıcılar, örnek yalıtımı ve protokol dönüştürme için yerel ağ geçidi üzerinden başlar. Resmi OpenAI sağlayıcıları doğrudan kalır.",
       "website": "Web sitesi",
       "apiKeyPage": "API anahtarı sayfası",
       "apiKeysCount": "{{count}} API anahtarı",
@@ -2913,8 +3394,19 @@
         "gatewayMode": "Ağ geçidi modu",
         "directMode": "Doğrudan mod"
       },
+      "wireApi": {
+        "help": "Çoğu sağlayıcı için Responses seçin. Yalnızca sağlayıcı açıkça sadece Chat Completions protokolünü destekliyorsa geçiş yapın. Emin değilseniz önce Responses seçin.",
+        "helpAria": "Protokol yardımını görüntüle",
+        "responses": "Responses yerel",
+        "chatCompletions": "Chat Completions protokolü",
+        "deepseekResponsesHint": "DeepSeek'i başlatıp ağ geçidini veya resmî doğrudan bağlantıyı seçin, ardından Flash veya Pro'yu seçin. Ağ geçidi modelleri Codex'te listeler; doğrudan bağlantı ağ geçidini atlar.",
+        "deepseekChatHint": "DeepSeek Chat Completions, eski yollar için yerel ağ geçidi köprüsünü kullanır. Resmî Codex araç davranışına ihtiyacınız olduğunda Responses'ı seçin."
+      },
       "selectSavedProvider": "Kayıtlı sağlayıcılar",
       "selectSavedApiKey": "Kayıtlı API anahtarları",
+      "selectSavedApiKeyPlaceholder": "API anahtarı seç",
+      "selectSavedApiKeyHint": "Bu sağlayıcının birden çok API anahtarı var. Buradan birini seçin.",
+      "manualApiKeyOption": "Yeni bir anahtarı elle gir",
       "noSavedProviders": "Henüz kayıtlı sağlayıcı yok. Alanları doğrudan doldurabilirsiniz; otomatik olarak kaydedilir.",
       "newProviderName": "Sağlayıcı adı (isteğe bağlı, otomatik kayıt için kullanılır)",
       "newProviderNamePlaceholder": "Boş bırakılırsa ana bilgisayar adı otomatik olarak kullanılır",
@@ -2969,14 +3461,8 @@
         "contextWindow": "Bağlam Penceresi",
         "contextWindowHint": "model_context_window yazar. Yalnızca Özel modda düzenlenebilir.",
         "partialDetected": "Şu anda yalnızca bir yönetilen alan ayarlanmıştır: model_context_window={{context}}, model_auto_compact_token_limit={{compact}}. Kaydetme, mevcut şemayı kullanarak her iki alanı da yeniden yazacaktır.",
-        "notSet": "Ayarlanmadı"
-      },
-      "managePresets": "Model ön ayarları",
-      "wireApi": {
-        "responses": "Responses yerel",
-        "chatCompletions": "Chat Completions protokolü",
-        "help": "Çoğu sağlayıcı için Responses seçin. Yalnızca sağlayıcı açıkça sadece Chat Completions protokolünü destekliyorsa geçiş yapın. Emin değilseniz önce Responses seçin.",
-        "helpAria": "Protokol yardımını görüntüle"
+        "notSet": "Ayarlanmadı",
+        "modelCatalogDesc": "Görünür modeller ve modele özel bağlam ayarları etkin Codex için Cockpit tarafından yönetilen model kataloğuna yazılır."
       },
       "testing": "Test ediliyor...",
       "testSuccess": "Sağlayıcı bağlantısı sağlıklı: {{protocol}}, {{model}}, {{latency}}.",
@@ -3036,7 +3522,12 @@
           "pending": "Bekliyor",
           "completed": "Tamamlandı"
         },
-        "officialClientOnlyError": "Bu sağlayıcı yalnızca resmi Codex istemcisinden gelen istekleri kabul eder. Tek tıkla test artık yerel gateway’i kullanıyor, ancak upstream bu test isteğini yine de reddetti. Esas sonucu resmi Codex istemcisinde başlattıktan sonra kontrol edin."
+        "officialClientOnlyError": "Bu sağlayıcı yalnızca resmi Codex istemcisinden gelen istekleri kabul eder. Tek tıkla test artık yerel gateway’i kullanıyor, ancak upstream bu test isteğini yine de reddetti. Esas sonucu resmi Codex istemcisinde başlattıktan sonra kontrol edin.",
+        "modelAuto": "Otomatik (katalog / keşif)",
+        "modelCustom": "Özel model…",
+        "modelLabel": "Test modeli",
+        "modelCustomPlaceholder": "Model kimliği, örn. gpt-4.1-mini",
+        "modelHint": "İsteğe bağlı ortak model. Boş = katalogdan otomatik."
       },
       "enableAndStart": "Başlat",
       "instance": {
@@ -3048,9 +3539,6 @@
         "shortLabel": "Instans",
         "saveFailed": "Örnek bağlaması kaydedilemedi: {{error}}"
       },
-      "modelCatalog": "Modeller",
-      "modelCatalogEmpty": "Model kataloğu yok",
-      "gatewayHint": "Üçüncü taraf sağlayıcılar, örnek yalıtımı ve protokol dönüştürme için yerel ağ geçidi üzerinden başlar. Resmi OpenAI sağlayıcıları doğrudan kalır.",
       "vision": {
         "providerDefault": "Bu sağlayıcı varsayılan olarak görsel girişini destekler",
         "providerDefaultHint": "Kapalıyken yalnızca aşağıdaki modeller görsel alır; diğerleri yerel ağ geçidi tarafından reddedilir.",
@@ -3130,7 +3618,8 @@
       },
       "renameApiKeyPrompt": "API key yeniden adlandır",
       "renameApiKeySuccess": "API key yeniden adlandırıldı",
-      "renameApiKeyFailed": "API key yeniden adlandırılamadı: {{error}}"
+      "renameApiKeyFailed": "API key yeniden adlandırılamadı: {{error}}",
+      "existingApiKeysSearch": "Mevcut API Key ara…"
     },
     "quickSwitch": {
       "action": "Sağlayıcıyı hızlı değiştir",
@@ -3174,6 +3663,62 @@
       "accessTokenOnlyUsable": "Token kullanılabilir",
       "accessTokenOnlyUsableDetail": "Abonelik uç noktası sınırlı, ancak kota ve Codex kullanımı normal çalışıyor"
     },
+    "switchProgress": {
+      "completed": "Geçiş tamamlandı",
+      "needsAttention": "İşlem gerekli",
+      "skipOfficialCheck": "Resmî kontrolü atla",
+      "skipOfficialCheckTitle": "Resmî çevrim içi kontrolü atlayıp devam et",
+      "skipOfficialCheckDescription": "access_token yerel olarak süresi dolmuş kabul edilmiyor, ancak resmî hesap kontrolü tamamlanamadı. Hesap durumu bilinmiyorsa devam ettiğinizde giriş sayfası açılabilir.",
+      "skipOfficialCheckConfirm": "Yine de devam et",
+      "steps": {
+        "credentials": "Hesap bilgilerini oku",
+        "accessToken": "access_token kontrol et",
+        "idToken": "id_token kontrol et",
+        "stopRuntime": "Önceki çalışmayı durdur",
+        "refreshTokens": "Giriş bilgilerini güncelle",
+        "writeCredentials": "İstemci bilgilerini yaz",
+        "syncSettings": "Hesap ayarlarını eşitle",
+        "startClient": "Codex istemcisini başlat"
+      },
+      "status": {
+        "pending": "Bekliyor",
+        "running": "İşleniyor",
+        "completed": "Tamamlandı",
+        "warning": "Güncelleme gerekli",
+        "skipped": "Atlandı",
+        "error": "Başarısız"
+      },
+      "detail": {
+        "missing": "Kimlik bilgisi bulunamadı",
+        "opaqueToken": "Opak Token; süreyi hizmet doğrular",
+        "expiryUnknown": "Geçerlilik süresi bilinmiyor",
+        "expiresAt": "{{time}} tarihine kadar geçerli ({{relative}})",
+        "readingCredentials": "Yerel hesap ve Token bilgileri okunuyor...",
+        "nonOAuthAccount": "OAuth hesabı değil; giriş Token kontrolü gerekmiyor",
+        "credentialsFound": "Yüklendi: {{tokens}}",
+        "notApplicable": "Bu kontrol hesap için geçerli değil",
+        "refreshNeeded": "Süresi dolmuş veya güvenlik aralığında; güncelleme gerekli",
+        "tokenValid": "Geçerli; güncelleme gerekmiyor",
+        "officialCheckPassed": "Resmî hesap kontrolü başarılı",
+        "officialCheckSkipped": "Resmî çevrim içi kontrol atlandı",
+        "stoppingRuntime": "ChatGPT/Codex ve app-server güvenle durduruluyor...",
+        "runtimeStopped": "Önceki istemci çalışması güvenle durduruldu",
+        "waiting": "Önceki adım bekleniyor",
+        "refreshingTokens": "Yeni access_token alınıyor ve hizmetin döndürdüğü yenilenmiş kimlik bilgileri kaydediliyor...",
+        "refreshSkipped": "access_token geçerli; refresh_token kullanılmadı",
+        "refreshFailed": "access_token otomatik güncellenemedi",
+        "refreshResultReused": "Başka bir güncelleme sahibinin son Token değerleri kullanıldı",
+        "refreshCompleted": "access_token ve yenilenmiş kimlik bilgileri güvenle kaydedildi",
+        "credentialsWritten": "auth.json / keychain resmi kurallara göre güncellendi",
+        "writingCredentials": "Hedef hesabın giriş bilgileri yazılıyor...",
+        "settingsSynced": "Hesap bağı, hız ve ilgili ayarlar eşitlendi",
+        "syncingSettings": "Hesap bağı ve ayarlar eşitleniyor...",
+        "launchDisabled": "Otomatik başlatma kapalı; istemciyi daha sonra elle başlatın",
+        "clientStartWarning": "Bilgiler değişti ancak istemci başlamadı; daha sonra deneyin",
+        "clientStarted": "Codex istemcisi başlatıldı",
+        "startingClient": "Codex istemcisi başlatılıyor..."
+      }
+    },
     "apiSwitchNotice": {
       "title": "Codex oturumları gizli",
       "message": "Codex {{from}} üzerinden {{to}} üzerine geçti. Resmi davranış nedeniyle bu tür geçişten sonra mevcut oturumlar otomatik görünmeyebilir. Oturum görünürlüğü otomatik onarılıyor; daha sonra Oturum Yönetimi içinden elle de onarabilirsiniz.",
@@ -3192,6 +3737,9 @@
       "title": "Hesap Notu",
       "label": "Hesap Notu",
       "desc": "{{account}} için parola, 2FA, posta URL’si, telefon ve diğer notları ekleyin.",
+      "workspaceIdLabel": "ChatGPT çalışma alanı kimliği",
+      "workspaceIdPlaceholder": "Ekip / çalışma alanı UUID’sini girin",
+      "workspaceIdHint": "Yalnızca at-* kişisel erişim belirteçleri içindir; API Hizmeti bunu ChatGPT-Account-Id olarak gönderir.",
       "twoFactorSecretLabel": "2FA sırrı",
       "twoFactorSecretShort": "2FA",
       "twoFactorSecretPlaceholder": "Base32 sırrı veya otpauth:// URI",
@@ -3373,6 +3921,13 @@
         "accountPrioritySaved": "Öncelikli hesap sabitlendi",
         "accountPriorityCleared": "Hesap önceliği kaldırıldı",
         "usageRange": "API anahtarı kullanım dönemi",
+        "tokenLimit": "Toplam token sınırı",
+        "tokenLimitPlaceholder": "Örnek: 10m",
+        "tokenLimitHint": "Sınırsız kullanım için boş bırakın. Giriş ve çıkış tokenları tüm modellerde birlikte hesaplanır.",
+        "tokenLimitInvalid": "10m veya 10000000 gibi geçerli bir token sınırı girin",
+        "tokenLimitUsage": "Token sınırı",
+        "tokenLimitCurrentUsage": "Kullanılan: {{used}} token",
+        "tokenLimitUnlimited": "Sınırsız",
         "unsaved": "Kaydedilmedi",
         "resetPolicy": "Değişiklikleri at",
         "modelPrefix": "Model ön eki",
@@ -3382,7 +3937,9 @@
         "excludedModels": "Dışlanan modeller",
         "excludedModelsPlaceholder": "Her satıra bir model veya desen",
         "savePolicy": "İlkeyi kaydet",
-        "policySaved": "Key model ilkesi kaydedildi"
+        "policySaved": "Key model ilkesi kaydedildi",
+        "lastUsed": "Son kullanım",
+        "routingAccounts": "Yönlendirme hesapları"
       },
       "routing": {
         "optionsTitle": "Yönlendirme seçenekleri",
@@ -3419,7 +3976,14 @@
         "loading": "İstek günlükleri yükleniyor",
         "gatewayModeUnknown": "Bilinmeyen mod",
         "requestIdShort": "İstek ID {{id}}",
-        "httpStatus": "HTTP durumu {{status}}"
+        "httpStatus": "HTTP durumu {{status}}",
+        "allInstances": "Tüm örnekler",
+        "instanceFilter": "Örnek",
+        "instanceUnknown": "Örnek -",
+        "reasoningEffort": "Akıl yürütme",
+        "reasoningEffortValue": "Akıl {{effort}}",
+        "serviceTier": "Hizmet katmanı",
+        "serviceTierValue": "Katman {{tier}}"
       },
       "timeouts": {
         "entryLabel": "Gelişmiş",
@@ -3480,6 +4044,24 @@
         "clearSelection": "Seçimi temizle",
         "saveSuccess": "Hesap model engelleri kaydedildi",
         "cardCount": "{{count}} engelli"
+      },
+      "usage": {
+        "title": "Kullanım istatistikleri",
+        "lastRecorded": "Son kayıt"
+      },
+      "accountModelMappings": {
+        "action": "Model haritası",
+        "title": "Hesap modeli eşlemesi",
+        "desc": "Model adını yalnızca bu hesap seçildikten sonra yeniden yazar. Solda istemci isteği, sağda gerçekten gönderilen üst model bulunur.",
+        "clientModel": "İstek",
+        "upstreamModel": "Gönder",
+        "addRow": "Satır ekle",
+        "fillDeepSeek": "DeepSeek'i doldur",
+        "empty": "Bu havuzda eşlenebilecek API anahtarlı hesap yok",
+        "incomplete": "İstek modelini ve gönderilen modeli doldurun",
+        "duplicate": "İstek modelleri benzersiz olmalıdır",
+        "saveSuccess": "Hesap modeli eşlemeleri kaydedildi",
+        "cardCount": "{{count}} eşlendi"
       }
     },
     "apiKey": {
@@ -3676,7 +4258,11 @@
       "autoSyncBadge": "Otomatik"
     },
     "exportAuthFailed": "Hataları dışa aktar",
-    "exportAuthFailedTitle": "Tüm auth hatalı hesapları dışa aktar"
+    "exportAuthFailedTitle": "Tüm auth hatalı hesapları dışa aktar",
+    "accounts": {
+      "showRelayQuota": "Röle kotasını göster",
+      "hideRelayQuota": "Röle kotasını gizle"
+    }
   },
   "githubCopilot": {
     "title": "GitHub Copilot Hesap Yönetimi",
@@ -4878,7 +5464,19 @@
       "queryFailed": "Sorgu başarısız",
       "retry": "Yeniden dene",
       "inactive": "Kullanılamaz",
-      "inactiveHint": "Bu hesap için check-in etkin değil"
+      "inactiveHint": "Bu hesap için check-in etkin değil",
+      "autoCheckinSettings": "Otomatik Giriş Ayarları",
+      "autoCheckinLabel": "Otomatik Giriş",
+      "autoCheckinOff": "Otomatik Giriş Kapalı",
+      "autoCheckinEnabledHint": "Otomatik giriş etkin: {{start}} ile {{end}} arasında rastgele giriş",
+      "autoCheckinDisabledHint": "Otomatik giriş devre dışı",
+      "enableAutoCheckin": "Otomatik Girişi Etkinleştir",
+      "enableAutoCheckinDesc": "Belirtilen zaman aralığında günlük olarak rastgele giriş yapar",
+      "randomTimeRange": "Rastgele Giriş Zaman Aralığı",
+      "startTime": "Başlangıç Zamanı",
+      "endTime": "Bitiş Zamanı",
+      "timeRangeHint": "Arka planda girişi tamamlamak için her gün bu aralıkta rastgele bir zaman seçer.",
+      "timeRangeError": "Başlangıç zamanı bitiş zamanından sonra olamaz"
     }
   },
   "zcode": {
@@ -5131,7 +5729,13 @@
     "saveAccountName": "Hesap adını kaydet",
     "cancelEditAccountName": "Düzenlemeyi iptal et",
     "accountNameRequired": "Hesap adı gerekli.",
-    "copySecret": "Gizli anahtarı kopyala"
+    "copySecret": "Gizli anahtarı kopyala",
+    "migrationBatchProgress": "Tarama {{current}}/{{total}}",
+    "migrationBatchIncomplete": "Tamamlanmadı; kısmi kaydet veya devam.",
+    "continueMigrationScan": "Taramaya devam",
+    "savePartialMigrationBatch": "Kısmi kaydet",
+    "saveCompleteMigrationBatch": "Tam kaydet",
+    "clearMigrationBatch": "Toplu temizle"
   },
   "logViewer": {
     "fileLabel": "Günlük dosyası",
@@ -5334,9 +5938,20 @@
       "localDesc": "~/.grok/auth.json dosyasından içe aktarın veya resmi auth.json / bu uygulamanın tam dışa aktarma JSON’unu seçin.",
       "localClient": "Yerel Grok CLI'dan İçe Aktar",
       "apiKeyTab": "API Anahtarı",
-      "apiKeyDesc": "xAI API anahtarını yapıştırın (resmi XAI_API_KEY / xai-…). CLI başlatılırken ortam değişkeni olarak enjekte edilir; resmi OAuth oturumunu üzerine yazmaz.",
+      "apiKeyDesc": "xAI API anahtarını yapıştırın (resmi XAI_API_KEY / xai-…). CLI başlatılırken hesaba özel GROK_HOME üzerinden enjekte edilir ve resmi OAuth oturumunun üzerine yazmaz.",
       "apiKeyPlaceholder": "xai-… yapıştırın",
-      "apiKeyAction": "API Key ekle"
+      "apiKeyAction": "API Key ekle",
+      "apiMode": "API türü",
+      "apiModeOfficial": "Resmi xAI",
+      "apiModeCustom": "Üçüncü taraf",
+      "customApiDesc": "OpenAI uyumlu Base URL, model kimliği ve API anahtarı yapılandırın. Başlangıçta hesaba özel config.toml yazılır ve anahtar yalnızca bu CLI işlemine enjekte edilir.",
+      "customApiKeyPlaceholder": "Üçüncü taraf API anahtarını yapıştırın",
+      "apiBaseUrl": "Temel URL",
+      "apiBaseUrlPlaceholder": "Örnek: https://api.example.com/v1",
+      "apiModel": "Model kimliği",
+      "apiModelPlaceholder": "Örneğin grok-4.1-fast",
+      "apiFieldRequired": "{{field}} girin",
+      "apiBaseUrlInvalid": "Kimlik bilgileri, sorgu parametreleri veya parça içermeyen tam bir http:// ya da https:// URL girin"
     },
     "instances": {
       "unsupported": "Grok CLI çoklu örnekleri yalnızca macOS, Windows ve Linux'ta desteklenir.",
@@ -5573,7 +6188,13 @@
       "saveFailed": "Hesap notu kaydedilemedi: {{error}}",
       "emptyTitle": "Hesap notu ekle",
       "short": "Not",
-      "addShort": "Not"
+      "addShort": "Not",
+      "fingerprintModeLabel": "Cihaz parmak izi modu",
+      "fingerprintModeHint": "Yalnızca OAuth; varsayılan Oturum. Kurulum/oturumu hesaba göre ayırır ve çalışma alanını yeniden yazar; yerel hesaplar bağlanmasın.",
+      "fingerprintModeSession": "Oturum (önerilir)",
+      "fingerprintModeDevice": "Cihaz",
+      "fingerprintModeFull": "Tam",
+      "fingerprintModeOff": "Kapalı"
     },
     "account": {
       "signedInWith": "{{provider}} ile giriş",

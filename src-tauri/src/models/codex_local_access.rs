@@ -120,6 +120,8 @@ pub struct CodexLocalAccessCustomRoutingRule {
     pub weight: u32,
     #[serde(default)]
     pub is_backup: bool,
+    #[serde(default)]
+    pub is_preferred: bool,
 }
 
 fn default_custom_routing_weight() -> u32 {
@@ -418,6 +420,10 @@ pub struct CodexLocalAccessApiKey {
     pub allowed_models: Vec<String>,
     #[serde(default)]
     pub excluded_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_limit: Option<u64>,
+    #[serde(default)]
+    pub token_used: u64,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -599,6 +605,28 @@ pub struct CodexLocalAccessStatsWindow {
     pub api_keys: Vec<CodexLocalAccessApiKeyStats>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexLocalAccessAccountWindowQuery {
+    pub account_id: String,
+    pub window_key: String,
+    pub start_at: i64,
+    pub end_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexLocalAccessAccountWindowStats {
+    pub account_id: String,
+    pub window_key: String,
+    pub request_count: u64,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub estimated_cost_usd: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexLocalAccessUsageEvent {
@@ -625,6 +653,9 @@ pub struct CodexLocalAccessUsageEvent {
     pub request_kind: CodexLocalAccessRequestKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
+    /// Request reasoning effort (e.g. low/medium/high/xhigh), when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub success: bool,
     #[serde(default)]
@@ -645,6 +676,8 @@ pub struct CodexLocalAccessUsageEvent {
     pub cached_tokens: u64,
     #[serde(default)]
     pub reasoning_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_breakdown: Option<CodexTokenBreakdown>,
     #[serde(default)]
     pub estimated_cost_usd: f64,
     #[serde(default = "default_model_pricing_version")]
@@ -655,6 +688,47 @@ pub struct CodexLocalAccessUsageEvent {
     pub output_usd_per_million: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_input_usd_per_million: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub struct CodexTokenInputBreakdown {
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub uncached_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub struct CodexTokenOutputBreakdown {
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub non_reasoning_tokens: u64,
+    #[serde(default)]
+    pub reasoning_tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub struct CodexTokenBreakdown {
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub quality: String,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub input: CodexTokenInputBreakdown,
+    #[serde(default)]
+    pub output: CodexTokenOutputBreakdown,
+    #[serde(default)]
+    pub unclassified_tokens: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

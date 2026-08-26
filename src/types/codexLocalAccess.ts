@@ -25,6 +25,7 @@ export interface CodexLocalAccessCustomRoutingRule {
   priority: number;
   weight: number;
   isBackup: boolean;
+  isPreferred: boolean;
 }
 
 export interface CodexLocalAccessOAuthQuotaReserve {
@@ -71,6 +72,8 @@ export interface CodexLocalAccessApiKey {
   modelPrefix?: string | null;
   allowedModels: string[];
   excludedModels: string[];
+  tokenLimit?: number | null;
+  tokenUsed: number;
   enabled: boolean;
   createdAt: number;
   updatedAt: number;
@@ -78,10 +81,6 @@ export interface CodexLocalAccessApiKey {
 }
 
 export interface CodexLocalAccessTimeouts {
-  legacyRequestReadTimeoutMs: number;
-  legacyUpstreamConnectTimeoutMs: number;
-  legacyStreamIdleTimeoutMs: number;
-  legacyStreamTotalTimeoutMs: number;
   sidecarStreamOpenTimeoutMs: number;
   sidecarStreamIdleTimeoutMs: number;
   sidecarImageStreamOpenTimeoutMs: number;
@@ -197,6 +196,46 @@ export interface CodexLocalAccessStatsWindow {
   apiKeys: CodexLocalAccessApiKeyStats[];
 }
 
+export interface CodexLocalAccessAccountWindowQuery {
+  accountId: string;
+  windowKey: string;
+  startAt: number;
+  endAt: number;
+}
+
+export interface CodexLocalAccessAccountWindowStats {
+  accountId: string;
+  windowKey: string;
+  requestCount: number;
+  inputTokens: number;
+  cachedTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+}
+
+export interface CodexTokenInputBreakdown {
+  total_tokens: number;
+  uncached_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+}
+
+export interface CodexTokenOutputBreakdown {
+  total_tokens: number;
+  non_reasoning_tokens: number;
+  reasoning_tokens: number;
+}
+
+export interface CodexTokenBreakdown {
+  schema_version: number;
+  quality: string;
+  total_tokens: number;
+  input: CodexTokenInputBreakdown;
+  output: CodexTokenOutputBreakdown;
+  unclassified_tokens: number;
+}
+
 export interface CodexLocalAccessUsageEvent {
   timestamp: number;
   requestId: string;
@@ -210,6 +249,8 @@ export interface CodexLocalAccessUsageEvent {
   gatewayMode?: CodexLocalAccessGatewayMode | null;
   requestKind: CodexLocalAccessRequestKind;
   serviceTier?: string | null;
+  /** Request reasoning effort (e.g. low/medium/high/xhigh), when present. */
+  reasoningEffort?: string | null;
   success: boolean;
   httpStatus?: number | null;
   errorCategory: string;
@@ -220,6 +261,7 @@ export interface CodexLocalAccessUsageEvent {
   totalTokens: number;
   cachedTokens: number;
   reasoningTokens: number;
+  tokenBreakdown?: CodexTokenBreakdown | null;
   estimatedCostUsd: number;
   modelPricingVersion: number;
   inputUsdPerMillion: number;
@@ -338,8 +380,10 @@ export interface CodexLocalAccessAppendAccountSkipped {
   reason:
     | "not_found"
     | "chat_completions_api_key"
+    | "deepseek_unsupported"
     | "free_restricted"
-    | "pending_oauth";
+    | "pending_oauth"
+    | "web_session_quota_only";
 }
 
 export interface CodexLocalAccessAppendAccountsResult {

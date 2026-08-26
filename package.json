@@ -1,7 +1,7 @@
 {
   "name": "cockpit-tools",
   "private": true,
-  "version": "1.3.14",
+  "version": "1.3.32",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -15,10 +15,10 @@
     "tauri:dev": "node scripts/tauri-dev.cjs",
     "pretauri": "npm run typecheck",
     "tauri": "node scripts/tauri.cjs",
+    "sync-version": "node scripts/sync-version.js",
     "lite:web": "vite build --config vite.lite.config.ts",
     "lite:check": "node scripts/check-lite-translations.cjs",
-    "lite:build": "node scripts/build-lite.cjs",
-    "sync-version": "node scripts/sync-version.js"
+    "lite:build": "node scripts/build-lite.cjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
@@ -36,6 +36,7 @@
     "lucide-react": "^0.562.0",
     "otpauth": "^9.5.0",
     "otplib": "^13.4.0",
+    "protobufjs": "^8.7.1",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-i18next": "^16.5.3",

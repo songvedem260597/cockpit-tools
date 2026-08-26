@@ -107,6 +107,12 @@ pub struct UserConfig {
     /// 是否启用 Codex 客户端中的 API 服务额度显示注入
     #[serde(default = "default_codex_app_ui_injection_enabled")]
     pub codex_app_ui_injection_enabled: bool,
+    /// 是否通过 CDP 阻止受管 Codex 实例因外壳 OAuth 状态切换到登录页
+    #[serde(default)]
+    pub codex_login_page_guard_enabled: bool,
+    /// 是否全局允许 Codex app-server 第三方客户端（账户级开关仍可单独放行）
+    #[serde(default = "default_codex_cli_only_allow_app_server_clients")]
+    pub codex_cli_only_allow_app_server_clients: bool,
     /// Codex WSL 配置目录 (Windows Only)
     #[serde(default = "default_codex_wsl_config_dir")]
     pub codex_wsl_config_dir: String,
@@ -131,6 +137,12 @@ pub struct UserConfig {
     /// 默认实例切号时是否同步写入官方 ~/.grok/auth.json
     #[serde(default)]
     pub grok_sync_official_auth_on_switch: bool,
+    /// 切换 Grok 时是否自动重启 OpenCode
+    #[serde(default = "default_grok_opencode_sync_on_switch")]
+    pub grok_opencode_sync_on_switch: bool,
+    /// 切换 Grok 时是否覆盖 OpenCode 登录信息
+    #[serde(default = "default_grok_opencode_auth_overwrite_on_switch")]
+    pub grok_opencode_auth_overwrite_on_switch: bool,
     /// Claude 自动刷新间隔（分钟），-1 表示禁用
     #[serde(default = "default_claude_auto_refresh")]
     pub claude_auto_refresh_minutes: i32,
@@ -170,6 +182,15 @@ pub struct UserConfig {
     /// 菜单栏图标样式（macOS）
     #[serde(default = "default_tray_icon_style")]
     pub tray_icon_style: TrayIconStyle,
+    /// 是否在 macOS 菜单栏图标旁显示当前账号剩余额度
+    #[serde(default = "default_menu_bar_quota_enabled")]
+    pub menu_bar_quota_enabled: bool,
+    /// 是否在 macOS 菜单栏额度前显示账号标识前 4 位
+    #[serde(default = "default_menu_bar_show_account_prefix")]
+    pub menu_bar_show_account_prefix: bool,
+    /// macOS 菜单栏额度监控平台
+    #[serde(default = "default_menu_bar_quota_platform")]
+    pub menu_bar_quota_platform: String,
     /// 是否在启动后自动显示悬浮卡片
     #[serde(default = "default_floating_card_show_on_startup")]
     pub floating_card_show_on_startup: bool,
@@ -227,6 +248,9 @@ pub struct UserConfig {
     /// 最近一次自动备份时间（ISO 8601）
     #[serde(default)]
     pub auto_backup_last_backup_at: Option<String>,
+    /// Cockpit 生成的本地备份根目录；为空时使用数据目录下的 backups
+    #[serde(default)]
+    pub backup_directory: String,
     /// WebDAV 备份同步是否启用
     #[serde(default = "default_webdav_sync_enabled")]
     pub webdav_sync_enabled: bool,
@@ -307,6 +331,9 @@ pub struct UserConfig {
     /// CodeBuddy CN 启动路径（为空则使用默认路径）
     #[serde(default = "default_codebuddy_cn_app_path")]
     pub codebuddy_cn_app_path: String,
+    /// 切换 CodeBuddy CN 账号时是否在本机账号间合并本地会话
+    #[serde(default = "default_codebuddy_cn_share_sessions_on_switch")]
+    pub codebuddy_cn_share_sessions_on_switch: bool,
     /// Qoder 启动路径（为空则使用默认路径）
     #[serde(default = "default_qoder_app_path")]
     pub qoder_app_path: String,
@@ -322,6 +349,15 @@ pub struct UserConfig {
     pub trae_cn_app_path: String,
     #[serde(default = "default_trae_app_path")]
     pub trae_solo_cn_app_path: String,
+    /// 切换 Trae 系列账号时是否共享本地 workspace 会话状态
+    #[serde(default)]
+    pub trae_share_sessions_on_switch: bool,
+    #[serde(default)]
+    pub trae_solo_share_sessions_on_switch: bool,
+    #[serde(default)]
+    pub trae_cn_share_sessions_on_switch: bool,
+    #[serde(default)]
+    pub trae_solo_cn_share_sessions_on_switch: bool,
     /// Trae Windows 应用扫描范围（每行一个目录）
     #[serde(default = "default_trae_app_scan_roots")]
     pub trae_app_scan_roots: String,
@@ -370,6 +406,9 @@ pub struct UserConfig {
     /// 是否在 Codex 总览中显示 API 服务入口
     #[serde(default = "default_codex_local_access_entry_visible")]
     pub codex_local_access_entry_visible: bool,
+    /// 是否隐藏 Codex 总览中的中转站 / New API 类额度面板
+    #[serde(default = "default_codex_hide_relay_quota")]
+    pub codex_hide_relay_quota: bool,
     /// 是否显示顶部推广位
     #[serde(default = "default_top_right_ad_visible")]
     pub top_right_ad_visible: bool,
@@ -475,6 +514,9 @@ pub struct UserConfig {
     /// Claude 配额预警阈值（百分比）
     #[serde(default = "default_claude_quota_alert_threshold")]
     pub claude_quota_alert_threshold: i32,
+    /// Claude 额度 UI 是否显示「剩余%」（默认 false，保持历史「已用%」）
+    #[serde(default = "default_claude_quota_display_remaining")]
+    pub claude_quota_display_remaining: bool,
     /// 是否启用 CodeBuddy 配额预警通知
     #[serde(default = "default_codebuddy_quota_alert_enabled")]
     pub codebuddy_quota_alert_enabled: bool,
@@ -674,6 +716,10 @@ fn default_codex_sync_wsl() -> bool {
 fn default_codex_app_ui_injection_enabled() -> bool {
     true
 }
+
+fn default_codex_cli_only_allow_app_server_clients() -> bool {
+    false
+}
 fn default_codex_wsl_config_dir() -> String {
     String::new()
 }
@@ -727,6 +773,15 @@ fn default_hide_dock_icon() -> bool {
 }
 fn default_tray_icon_style() -> TrayIconStyle {
     TrayIconStyle::Template
+}
+fn default_menu_bar_quota_enabled() -> bool {
+    false
+}
+fn default_menu_bar_show_account_prefix() -> bool {
+    true
+}
+fn default_menu_bar_quota_platform() -> String {
+    "codex".to_string()
 }
 fn default_floating_card_show_on_startup() -> bool {
     false
@@ -904,6 +959,9 @@ fn default_codebuddy_share_sessions_on_switch() -> bool {
 fn default_codebuddy_cn_app_path() -> String {
     String::new()
 }
+fn default_codebuddy_cn_share_sessions_on_switch() -> bool {
+    false
+}
 fn default_qoder_app_path() -> String {
     String::new()
 }
@@ -920,7 +978,7 @@ fn default_workbuddy_app_path() -> String {
     String::new()
 }
 fn default_workbuddy_share_sessions_on_switch() -> bool {
-    false
+    true
 }
 fn default_opencode_sync_on_switch() -> bool {
     false
@@ -932,6 +990,12 @@ fn default_ghcp_opencode_sync_on_switch() -> bool {
     false
 }
 fn default_ghcp_opencode_auth_overwrite_on_switch() -> bool {
+    false
+}
+fn default_grok_opencode_sync_on_switch() -> bool {
+    false
+}
+fn default_grok_opencode_auth_overwrite_on_switch() -> bool {
     false
 }
 fn default_ghcp_launch_on_switch() -> bool {
@@ -954,6 +1018,9 @@ fn default_codex_restart_specified_app_on_switch() -> bool {
 }
 fn default_codex_local_access_entry_visible() -> bool {
     true
+}
+fn default_codex_hide_relay_quota() -> bool {
+    false
 }
 fn default_top_right_ad_visible() -> bool {
     true
@@ -1054,6 +1121,9 @@ fn default_grok_quota_alert_enabled() -> bool {
 fn default_grok_quota_alert_threshold() -> i32 {
     20
 }
+fn default_claude_quota_display_remaining() -> bool {
+    false
+}
 fn default_claude_quota_alert_enabled() -> bool {
     false
 }
@@ -1116,6 +1186,9 @@ impl Default for UserConfig {
             codex_auto_refresh_minutes: default_codex_auto_refresh(),
             codex_sync_wsl: default_codex_sync_wsl(),
             codex_app_ui_injection_enabled: default_codex_app_ui_injection_enabled(),
+            codex_login_page_guard_enabled: false,
+            codex_cli_only_allow_app_server_clients:
+                default_codex_cli_only_allow_app_server_clients(),
             codex_wsl_config_dir: default_codex_wsl_config_dir(),
             zed_auto_refresh_minutes: default_zed_auto_refresh(),
             ghcp_auto_refresh_minutes: default_ghcp_auto_refresh(),
@@ -1124,6 +1197,9 @@ impl Default for UserConfig {
             cursor_auto_refresh_minutes: default_cursor_auto_refresh(),
             grok_auto_refresh_minutes: default_grok_auto_refresh(),
             grok_sync_official_auth_on_switch: false,
+            grok_opencode_sync_on_switch: default_grok_opencode_sync_on_switch(),
+            grok_opencode_auth_overwrite_on_switch: default_grok_opencode_auth_overwrite_on_switch(
+            ),
             claude_auto_refresh_minutes: default_claude_auto_refresh(),
             codebuddy_auto_refresh_minutes: default_codebuddy_auto_refresh(),
             codebuddy_cn_auto_refresh_minutes: default_codebuddy_cn_auto_refresh(),
@@ -1138,6 +1214,9 @@ impl Default for UserConfig {
             minimize_behavior: default_minimize_behavior(),
             hide_dock_icon: default_hide_dock_icon(),
             tray_icon_style: default_tray_icon_style(),
+            menu_bar_quota_enabled: default_menu_bar_quota_enabled(),
+            menu_bar_show_account_prefix: default_menu_bar_show_account_prefix(),
+            menu_bar_quota_platform: default_menu_bar_quota_platform(),
             floating_card_show_on_startup: default_floating_card_show_on_startup(),
             startup_minimized: default_startup_minimized(),
             remember_main_window_state: default_remember_main_window_state(),
@@ -1158,6 +1237,7 @@ impl Default for UserConfig {
             auto_backup_retention_days: default_auto_backup_retention_days(),
             auto_backup_retention_days_migrated: default_auto_backup_retention_days_migrated(),
             auto_backup_last_backup_at: None,
+            backup_directory: String::new(),
             webdav_sync_enabled: default_webdav_sync_enabled(),
             webdav_sync_url: default_webdav_sync_url(),
             webdav_sync_username: default_webdav_sync_username(),
@@ -1185,12 +1265,17 @@ impl Default for UserConfig {
             codebuddy_app_path: default_codebuddy_app_path(),
             codebuddy_share_sessions_on_switch: default_codebuddy_share_sessions_on_switch(),
             codebuddy_cn_app_path: default_codebuddy_cn_app_path(),
+            codebuddy_cn_share_sessions_on_switch: default_codebuddy_cn_share_sessions_on_switch(),
             qoder_app_path: default_qoder_app_path(),
             zcode_app_path: default_zcode_app_path(),
             trae_app_path: default_trae_app_path(),
             trae_solo_app_path: default_trae_app_path(),
             trae_cn_app_path: default_trae_app_path(),
             trae_solo_cn_app_path: default_trae_app_path(),
+            trae_share_sessions_on_switch: false,
+            trae_solo_share_sessions_on_switch: false,
+            trae_cn_share_sessions_on_switch: false,
+            trae_solo_cn_share_sessions_on_switch: false,
             trae_app_scan_roots: default_trae_app_scan_roots(),
             trae_solo_app_scan_roots: default_trae_app_scan_roots(),
             trae_cn_app_scan_roots: default_trae_app_scan_roots(),
@@ -1209,6 +1294,7 @@ impl Default for UserConfig {
             antigravity_launch_on_switch: default_antigravity_launch_on_switch(),
             codex_restart_specified_app_on_switch: default_codex_restart_specified_app_on_switch(),
             codex_local_access_entry_visible: default_codex_local_access_entry_visible(),
+            codex_hide_relay_quota: default_codex_hide_relay_quota(),
             top_right_ad_visible: default_top_right_ad_visible(),
             antigravity_dual_switch_no_restart_enabled:
                 default_antigravity_dual_switch_no_restart_enabled(),
@@ -1245,6 +1331,7 @@ impl Default for UserConfig {
             grok_quota_alert_enabled: default_grok_quota_alert_enabled(),
             grok_quota_alert_threshold: default_grok_quota_alert_threshold(),
             claude_quota_alert_enabled: default_claude_quota_alert_enabled(),
+            claude_quota_display_remaining: default_claude_quota_display_remaining(),
             claude_quota_alert_threshold: default_claude_quota_alert_threshold(),
             codebuddy_quota_alert_enabled: default_codebuddy_quota_alert_enabled(),
             codebuddy_quota_alert_threshold: default_codebuddy_quota_alert_threshold(),
@@ -1600,6 +1687,27 @@ pub fn load_user_config() -> Result<UserConfig, String> {
             );
         }
 
+        if !obj.contains_key("menu_bar_quota_enabled") {
+            obj.insert(
+                "menu_bar_quota_enabled".to_string(),
+                json!(default_menu_bar_quota_enabled()),
+            );
+        }
+
+        if !obj.contains_key("menu_bar_show_account_prefix") {
+            obj.insert(
+                "menu_bar_show_account_prefix".to_string(),
+                json!(default_menu_bar_show_account_prefix()),
+            );
+        }
+
+        if !obj.contains_key("menu_bar_quota_platform") {
+            obj.insert(
+                "menu_bar_quota_platform".to_string(),
+                json!(default_menu_bar_quota_platform()),
+            );
+        }
+
         if !obj.contains_key("floating_card_show_on_startup") {
             obj.insert(
                 "floating_card_show_on_startup".to_string(),
@@ -1674,6 +1782,13 @@ pub fn load_user_config() -> Result<UserConfig, String> {
             obj.insert(
                 "codex_local_access_entry_visible".to_string(),
                 json!(default_codex_local_access_entry_visible()),
+            );
+        }
+
+        if !obj.contains_key("codex_hide_relay_quota") {
+            obj.insert(
+                "codex_hide_relay_quota".to_string(),
+                json!(default_codex_hide_relay_quota()),
             );
         }
 
@@ -2037,6 +2152,12 @@ pub fn load_user_config() -> Result<UserConfig, String> {
             obj.insert(
                 "claude_quota_alert_threshold".to_string(),
                 json!(legacy_threshold),
+            );
+        }
+        if !obj.contains_key("claude_quota_display_remaining") {
+            obj.insert(
+                "claude_quota_display_remaining".to_string(),
+                json!(default_claude_quota_display_remaining()),
             );
         }
         if !obj.contains_key("codebuddy_quota_alert_enabled") {
@@ -2460,6 +2581,18 @@ mod tests {
     }
 
     #[test]
+    fn grok_opencode_sync_defaults_to_disabled() {
+        let default_cfg = UserConfig::default();
+        assert!(!default_cfg.grok_opencode_sync_on_switch);
+        assert!(!default_cfg.grok_opencode_auth_overwrite_on_switch);
+
+        let migrated_cfg: UserConfig =
+            serde_json::from_value(serde_json::json!({})).expect("旧配置反序列化应成功");
+        assert!(!migrated_cfg.grok_opencode_sync_on_switch);
+        assert!(!migrated_cfg.grok_opencode_auth_overwrite_on_switch);
+    }
+
+    #[test]
     fn codex_api_service_quota_display_defaults_to_enabled() {
         let default_cfg = UserConfig::default();
         assert!(default_cfg.codex_app_ui_injection_enabled);
@@ -2473,6 +2606,22 @@ mod tests {
         }))
         .expect("显式关闭配置反序列化应成功");
         assert!(!disabled_cfg.codex_app_ui_injection_enabled);
+    }
+
+    #[test]
+    fn codex_login_page_guard_defaults_to_disabled() {
+        let default_cfg = UserConfig::default();
+        assert!(!default_cfg.codex_login_page_guard_enabled);
+
+        let upgraded_cfg: UserConfig =
+            serde_json::from_value(serde_json::json!({})).expect("旧配置反序列化应成功");
+        assert!(!upgraded_cfg.codex_login_page_guard_enabled);
+
+        let enabled_cfg: UserConfig = serde_json::from_value(serde_json::json!({
+            "codex_login_page_guard_enabled": true
+        }))
+        .expect("显式启用配置反序列化应成功");
+        assert!(enabled_cfg.codex_login_page_guard_enabled);
     }
 
     #[test]

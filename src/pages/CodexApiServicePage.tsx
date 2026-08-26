@@ -16,6 +16,7 @@ import {
   Eye,
   EyeOff,
   FolderPlus,
+  Gauge,
   Image,
   KeyRound,
   Pin,
@@ -46,6 +47,7 @@ import {
   usePlatformLayoutStore,
 } from "../stores/usePlatformLayoutStore";
 import { getPlatformLabel } from "../utils/platformMeta";
+import { presentWindowsOperationError } from "../utils/windowsOperationDialog";
 import { useCodexAccountStore } from "../stores/useCodexAccountStore";
 import {
   isCodexApiKeyScopeAccountActive,
@@ -59,7 +61,10 @@ import {
   getCodexAccountGroups,
   type CodexAccountGroup,
 } from "../services/codexAccountGroupService";
-import type { CodexAccount } from "../types/codex";
+import type { CodexAccount, CodexApiModelMapping } from "../types/codex";
+import { isCodexApiKeyAccount } from "../types/codex";
+import { updateCodexAccountApiModelMappings } from "../services/codexService";
+import { parseContextWindowDrafts } from "../utils/codexModelContextWindows";
 import {
   CODEX_API_SERVICE_BIND_ID,
   type InstanceProfile,
@@ -73,7 +78,6 @@ import type {
   CodexLocalAccessClientBaseUrlHost,
   CodexLocalAccessCollection,
   CodexLocalAccessCustomRoutingRule,
-  CodexLocalAccessGatewayMode,
   CodexLocalAccessModelAlias,
   CodexLocalAccessModelPricing,
   CodexLocalAccessRequestKind,
@@ -122,11 +126,12 @@ type CopyField =
   | `apiKey:${string}`;
 type RequestLogKindFilter = "all" | CodexLocalAccessRequestKind;
 type RequestLogStatusFilter = "all" | "success" | "failed";
-type RequestLogGatewayModeFilter = "all" | CodexLocalAccessGatewayMode;
+type RequestLogGatewayModeFilter = "all" | "legacy" | "sidecar";
 type BuiltinTimeoutPresetId = "long_wait" | "short_wait";
 type TimeoutPresetId = BuiltinTimeoutPresetId | string;
 
 interface ApiKeyPolicyDraft {
+  tokenLimit: string;
   modelPrefix: string;
   allowedModels: string;
   excludedModels: string;
@@ -421,6 +426,31 @@ function serializeModelRules(values: string[] | null | undefined): string {
   return (values ?? []).join("\n");
 }
 
+function parseTokenLimitDraft(value: string): number {
+  const normalized = value.trim().toLowerCase().replace(/[,_\s]/g, "");
+  if (!normalized) return 0;
+  const match = normalized.match(/^(\d+(?:\.\d+)?)([kmb])?$/);
+  if (!match) return Number.NaN;
+  const amount = Number(match[1]);
+  const multiplier =
+    match[2] === "k"
+      ? 1_000
+      : match[2] === "m"
+        ? 1_000_000
+        : match[2] === "b"
+          ? 1_000_000_000
+          : 1;
+  const tokens = amount * multiplier;
+  if (
+    !Number.isSafeInteger(tokens) ||
+    tokens < 0 ||
+    (tokens > 0 && tokens < 1)
+  ) {
+    return Number.NaN;
+  }
+  return tokens;
+}
+
 function apiKeyInheritsAccountPool(apiKey: CodexLocalAccessApiKey): boolean {
   return (
     apiKey.inheritAccountPool ?? ((apiKey.accountIds?.length ?? 0) === 0)
@@ -445,6 +475,7 @@ function apiKeyPolicyDraftFromValue(
   apiKey: CodexLocalAccessApiKey,
 ): ApiKeyPolicyDraft {
   return {
+    tokenLimit: apiKey.tokenLimit ? String(apiKey.tokenLimit) : "",
     modelPrefix: apiKey.modelPrefix ?? "",
     allowedModels: serializeModelRules(apiKey.allowedModels),
     excludedModels: serializeModelRules(apiKey.excludedModels),
@@ -466,6 +497,7 @@ function apiKeyPolicyDraftIsDirty(
 ): boolean {
   const persisted = apiKeyPolicyDraftFromValue(apiKey);
   return (
+    draft.tokenLimit !== persisted.tokenLimit ||
     draft.modelPrefix !== persisted.modelPrefix ||
     draft.allowedModels !== persisted.allowedModels ||
     draft.excludedModels !== persisted.excludedModels ||
@@ -503,6 +535,36 @@ function parseModelAliasText(value: string): CodexLocalAccessModelAlias[] {
     .filter((item): item is CodexLocalAccessModelAlias => Boolean(item));
 }
 
+const DEEPSEEK_OFFICIAL_API_MODEL_MAPPINGS: CodexApiModelMapping[] = [
+  { client_model: "gpt-5.6-sol", upstream_model: "deepseek-v4-flash" },
+  { client_model: "gpt-5.6-terra", upstream_model: "deepseek-v4-pro" },
+  { client_model: "deepseek-v4-flash", upstream_model: "deepseek-v4-flash" },
+  { client_model: "deepseek-v4-pro", upstream_model: "deepseek-v4-pro" },
+];
+
+type AccountModelMappingDraft = {
+  clientModel: string;
+  upstreamModel: string;
+  contextWindow: string;
+};
+
+function mappingDraftsFromAccount(account: CodexAccount): AccountModelMappingDraft[] {
+  const windows = account.api_model_context_windows ?? {};
+  const rows = (account.api_model_mappings ?? []).map((item) => ({
+    clientModel: item.client_model,
+    upstreamModel: item.upstream_model,
+    contextWindow:
+      windows[item.client_model] != null
+        ? String(windows[item.client_model])
+        : windows[item.upstream_model] != null
+          ? String(windows[item.upstream_model])
+          : "",
+  }));
+  return rows.length > 0
+    ? rows
+    : [{ clientModel: "", upstreamModel: "", contextWindow: "" }];
+}
+
 function serializeModelAliases(
   values: CodexLocalAccessModelAlias[] | null | undefined,
 ): string {
@@ -530,10 +592,6 @@ function parseIntegerDraft(
 
 function defaultCodexLocalAccessTimeouts(): CodexLocalAccessTimeouts {
   return {
-    legacyRequestReadTimeoutMs: 60000,
-    legacyUpstreamConnectTimeoutMs: 60000,
-    legacyStreamIdleTimeoutMs: 120000,
-    legacyStreamTotalTimeoutMs: 300000,
     sidecarStreamOpenTimeoutMs: 60000,
     sidecarStreamIdleTimeoutMs: 120000,
     sidecarImageStreamOpenTimeoutMs: 60000,
@@ -557,10 +615,6 @@ function defaultCodexLocalAccessTimeouts(): CodexLocalAccessTimeouts {
 function shortWaitCodexLocalAccessTimeouts(): CodexLocalAccessTimeouts {
   return {
     ...defaultCodexLocalAccessTimeouts(),
-    legacyRequestReadTimeoutMs: 15000,
-    legacyUpstreamConnectTimeoutMs: 20000,
-    legacyStreamIdleTimeoutMs: 60000,
-    legacyStreamTotalTimeoutMs: 180000,
     sidecarStreamOpenTimeoutMs: 10000,
     sidecarStreamIdleTimeoutMs: 60000,
     sidecarImageStreamOpenTimeoutMs: 10000,
@@ -590,18 +644,6 @@ function timeoutDraftsFromValue(
 ): Record<keyof CodexLocalAccessTimeouts, string> {
   const timeouts = normalizeTimeouts(value);
   return {
-    legacyRequestReadTimeoutMs: formatSeconds(
-      timeouts.legacyRequestReadTimeoutMs,
-    ),
-    legacyUpstreamConnectTimeoutMs: formatSeconds(
-      timeouts.legacyUpstreamConnectTimeoutMs,
-    ),
-    legacyStreamIdleTimeoutMs: formatSeconds(
-      timeouts.legacyStreamIdleTimeoutMs,
-    ),
-    legacyStreamTotalTimeoutMs: formatSeconds(
-      timeouts.legacyStreamTotalTimeoutMs,
-    ),
     sidecarStreamOpenTimeoutMs: formatSeconds(
       timeouts.sidecarStreamOpenTimeoutMs,
     ),
@@ -663,7 +705,7 @@ function requestKindLabel(
 }
 
 function gatewayModeLabel(
-  mode: CodexLocalAccessGatewayMode | null | undefined,
+  mode: RequestLogGatewayModeFilter | null | undefined,
   t: ReturnType<typeof useTranslation>["t"],
 ): string {
   if (mode === "legacy") {
@@ -688,7 +730,7 @@ function instanceDisplayName(
   t: ReturnType<typeof useTranslation>["t"],
 ): string {
   if (instance.isDefault) {
-    return t("instances.defaultName", "默认实例");
+    return t("instances.defaultName", "Default Instance");
   }
   const name = instance.name?.trim();
   return name || instance.id;
@@ -701,7 +743,7 @@ function resolveClientInstanceLabel(
 ): string {
   const id = clientInstanceId?.trim() ?? "";
   if (!id) {
-    return t("codex.apiService.logs.instanceUnknown", "实例 -");
+    return t("codex.apiService.logs.instanceUnknown", "Instance -");
   }
   const matched = instances.find((instance) => {
     const dirId = clientInstanceIdFromUserDataDir(instance.userDataDir || "");
@@ -749,6 +791,7 @@ export function CodexApiServicePage() {
   const [testChatInput, setTestChatInput] = useState("");
   const [testDialogError, setTestDialogError] = useState("");
   const [portKilling, setPortKilling] = useState(false);
+  const [sidecarRestarting, setSidecarRestarting] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [copiedField, setCopiedField] = useState<CopyField | null>(null);
@@ -776,6 +819,12 @@ export function CodexApiServicePage() {
     Set<string>
   >(() => new Set());
   const [accountModelRuleBulkText, setAccountModelRuleBulkText] = useState("");
+  const [accountModelMappingsOpen, setAccountModelMappingsOpen] =
+    useState(false);
+  const [accountModelMappingDrafts, setAccountModelMappingDrafts] = useState<
+    Record<string, AccountModelMappingDraft[]>
+  >({});
+  const [accountModelMappingError, setAccountModelMappingError] = useState("");
   const [pricingModalOpen, setPricingModalOpen] = useState(false);
   const [pricingDrafts, setPricingDrafts] = useState<ModelPricingDraft[]>([]);
   const [pricingError, setPricingError] = useState("");
@@ -789,6 +838,9 @@ export function CodexApiServicePage() {
   const [selectedTimeoutPresetId, setSelectedTimeoutPresetId] =
     useState<TimeoutPresetId>("long_wait");
   const [timeoutPresetNameDraft, setTimeoutPresetNameDraft] = useState("");
+  const [sessionAffinityDraft, setSessionAffinityDraft] = useState(true);
+  const [sessionAffinityTtlDraft, setSessionAffinityTtlDraft] =
+    useState("3600");
   const [responsesWebsocketsEnabledDraft, setResponsesWebsocketsEnabledDraft] =
     useState(false);
   const [maxRetryCredentialsDraft, setMaxRetryCredentialsDraft] = useState("0");
@@ -887,6 +939,10 @@ export function CodexApiServicePage() {
     () => memberAccounts.map((account) => account.id),
     [memberAccounts],
   );
+  const mappingMemberAccounts = useMemo(
+    () => memberAccounts.filter((account) => isCodexApiKeyAccount(account)),
+    [memberAccounts],
+  );
   const accountDisplayNames = useMemo(() => {
     const next = new Map<string, string>();
     localAccessAccounts.forEach((account) => {
@@ -920,7 +976,6 @@ export function CodexApiServicePage() {
   const accessScope = collection?.accessScope ?? "localhost";
   const clientBaseUrlHost = collection?.clientBaseUrlHost ?? "localhost";
   const routingStrategy = collection?.routingStrategy ?? "auto";
-  const gatewayMode = collection?.gatewayMode ?? "sidecar";
   const modelIds = state?.modelIds ?? [];
   const exampleModelId = modelIds[0] ?? "gpt-5.5";
   const exampleApiKey = collection?.apiKey || "<api-key>";
@@ -1117,8 +1172,8 @@ export function CodexApiServicePage() {
     pricingRepriceProgress?.phase === "running" ||
     pricingRepriceProgress?.phase === "superseded";
   const avgLatency =
-    totals && totals.requestCount > 0
-      ? totals.totalLatencyMs / totals.requestCount
+    totals && totals.successCount > 0
+      ? totals.totalLatencyMs / totals.successCount
       : 0;
   const successRate =
     totals && totals.requestCount > 0
@@ -1496,6 +1551,10 @@ export function CodexApiServicePage() {
     );
     setAccountModelRuleSelected(new Set());
     setAccountModelRuleBulkText("");
+    setSessionAffinityDraft(collection?.sessionAffinity ?? true);
+    setSessionAffinityTtlDraft(
+      formatSeconds(collection?.sessionAffinityTtlMs ?? 60 * 60 * 1000),
+    );
     setResponsesWebsocketsEnabledDraft(
       collection?.responsesWebsocketsEnabled ?? false,
     );
@@ -1516,6 +1575,8 @@ export function CodexApiServicePage() {
     collection?.modelAliases,
     collection?.excludedModels,
     collection?.accountModelRules,
+    collection?.sessionAffinity,
+    collection?.sessionAffinityTtlMs,
     collection?.responsesWebsocketsEnabled,
     collection?.maxRetryCredentials,
     collection?.maxRetryIntervalMs,
@@ -1559,6 +1620,19 @@ export function CodexApiServicePage() {
       await task();
       setNotice(successText);
     } catch (err) {
+      if (
+        presentWindowsOperationError({
+          error: err,
+          operation: "unknown",
+          summary: successText,
+          retry: async () => {
+            await task();
+            setNotice(successText);
+          },
+        })
+      ) {
+        return;
+      }
       setError(String(err).replace(/^Error:\s*/, ""));
     } finally {
       setBusy(false);
@@ -1699,6 +1773,22 @@ export function CodexApiServicePage() {
       );
     } catch (err) {
       if (!mountedRef.current) return;
+      if (
+        presentWindowsOperationError({
+          error: err,
+          operation: "start_sidecar",
+          summary: t("codex.localAccess.activateAction", "启动 API 服务"),
+          retry: async () => {
+            const next = await codexLocalAccessService.activateCodexLocalAccess();
+            if (!mountedRef.current) return;
+            setState(next);
+            await fetchCurrentAccount();
+            await refreshApiServiceCurrent();
+          },
+        })
+      ) {
+        return;
+      }
       setError(String(err).replace(/^Error:\s*/, ""));
     } finally {
       if (mountedRef.current) {
@@ -1867,9 +1957,68 @@ export function CodexApiServicePage() {
         t("codex.localAccess.killPortSuccessUnknown", "API 服务端口已清理"),
       );
     } catch (err) {
+      const retryKillPort = async () => {
+        const result = await codexLocalAccessService.killCodexLocalAccessPort();
+        setState(result.state);
+      };
+      if (
+        presentWindowsOperationError({
+          error: err,
+          operation: "stop_process",
+          summary: t("codex.localAccess.killPortTitle", "清理 API 服务端口"),
+          retry: retryKillPort,
+          manualContinue: retryKillPort,
+        })
+      ) {
+        return;
+      }
       setError(String(err).replace(/^Error:\s*/, ""));
     } finally {
       setPortKilling(false);
+    }
+  };
+
+  const handleRestartSidecar = async () => {
+    const confirmed = await confirmDialog(
+      t(
+        "codex.localAccess.restartConfirmMessage",
+        "将仅重启 API 服务 Sidecar，不修改账号、Token、API Key 或账号池配置。正在进行中的请求可能中断，确认继续吗？",
+      ),
+      {
+        title: t("codex.localAccess.restartTitle", "重启 API 服务"),
+        kind: "warning",
+        okLabel: t("codex.localAccess.restartAction", "重启 Sidecar"),
+        cancelLabel: t("common.cancel", "取消"),
+      },
+    );
+    if (!confirmed) return;
+    setSidecarRestarting(true);
+    setError("");
+    setNotice("");
+    try {
+      const next =
+        await codexLocalAccessService.restartCodexLocalAccessSidecar();
+      setState(next);
+      setNotice(
+        t("codex.localAccess.restartSuccess", "API 服务 Sidecar 已重启"),
+      );
+    } catch (err) {
+      if (
+        presentWindowsOperationError({
+          error: err,
+          operation: "start_sidecar",
+          summary: t("codex.localAccess.restartTitle", "重启 API 服务"),
+          retry: async () => {
+            const next = await codexLocalAccessService.restartCodexLocalAccessSidecar();
+            setState(next);
+          },
+        })
+      ) {
+        return;
+      }
+      setError(String(err).replace(/^Error:\s*/, ""));
+    } finally {
+      setSidecarRestarting(false);
     }
   };
 
@@ -1916,26 +2065,11 @@ export function CodexApiServicePage() {
     );
   };
 
-  const handleUpdateGatewayMode = async (
-    value: CodexLocalAccessGatewayMode,
-  ) => {
-    if (!collection || value === gatewayMode) return;
-    await runAction(
-      async () => {
-        const next =
-          await codexLocalAccessService.updateCodexLocalAccessGatewayMode(
-            value,
-          );
-        setState(next);
-      },
-      t("codex.localAccess.gatewayModeSaveSuccess", "API 服务网关模式已更新"),
-    );
-  };
-
   const saveMembers = async (
     accountIds: string[],
     restrictFreeAccounts: boolean,
     backupAccountIds?: string[],
+    preferredAccountIds?: string[],
   ) => {
     const filteredAccountIds =
       accountIds.length === 0
@@ -1959,11 +2093,15 @@ export function CodexApiServicePage() {
     const nextBackupAccountIds = (backupAccountIds ?? []).filter((id) =>
       filteredAccountIdSet.has(id),
     );
+    const nextPreferredAccountIds = (preferredAccountIds ?? []).filter((id) =>
+      filteredAccountIdSet.has(id),
+    );
 
     const next = await codexLocalAccessService.saveCodexLocalAccessAccounts(
       filteredAccountIds,
       restrictFreeAccounts,
       nextBackupAccountIds,
+      nextPreferredAccountIds,
     );
     setState(next);
     void fetchAccounts().catch((error) => {
@@ -1978,9 +2116,16 @@ export function CodexApiServicePage() {
     accountIds: string[],
     restrictFreeAccounts: boolean,
     backupAccountIds?: string[],
+    preferredAccountIds?: string[],
   ) => {
     await runAction(
-      () => saveMembers(accountIds, restrictFreeAccounts, backupAccountIds),
+      () =>
+        saveMembers(
+          accountIds,
+          restrictFreeAccounts,
+          backupAccountIds,
+          preferredAccountIds,
+        ),
       t("codex.localAccess.saveSuccess", "API 服务集合已更新"),
     );
   };
@@ -1989,12 +2134,18 @@ export function CodexApiServicePage() {
     accountIds: string[],
     restrictFreeAccounts: boolean,
     backupAccountIds?: string[],
+    preferredAccountIds?: string[],
   ) => {
     setBusy(true);
     setError("");
     setNotice("");
     try {
-      await saveMembers(accountIds, restrictFreeAccounts, backupAccountIds);
+      await saveMembers(
+        accountIds,
+        restrictFreeAccounts,
+        backupAccountIds,
+        preferredAccountIds,
+      );
       setNotice(t("codex.localAccess.saveSuccess", "API 服务集合已更新"));
     } catch (err) {
       const message = String(err).replace(/^Error:\s*/, "");
@@ -2040,10 +2191,14 @@ export function CodexApiServicePage() {
     const backupAccountIds = (collection.customRoutingRules ?? [])
       .filter((rule) => rule.isBackup && remainingSet.has(rule.accountId))
       .map((rule) => rule.accountId);
+    const preferredAccountIds = (collection.customRoutingRules ?? [])
+      .filter((rule) => rule.isPreferred && remainingSet.has(rule.accountId))
+      .map((rule) => rule.accountId);
     await handleSaveMembers(
       remainingIds,
       collection.restrictFreeAccounts,
       backupAccountIds,
+      preferredAccountIds,
     );
   };
 
@@ -2088,6 +2243,16 @@ export function CodexApiServicePage() {
     if (!draft) return;
     const apiKey = collection?.apiKeys.find((item) => item.id === apiKeyId);
     if (!apiKey) return;
+    const tokenLimit = parseTokenLimitDraft(draft.tokenLimit);
+    if (!Number.isFinite(tokenLimit)) {
+      setError(
+        t(
+          "codex.apiService.keys.tokenLimitInvalid",
+          "Enter a valid token limit, for example 10m or 10000000",
+        ),
+      );
+      return;
+    }
     const accountIds = reconcileCodexApiKeyScopeAccountIds({
       accounts: localAccessAccounts,
       restrictFreeAccounts: collection?.restrictFreeAccounts ?? true,
@@ -2120,6 +2285,7 @@ export function CodexApiServicePage() {
         const next = await codexLocalAccessService.updateCodexLocalAccessApiKey(
           apiKeyId,
           {
+            tokenLimit,
             modelPrefix: draft.modelPrefix.trim(),
             allowedModels: parseModelRuleText(draft.allowedModels),
             excludedModels: parseModelRuleText(draft.excludedModels),
@@ -2308,6 +2474,158 @@ export function CodexApiServicePage() {
       });
       return next;
     });
+  };
+
+  const resetAccountModelMappingDrafts = () => {
+    const next: Record<string, AccountModelMappingDraft[]> = {};
+    mappingMemberAccounts.forEach((account) => {
+      next[account.id] = mappingDraftsFromAccount(account);
+    });
+    setAccountModelMappingDrafts(next);
+    setAccountModelMappingError("");
+  };
+
+  const handleOpenAccountModelMappings = () => {
+    resetAccountModelMappingDrafts();
+    setAccountModelMappingsOpen(true);
+  };
+
+  const handleCloseAccountModelMappings = () => {
+    setAccountModelMappingsOpen(false);
+    setAccountModelMappingError("");
+  };
+
+  const updateAccountModelMappingDraft = (
+    accountId: string,
+    index: number,
+    field: keyof AccountModelMappingDraft,
+    value: string,
+  ) => {
+    setAccountModelMappingDrafts((current) => {
+      const rows = [...(current[accountId] ?? [{ clientModel: "", upstreamModel: "", contextWindow: "" }])];
+      rows[index] = { ...rows[index], [field]: value };
+      return { ...current, [accountId]: rows };
+    });
+    setAccountModelMappingError("");
+  };
+
+  const addAccountModelMappingRow = (accountId: string) => {
+    setAccountModelMappingDrafts((current) => ({
+      ...current,
+      [accountId]: [
+        ...(current[accountId] ?? []),
+        { clientModel: "", upstreamModel: "", contextWindow: "" },
+      ],
+    }));
+    setAccountModelMappingError("");
+  };
+
+  const removeAccountModelMappingRow = (accountId: string, index: number) => {
+    setAccountModelMappingDrafts((current) => {
+      const rows = (current[accountId] ?? []).filter((_, rowIndex) => rowIndex !== index);
+      return {
+        ...current,
+        [accountId]: rows.length > 0 ? rows : [{ clientModel: "", upstreamModel: "", contextWindow: "" }],
+      };
+    });
+    setAccountModelMappingError("");
+  };
+
+  const fillDeepSeekAccountModelMappings = (accountId: string) => {
+    setAccountModelMappingDrafts((current) => ({
+      ...current,
+      [accountId]: DEEPSEEK_OFFICIAL_API_MODEL_MAPPINGS.map((item) => ({
+        clientModel: item.client_model,
+        upstreamModel: item.upstream_model,
+        contextWindow: "",
+      })),
+    }));
+    setAccountModelMappingError("");
+  };
+
+  const handleSaveAccountModelMappings = async () => {
+    setAccountModelMappingError("");
+    const payloads: Array<{
+      accountId: string;
+      mappings: CodexApiModelMapping[];
+      windows: Record<string, number>;
+    }> = [];
+    for (const account of mappingMemberAccounts) {
+      const rows = accountModelMappingDrafts[account.id] ?? [];
+      const mappings: CodexApiModelMapping[] = [];
+      const drafts: Record<string, string> = {
+        ...(account.api_model_context_windows
+          ? Object.fromEntries(
+              Object.entries(account.api_model_context_windows).map(
+                ([model, window]) => [model, String(window)],
+              ),
+            )
+          : {}),
+      };
+      const seen = new Set<string>();
+      for (const row of rows) {
+        const clientModel = row.clientModel.trim();
+        const upstreamModel = row.upstreamModel.trim();
+        if (!clientModel && !upstreamModel) continue;
+        if (!clientModel || !upstreamModel) {
+          setAccountModelMappingError(
+            t(
+              "codex.apiService.accountModelMappings.incomplete",
+              "请补全请求模型和发送模型",
+            ),
+          );
+          return;
+        }
+        const key = clientModel.toLowerCase();
+        if (seen.has(key)) {
+          setAccountModelMappingError(
+            t(
+              "codex.apiService.accountModelMappings.duplicate",
+              "请求模型不能重复",
+            ),
+          );
+          return;
+        }
+        seen.add(key);
+        mappings.push({ client_model: clientModel, upstream_model: upstreamModel });
+        drafts[clientModel] = row.contextWindow ?? "";
+      }
+      const parsedWindows = parseContextWindowDrafts(
+        drafts,
+        Object.keys(drafts),
+      );
+      if (!parsedWindows.ok) {
+        setAccountModelMappingError(
+          t(
+            "codex.api.modelCatalog.contextWindowInvalid",
+            "上下文窗口必须是大于 0 的整数",
+          ),
+        );
+        return;
+      }
+      payloads.push({
+        accountId: account.id,
+        mappings,
+        windows: parsedWindows.windows,
+      });
+    }
+    await runAction(
+      async () => {
+        for (const payload of payloads) {
+          await updateCodexAccountApiModelMappings(
+            payload.accountId,
+            payload.mappings,
+            payload.windows,
+          );
+        }
+        await fetchAccounts();
+        setAccountModelMappingsOpen(false);
+      },
+      t(
+        "codex.apiService.accountModelMappings.saveSuccess",
+        "账号模型映射已保存",
+      ),
+    );
   };
 
   const handleSaveAccountModelRules = async () => {
@@ -2614,6 +2932,21 @@ export function CodexApiServicePage() {
   };
 
   const handleSaveRoutingOptions = async () => {
+    const sessionAffinityTtlSeconds = parseIntegerDraft(
+      sessionAffinityTtlDraft,
+      60,
+      86400,
+    );
+    if (sessionAffinityTtlSeconds === null) {
+      setError(
+        t("codex.apiService.validation.numberRange", {
+          min: 60,
+          max: 86400,
+          defaultValue: "请输入 {{min}} 到 {{max}} 之间的数字",
+        }),
+      );
+      return;
+    }
     const maxRetryCredentials = parseIntegerDraft(
       maxRetryCredentialsDraft,
       0,
@@ -2663,9 +2996,8 @@ export function CodexApiServicePage() {
       async () => {
         const next =
           await codexLocalAccessService.updateCodexLocalAccessRoutingOptions({
-            sessionAffinity: collection?.sessionAffinity ?? true,
-            sessionAffinityTtlMs:
-              collection?.sessionAffinityTtlMs ?? 60 * 60 * 1000,
+            sessionAffinity: sessionAffinityDraft,
+            sessionAffinityTtlMs: sessionAffinityTtlSeconds * 1000,
             responsesWebsocketsEnabled: responsesWebsocketsEnabledDraft,
             maxRetryCredentials,
             maxRetryIntervalMs: maxRetryIntervalSeconds * 1000,
@@ -2695,10 +3027,6 @@ export function CodexApiServicePage() {
 
   const parseTimeoutDraftPayload = (): CodexLocalAccessTimeouts | null => {
     const secondFields: Array<keyof CodexLocalAccessTimeouts> = [
-      "legacyRequestReadTimeoutMs",
-      "legacyUpstreamConnectTimeoutMs",
-      "legacyStreamIdleTimeoutMs",
-      "legacyStreamTotalTimeoutMs",
       "sidecarStreamOpenTimeoutMs",
       "sidecarStreamIdleTimeoutMs",
       "sidecarImageStreamOpenTimeoutMs",
@@ -2710,10 +3038,7 @@ export function CodexApiServicePage() {
     ];
     const parsedSeconds = new Map<keyof CodexLocalAccessTimeouts, number>();
     for (const key of secondFields) {
-      const max =
-        key === "legacyStreamTotalTimeoutMs" || key === "websocketIdleTimeoutMs"
-          ? 1800
-          : 600;
+      const max = key === "websocketIdleTimeoutMs" ? 1800 : 600;
       const parsed = parseIntegerDraft(timeoutDrafts[key], 1, max);
       if (parsed === null) {
         setTimeoutsError(
@@ -2726,18 +3051,6 @@ export function CodexApiServicePage() {
         return null;
       }
       parsedSeconds.set(key, parsed);
-    }
-    if (
-      (parsedSeconds.get("legacyStreamTotalTimeoutMs") ?? 0) <
-      (parsedSeconds.get("legacyStreamIdleTimeoutMs") ?? 0)
-    ) {
-      setTimeoutsError(
-        t(
-          "codex.apiService.timeouts.totalGteIdle",
-          "旧 API 流总超时不能小于流空闲超时",
-        ),
-      );
-      return null;
     }
     const attempts = parseIntegerDraft(
       timeoutDrafts.sidecarStreamOpenMaxAttempts,
@@ -2863,14 +3176,6 @@ export function CodexApiServicePage() {
       return null;
     }
     const payload: CodexLocalAccessTimeouts = {
-      legacyRequestReadTimeoutMs:
-        (parsedSeconds.get("legacyRequestReadTimeoutMs") ?? 15) * 1000,
-      legacyUpstreamConnectTimeoutMs:
-        (parsedSeconds.get("legacyUpstreamConnectTimeoutMs") ?? 20) * 1000,
-      legacyStreamIdleTimeoutMs:
-        (parsedSeconds.get("legacyStreamIdleTimeoutMs") ?? 60) * 1000,
-      legacyStreamTotalTimeoutMs:
-        (parsedSeconds.get("legacyStreamTotalTimeoutMs") ?? 180) * 1000,
       sidecarStreamOpenTimeoutMs:
         (parsedSeconds.get("sidecarStreamOpenTimeoutMs") ?? 10) * 1000,
       sidecarStreamIdleTimeoutMs:
@@ -3106,34 +3411,34 @@ export function CodexApiServicePage() {
     value: RequestLogKindFilter;
     label: string;
   }> = [
-    { value: "all", label: t("codex.apiService.logs.allKinds", "全部类型") },
-    { value: "text", label: t("codex.localAccess.requestKind.text", "文本") },
+    { value: "all", label: t("codex.apiService.logs.allKinds", "All Types") },
+    { value: "text", label: t("codex.localAccess.requestKind.text", "Text") },
     {
       value: "image_generation",
-      label: t("codex.localAccess.requestKind.imageGeneration", "生图"),
+      label: t("codex.localAccess.requestKind.imageGeneration", "Image Gen"),
     },
     {
       value: "image_edit",
-      label: t("codex.localAccess.requestKind.imageEdit", "改图"),
+      label: t("codex.localAccess.requestKind.imageEdit", "Image Edit"),
     },
-    { value: "other", label: t("codex.localAccess.requestKind.other", "其他") },
+    { value: "other", label: t("codex.localAccess.requestKind.other", "Other") },
   ];
   const requestLogStatusOptions: Array<{
     value: RequestLogStatusFilter;
     label: string;
   }> = [
-    { value: "all", label: t("codex.apiService.logs.allStatuses", "全部状态") },
+    { value: "all", label: t("codex.apiService.logs.allStatuses", "All Statuses") },
     {
       value: "success",
-      label: t("codex.localAccess.requestLogSuccess", "成功"),
+      label: t("codex.localAccess.requestLogSuccess", "Success"),
     },
-    { value: "failed", label: t("codex.localAccess.requestLogFailed", "失败") },
+    { value: "failed", label: t("codex.localAccess.requestLogFailed", "Failed") },
   ];
   const requestLogInstanceOptions = useMemo(() => {
     const options: Array<{ value: string; label: string }> = [
       {
         value: "all",
-        label: t("codex.apiService.logs.allInstances", "全部实例"),
+        label: t("codex.apiService.logs.allInstances", "All Instances"),
       },
     ];
     const seen = new Set<string>(["all"]);
@@ -3156,28 +3461,15 @@ export function CodexApiServicePage() {
   }> = [
     {
       value: "all",
-      label: t("codex.apiService.logs.allGatewayModes", "全部模式"),
+      label: t("codex.apiService.logs.allGatewayModes", "All Modes"),
     },
     {
       value: "sidecar",
-      label: t("codex.localAccess.gatewayModeNewLabel", "API 服务-新"),
+      label: t("codex.localAccess.gatewayModeNewLabel", "API Service-New"),
     },
     {
       value: "legacy",
-      label: t("codex.localAccess.gatewayModeOldLabel", "API 服务-旧"),
-    },
-  ];
-  const gatewayModeOptions: Array<{
-    value: CodexLocalAccessGatewayMode;
-    label: string;
-  }> = [
-    {
-      value: "sidecar",
-      label: t("codex.localAccess.gatewayModeNewLabel", "API 服务-新"),
-    },
-    {
-      value: "legacy",
-      label: t("codex.localAccess.gatewayModeOldLabel", "API 服务-旧"),
+      label: t("codex.localAccess.gatewayModeOldLabel", "API Service-Old"),
     },
   ];
   const serviceTabs: Array<{
@@ -3314,7 +3606,7 @@ export function CodexApiServicePage() {
       <div className="page-top-strip">
         <div className="page-top-strip-left">
           <span className="page-top-strip-label">
-            {t("settings.general.account", "账号")}
+            {t("settings.general.account", "Accounts")}
           </span>
           <ManualHelpIconButton className="platform-header-help" />
         </div>
@@ -3390,30 +3682,9 @@ export function CodexApiServicePage() {
                       {state.accountRefreshTotal}
                     </span>
                   )}
-                  <SingleSelectDropdown
-                    value={gatewayMode}
-                    options={gatewayModeOptions}
-                    onChange={(value) =>
-                      void handleUpdateGatewayMode(
-                        value as CodexLocalAccessGatewayMode,
-                      )
-                    }
-                    className="codex-api-service-title-mode-select"
-                    menuClassName="codex-local-access-title-mode-menu"
-                    menuWidth={116}
-                    menuMaxHeight={120}
-                    disabled={
-                      busy ||
-                      activating ||
-                      state?.preparing ||
-                      testDialogRunning ||
-                      !collection
-                    }
-                    ariaLabel={t(
-                      "codex.localAccess.gatewayModeLabel",
-                      "网关模式",
-                    )}
-                  />
+                  <span className="codex-api-service-current-tag">
+                    {t("codex.localAccess.title", "API 服务")}
+                  </span>
                 </div>
               </div>
             </div>
@@ -3423,10 +3694,29 @@ export function CodexApiServicePage() {
               type="button"
               className="btn btn-secondary"
               onClick={() => void reloadState()}
-              disabled={busy || activating || testDialogRunning}
+              disabled={busy || activating || testDialogRunning || sidecarRestarting}
             >
               <RefreshCw size={14} />
               {t("codex.localAccess.refreshStats", "刷新统计")}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => void handleRestartSidecar()}
+              disabled={
+                !collection ||
+                busy ||
+                activating ||
+                testDialogRunning ||
+                sidecarRestarting
+              }
+              title={t("codex.localAccess.restartAction", "重启 Sidecar")}
+            >
+              <RefreshCw
+                size={14}
+                className={sidecarRestarting ? "loading-spinner" : ""}
+              />
+              {t("codex.localAccess.restartAction", "重启 Sidecar")}
             </button>
             <button
               type="button"
@@ -3549,12 +3839,12 @@ export function CodexApiServicePage() {
             <Activity size={16} />
             <div>
               <strong>
-                {t("codex.apiService.usage.title", "用量统计")}
+                {t("codex.apiService.usage.title", "Usage Stats")}
               </strong>
               <span>
                 {selectedStatsRangeTitle}
                 {stats?.updatedAt
-                  ? ` · ${t("codex.apiService.usage.lastRecorded", "最近入账")} ${formatDateTime(stats.updatedAt)}`
+                  ? ` · ${t("codex.apiService.usage.lastRecorded", "Last recorded")} ${formatDateTime(stats.updatedAt)}`
                   : ""}
               </span>
             </div>
@@ -3700,12 +3990,8 @@ export function CodexApiServicePage() {
                       value={proxyInput}
                       onChange={(event) => setProxyInput(event.target.value)}
                       placeholder={t(
-                        gatewayMode === "legacy"
-                          ? "codex.localAccess.upstreamProxyUrlPlaceholderLegacy"
-                          : "codex.localAccess.upstreamProxyUrlPlaceholderSidecar",
-                        gatewayMode === "legacy"
-                          ? "留空依次使用全局代理、环境代理或系统代理"
-                          : "留空用全局代理",
+                        "codex.localAccess.upstreamProxyUrlPlaceholderSidecar",
+                        "留空用全局代理",
                       )}
                       disabled={busy}
                     />
@@ -3925,6 +4211,14 @@ export function CodexApiServicePage() {
                   policyDraft.accountIds.length === 0;
                 const keyStats = apiKeyStatsById.get(apiKey.id);
                 const keyUsage = keyStats?.usage;
+                const tokenLimit = apiKey.tokenLimit ?? 0;
+                const tokenUsed = apiKey.tokenUsed ?? 0;
+                const tokenLimitReached =
+                  tokenLimit > 0 && tokenUsed >= tokenLimit;
+                const tokenLimitProgress =
+                  tokenLimit > 0
+                    ? Math.min(100, Math.max(0, (tokenUsed / tokenLimit) * 100))
+                    : 0;
                 const keySuccessRate =
                   keyUsage && keyUsage.requestCount > 0
                     ? Math.round(
@@ -3961,12 +4255,12 @@ export function CodexApiServicePage() {
                         className={`codex-api-service-pill ${apiKey.enabled ? "success" : "muted"}`}
                       >
                         {apiKey.enabled
-                          ? t("common.enabled", "已启用")
-                          : t("common.disabled", "已停用")}
+                          ? t("common.enabled", "Enabled")
+                          : t("common.disabled", "Disabled")}
                       </span>
                       <span className="codex-api-service-key-last-used">
                         <small>
-                          {t("codex.apiService.keys.lastUsed", "最近使用")}
+                          {t("codex.apiService.keys.lastUsed", "Last used")}
                         </small>
                         <strong>{formatDateTime(apiKey.lastUsedAt)}</strong>
                       </span>
@@ -3977,7 +4271,7 @@ export function CodexApiServicePage() {
                           onClick={() =>
                             void handleCopy(`apiKey:${apiKey.id}`, apiKey.key)
                           }
-                          title={t("common.copy", "复制")}
+                          title={t("common.copy", "Copy")}
                         >
                           {copiedField === `apiKey:${apiKey.id}` ? (
                             <Check size={14} />
@@ -3994,8 +4288,8 @@ export function CodexApiServicePage() {
                           disabled={busy}
                           title={
                             apiKey.enabled
-                              ? t("common.disable", "停用")
-                              : t("common.enable", "启用")
+                              ? t("common.disable", "Disable")
+                              : t("common.enable", "Enable")
                           }
                         >
                           <Power size={14} />
@@ -4007,7 +4301,7 @@ export function CodexApiServicePage() {
                           disabled={busy}
                           title={t(
                             "codex.localAccess.apiKeyRotate",
-                            "轮换 Key",
+                            "Rotate Key",
                           )}
                         >
                           <RefreshCw size={14} />
@@ -4019,7 +4313,7 @@ export function CodexApiServicePage() {
                           disabled={
                             busy || (collection?.apiKeys.length ?? 0) <= 1
                           }
-                          title={t("common.delete", "删除")}
+                          title={t("common.delete", "Delete")}
                         >
                           <Trash2 size={14} />
                         </button>
@@ -4037,23 +4331,23 @@ export function CodexApiServicePage() {
                         <Route size={16} />
                         <div>
                           <span>
-                            {t("codex.apiService.keys.routingAccounts", "分流账号")}
+                            {t("codex.apiService.keys.routingAccounts", "Routing Accounts")}
                           </span>
                           <strong>
                             {persistedInheritAccountPool
                               ? t(
                                   "codex.apiService.keys.accountScopeInheritedCount",
-                                  "继承服务池 · {{count}} 个账号",
+                                  "Account pool: inheriting {{count}}",
                                   { count: memberIds.length },
                                 )
                               : persistedAccountIds.length === 0
                                 ? t(
                                     "codex.apiService.keys.accountScopeUnavailable",
-                                    "无可用账号",
+                                    "Account pool: no available accounts",
                                   )
                                 : t(
                                     "codex.apiService.keys.accountScopeCount",
-                                    "自定义 · {{selected}}/{{total}} 个账号",
+                                    "Account pool: {{selected}}/{{total}}",
                                     {
                                       selected: persistedAccountIds.length,
                                       total: keySelectableAccountIds.length,
@@ -4063,10 +4357,43 @@ export function CodexApiServicePage() {
                         </div>
                       </div>
                       <div
+                        className={`api-key-token-limit-summary${
+                          tokenLimitReached ? " limit-reached" : ""
+                        }`}
+                      >
+                        <Gauge size={16} />
+                        <div>
+                          <span>
+                            {t(
+                              "codex.apiService.keys.tokenLimitUsage",
+                              "Token limit",
+                            )}
+                          </span>
+                          <strong>
+                            {tokenLimit > 0
+                              ? `${formatCompactNumber(tokenUsed)} / ${formatCompactNumber(tokenLimit)}`
+                              : t(
+                                  "codex.apiService.keys.tokenLimitUnlimited",
+                                  "Unlimited",
+                                )}
+                          </strong>
+                          {tokenLimit > 0 && (
+                            <span
+                              className="api-key-token-limit-progress"
+                              aria-label={`${Math.round(tokenLimitProgress)}%`}
+                            >
+                              <span
+                                style={{ width: `${tokenLimitProgress}%` }}
+                              />
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div
                         key={`${statsRange}:${statsTimeRange.startAt}:${statsTimeRange.endAt}`}
                         className="api-key-usage-grid"
                         aria-live="polite"
-                        aria-label={`${selectedStatsRangeTitle} Key 用量`}
+                        aria-label={`${selectedStatsRangeTitle} Key Usage`}
                       >
                         <div className="api-key-usage-grid-head">
                           <Activity size={14} />
@@ -4074,7 +4401,7 @@ export function CodexApiServicePage() {
                         </div>
                         <div>
                           <span>
-                            {t("codex.localAccess.stats.requests", "请求")}
+                            {t("codex.localAccess.stats.requests", "Requests")}
                           </span>
                           <strong>
                             {formatCompactNumber(keyUsage?.requestCount ?? 0)}
@@ -4086,13 +4413,13 @@ export function CodexApiServicePage() {
                         </div>
                         <div>
                           <span>
-                            {t("codex.localAccess.stats.successRateLabel", "成功率")}
+                            {t("codex.localAccess.stats.successRateLabel", "Success Rate")}
                           </span>
                           <strong>{keySuccessRate}%</strong>
                         </div>
                         <div>
                           <span>
-                            {t("codex.localAccess.stats.estimatedCost", "估算费用")}
+                            {t("codex.localAccess.stats.estimatedCost", "Estimated Cost")}
                           </span>
                           <strong>
                             {formatUsdCost(keyUsage?.estimatedCostUsd ?? 0)}
@@ -4132,6 +4459,50 @@ export function CodexApiServicePage() {
                     </button>
                     {policyExpanded && (
                       <div className="codex-api-service-key-policy">
+                        <div className="api-key-token-limit-editor">
+                          <label>
+                            <span>
+                              {t(
+                                "codex.apiService.keys.tokenLimit",
+                                "Total token limit",
+                              )}
+                            </span>
+                            <input
+                              type="text"
+                              inputMode="decimal"
+                              value={policyDraft.tokenLimit}
+                              onChange={(event) =>
+                                setApiKeyPolicyDrafts((drafts) => ({
+                                  ...drafts,
+                                  [apiKey.id]: {
+                                    ...(drafts[apiKey.id] ?? policyDraft),
+                                    tokenLimit: event.target.value,
+                                  },
+                                }))
+                              }
+                              placeholder={t(
+                                "codex.apiService.keys.tokenLimitPlaceholder",
+                                "Example: 10m",
+                              )}
+                              disabled={busy}
+                            />
+                          </label>
+                          <div>
+                            <strong>
+                              {t(
+                                "codex.apiService.keys.tokenLimitCurrentUsage",
+                                "Used: {{used}} tokens",
+                                { used: formatCompactNumber(tokenUsed) },
+                              )}
+                            </strong>
+                            <small>
+                              {t(
+                                "codex.apiService.keys.tokenLimitHint",
+                                "Leave blank for unlimited. Input and output tokens are combined across all models.",
+                              )}
+                            </small>
+                          </div>
+                        </div>
                         <div className="api-key-account-scope">
                           <div className="api-key-account-scope-header">
                             <span>
@@ -4512,6 +4883,20 @@ export function CodexApiServicePage() {
                   <button
                     type="button"
                     className="btn btn-secondary btn-sm"
+                    onClick={handleOpenAccountModelMappings}
+                    disabled={
+                      busy || !collection || mappingMemberAccounts.length === 0
+                    }
+                  >
+                    <Route size={14} />
+                    {t(
+                      "codex.apiService.accountModelMappings.action",
+                      "模型映射",
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
                     onClick={handleOpenAccountModelRules}
                     disabled={busy || !collection || memberAccounts.length === 0}
                   >
@@ -4633,6 +5018,17 @@ export function CodexApiServicePage() {
                               defaultValue: "图片 {{status}}",
                             })}
                           </span>
+                          {(account.api_model_mappings?.length ?? 0) > 0 && (
+                            <span>
+                              {t(
+                                "codex.apiService.accountModelMappings.cardCount",
+                                {
+                                  count: account.api_model_mappings?.length ?? 0,
+                                  defaultValue: "映射 {{count}}",
+                                },
+                              )}
+                            </span>
+                          )}
                           {disabledModelCount > 0 && (
                             <span>
                               {t(
@@ -4690,6 +5086,40 @@ export function CodexApiServicePage() {
                 <label>
                   <span>
                     {t(
+                      "codex.apiService.routing.sessionAffinity",
+                      "会话亲和",
+                    )}
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={sessionAffinityDraft}
+                    onChange={(event) =>
+                      setSessionAffinityDraft(event.target.checked)
+                    }
+                    disabled={busy || !collection}
+                  />
+                </label>
+                <label>
+                  <span>
+                    {t(
+                      "codex.apiService.routing.sessionAffinityTtl",
+                      "过期时间（秒）",
+                    )}
+                  </span>
+                  <input
+                    type="number"
+                    min={60}
+                    max={86400}
+                    value={sessionAffinityTtlDraft}
+                    onChange={(event) =>
+                      setSessionAffinityTtlDraft(event.target.value)
+                    }
+                    disabled={busy || !collection}
+                  />
+                </label>
+                <label>
+                  <span>
+                    {t(
                       "codex.apiService.routing.responsesWebsockets",
                       "Responses WebSocket",
                     )}
@@ -4700,7 +5130,7 @@ export function CodexApiServicePage() {
                     onChange={(event) =>
                       setResponsesWebsocketsEnabledDraft(event.target.checked)
                     }
-                    disabled={busy || !collection || gatewayMode !== "sidecar"}
+                    disabled={busy || !collection}
                   />
                 </label>
                 <label>
@@ -4762,7 +5192,7 @@ export function CodexApiServicePage() {
                     onChange={(event) =>
                       setImmediateSseResponseDraft(event.target.checked)
                     }
-                    disabled={busy || !collection || gatewayMode !== "sidecar"}
+                    disabled={busy || !collection}
                   />
                 </label>
                 <label>
@@ -4780,7 +5210,7 @@ export function CodexApiServicePage() {
                     onChange={(event) =>
                       setMaxConcurrentImageRequestsDraft(event.target.value)
                     }
-                    disabled={busy || !collection || gatewayMode !== "sidecar"}
+                    disabled={busy || !collection}
                   />
                 </label>
               </div>
@@ -5121,13 +5551,13 @@ export function CodexApiServicePage() {
                       }
                       placeholder={t(
                         "codex.apiService.logs.modelPlaceholder",
-                        "模型 ID",
+                        "Model ID",
                       )}
                     />
                   </label>
                   <label>
                     <span>
-                      {t("codex.apiService.logs.accountFilter", "账号")}
+                      {t("codex.apiService.logs.accountFilter", "Account")}
                     </span>
                     <input
                       value={requestLogAccountQuery}
@@ -5136,7 +5566,7 @@ export function CodexApiServicePage() {
                       }
                       placeholder={t(
                         "codex.apiService.logs.accountPlaceholder",
-                        "邮箱或账号 ID",
+                        "Email or account ID",
                       )}
                     />
                   </label>
@@ -5151,13 +5581,13 @@ export function CodexApiServicePage() {
                       }
                       placeholder={t(
                         "codex.apiService.logs.apiKeyPlaceholder",
-                        "名称或 ID",
+                        "Name or ID",
                       )}
                     />
                   </label>
                   <label>
                     <span>
-                      {t("codex.apiService.logs.instanceFilter", "实例")}
+                      {t("codex.apiService.logs.instanceFilter", "Instance")}
                     </span>
                     <SingleSelectDropdown
                       value={requestLogInstanceQuery}
@@ -5165,28 +5595,28 @@ export function CodexApiServicePage() {
                       onChange={setRequestLogInstanceQuery}
                       ariaLabel={t(
                         "codex.apiService.logs.instanceFilter",
-                        "实例",
+                        "Instance",
                       )}
                       placeholder={t(
                         "codex.apiService.logs.allInstances",
-                        "全部实例",
+                        "All Instances",
                       )}
                     />
                   </label>
                   <label>
-                    <span>{t("codex.apiService.logs.kindFilter", "类型")}</span>
+                    <span>{t("codex.apiService.logs.kindFilter", "Type")}</span>
                     <SingleSelectDropdown
                       value={requestLogKindFilter}
                       options={requestLogKindOptions}
                       onChange={(value) =>
                         setRequestLogKindFilter(value as RequestLogKindFilter)
                       }
-                      ariaLabel={t("codex.apiService.logs.kindFilter", "类型")}
+                      ariaLabel={t("codex.apiService.logs.kindFilter", "Type")}
                     />
                   </label>
                   <label>
                     <span>
-                      {t("codex.apiService.logs.statusFilter", "状态")}
+                      {t("codex.apiService.logs.statusFilter", "Status")}
                     </span>
                     <SingleSelectDropdown
                       value={requestLogStatusFilter}
@@ -5198,13 +5628,13 @@ export function CodexApiServicePage() {
                       }
                       ariaLabel={t(
                         "codex.apiService.logs.statusFilter",
-                        "状态",
+                        "Status",
                       )}
                     />
                   </label>
                   <label>
                     <span>
-                      {t("codex.apiService.logs.gatewayModeFilter", "模式")}
+                      {t("codex.apiService.logs.gatewayModeFilter", "Mode")}
                     </span>
                     <SingleSelectDropdown
                       value={requestLogGatewayModeFilter}
@@ -5216,13 +5646,13 @@ export function CodexApiServicePage() {
                       }
                       ariaLabel={t(
                         "codex.apiService.logs.gatewayModeFilter",
-                        "模式",
+                        "Mode",
                       )}
                     />
                   </label>
                   <label>
                     <span>
-                      {t("codex.apiService.logs.errorFilter", "错误")}
+                      {t("codex.apiService.logs.errorFilter", "Error")}
                     </span>
                     <input
                       value={requestLogErrorQuery}
@@ -5231,7 +5661,7 @@ export function CodexApiServicePage() {
                       }
                       placeholder={t(
                         "codex.apiService.logs.errorPlaceholder",
-                        "错误分类",
+                        "Error category",
                       )}
                     />
                   </label>
@@ -5241,7 +5671,7 @@ export function CodexApiServicePage() {
                     onClick={clearRequestLogFilters}
                     disabled={!hasRequestLogFilters}
                   >
-                    {t("codex.apiService.logs.clearFilters", "清除筛选")}
+                    {t("codex.apiService.logs.clearFilters", "Clear Filters")}
                   </button>
                 </div>
                 <div className="codex-api-service-log-list">
@@ -5282,6 +5712,34 @@ export function CodexApiServicePage() {
                               ? t("codex.localAccess.requestLogSuccess", "成功")
                               : t("codex.localAccess.requestLogFailed", "失败")}
                           </span>
+                          {event.reasoningEffort ? (
+                            <span
+                              className="codex-api-service-pill muted"
+                              title={t(
+                                "codex.apiService.logs.reasoningEffort",
+                                "思考强度",
+                              )}
+                            >
+                              {t("codex.apiService.logs.reasoningEffortValue", {
+                                effort: event.reasoningEffort,
+                                defaultValue: "思考 {{effort}}",
+                              })}
+                            </span>
+                          ) : null}
+                          {event.serviceTier ? (
+                            <span
+                              className="codex-api-service-pill muted"
+                              title={t(
+                                "codex.apiService.logs.serviceTier",
+                                "服务等级",
+                              )}
+                            >
+                              {t("codex.apiService.logs.serviceTierValue", {
+                                tier: event.serviceTier,
+                                defaultValue: "Tier {{tier}}",
+                              })}
+                            </span>
+                          ) : null}
                           <span
                             className={`codex-api-service-pill ${
                               event.gatewayMode === "legacy"
@@ -5643,77 +6101,12 @@ export function CodexApiServicePage() {
               </section>
               <section className="codex-api-service-timeout-section">
                 <h3>
-                  {t("codex.apiService.timeouts.legacyTitle", "旧 API 服务")}
+                  {t(
+                    "codex.apiService.timeouts.retryTitle",
+                    "发送与账号重试",
+                  )}
                 </h3>
                 <div className="codex-api-service-policy-grid">
-                  <label>
-                    <span>
-                      {t("codex.apiService.timeouts.requestRead", "请求读取")}
-                    </span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={600}
-                      value={timeoutDrafts.legacyRequestReadTimeoutMs}
-                      onChange={(event) =>
-                        updateTimeoutDraft(
-                          "legacyRequestReadTimeoutMs",
-                          event.target.value,
-                        )
-                      }
-                    />
-                  </label>
-                  <label>
-                    <span>
-                      {t("codex.apiService.timeouts.connect", "上游连接")}
-                    </span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={600}
-                      value={timeoutDrafts.legacyUpstreamConnectTimeoutMs}
-                      onChange={(event) =>
-                        updateTimeoutDraft(
-                          "legacyUpstreamConnectTimeoutMs",
-                          event.target.value,
-                        )
-                      }
-                    />
-                  </label>
-                  <label>
-                    <span>
-                      {t("codex.apiService.timeouts.streamIdle", "流空闲超时")}
-                    </span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={600}
-                      value={timeoutDrafts.legacyStreamIdleTimeoutMs}
-                      onChange={(event) =>
-                        updateTimeoutDraft(
-                          "legacyStreamIdleTimeoutMs",
-                          event.target.value,
-                        )
-                      }
-                    />
-                  </label>
-                  <label>
-                    <span>
-                      {t("codex.apiService.timeouts.streamTotal", "流总超时")}
-                    </span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={1800}
-                      value={timeoutDrafts.legacyStreamTotalTimeoutMs}
-                      onChange={(event) =>
-                        updateTimeoutDraft(
-                          "legacyStreamTotalTimeoutMs",
-                          event.target.value,
-                        )
-                      }
-                    />
-                  </label>
                   <label>
                     <span>
                       {t(
@@ -6117,6 +6510,215 @@ export function CodexApiServicePage() {
                 className="btn btn-primary"
                 onClick={() => void handleSaveAccountModelRules()}
                 disabled={busy}
+              >
+                <Check size={15} />
+                {t("common.save", "保存")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {accountModelMappingsOpen && (
+        <div
+          className="modal-overlay codex-api-service-pricing-overlay"
+          role="presentation"
+        >
+          <div
+            className="modal codex-api-service-pricing-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="codex-api-service-account-model-mappings-title"
+          >
+            <div className="modal-header">
+              <div>
+                <h2 id="codex-api-service-account-model-mappings-title">
+                  {t(
+                    "codex.apiService.accountModelMappings.title",
+                    "账号模型映射",
+                  )}
+                </h2>
+                <p className="codex-api-service-pricing-desc">
+                  {t(
+                    "codex.apiService.accountModelMappings.desc",
+                    "只改这个账号被抽中后发给上游的模型名。左侧是调用方请求的模型，右侧是实际上游模型。上下文窗口可选，官方 / DeepSeek 留空则保留厂商默认值。",
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="modal-close"
+                onClick={handleCloseAccountModelMappings}
+                aria-label={t("common.close", "关闭")}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="modal-body codex-api-service-pricing-body">
+              {accountModelMappingError && (
+                <div className="codex-api-service-message error">
+                  <CircleAlert size={15} />
+                  <span>{accountModelMappingError}</span>
+                </div>
+              )}
+              {mappingMemberAccounts.length === 0 ? (
+                <div className="codex-api-service-empty">
+                  {t(
+                    "codex.apiService.accountModelMappings.empty",
+                    "当前成员里没有可映射的 API Key 账号",
+                  )}
+                </div>
+              ) : (
+                mappingMemberAccounts.map((account) => {
+                  const presentation = buildCodexAccountPresentation(account, t);
+                  const rows =
+                    accountModelMappingDrafts[account.id] ??
+                    mappingDraftsFromAccount(account);
+                  return (
+                    <div
+                      key={account.id}
+                      className="codex-api-service-mapping-account"
+                    >
+                      <div className="codex-api-service-mapping-account-head">
+                        <strong title={presentation.displayName}>
+                          {maskAccountText(presentation.displayName)}
+                        </strong>
+                        <div className="codex-api-service-head-actions">
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() =>
+                              fillDeepSeekAccountModelMappings(account.id)
+                            }
+                            disabled={busy}
+                          >
+                            {t(
+                              "codex.apiService.accountModelMappings.fillDeepSeek",
+                              "填入 DeepSeek",
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => addAccountModelMappingRow(account.id)}
+                            disabled={busy}
+                          >
+                            <Plus size={14} />
+                            {t(
+                              "codex.apiService.accountModelMappings.addRow",
+                              "添加一行",
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                      <div className="codex-api-service-mapping-rows">
+                        {rows.map((row, index) => (
+                          <div
+                            key={`${account.id}-${index}`}
+                            className="codex-api-service-mapping-row"
+                          >
+                            <label>
+                              <span>
+                                {t(
+                                  "codex.apiService.accountModelMappings.clientModel",
+                                  "请求模型",
+                                )}
+                              </span>
+                              <input
+                                value={row.clientModel}
+                                onChange={(event) =>
+                                  updateAccountModelMappingDraft(
+                                    account.id,
+                                    index,
+                                    "clientModel",
+                                    event.target.value,
+                                  )
+                                }
+                                placeholder="gpt-5.6-sol"
+                                disabled={busy}
+                              />
+                            </label>
+                            <span className="codex-api-service-mapping-arrow">
+                              →
+                            </span>
+                            <label>
+                              <span>
+                                {t(
+                                  "codex.apiService.accountModelMappings.upstreamModel",
+                                  "发送模型",
+                                )}
+                              </span>
+                              <input
+                                value={row.upstreamModel}
+                                onChange={(event) =>
+                                  updateAccountModelMappingDraft(
+                                    account.id,
+                                    index,
+                                    "upstreamModel",
+                                    event.target.value,
+                                  )
+                                }
+                                placeholder="deepseek-v4-flash"
+                                disabled={busy}
+                              />
+                            </label>
+                            <label>
+                              <span>
+                                {t(
+                                  "codex.api.modelCatalog.contextWindow",
+                                  "上下文窗口",
+                                )}
+                              </span>
+                              <input
+                                value={row.contextWindow ?? ""}
+                                onChange={(event) =>
+                                  updateAccountModelMappingDraft(
+                                    account.id,
+                                    index,
+                                    "contextWindow",
+                                    event.target.value,
+                                  )
+                                }
+                                placeholder={t(
+                                  "codex.api.modelCatalog.contextWindowPlaceholder",
+                                  "留空=默认",
+                                )}
+                                inputMode="numeric"
+                                disabled={busy}
+                              />
+                            </label>
+                            <button
+                              type="button"
+                              className="folder-icon-btn"
+                              onClick={() =>
+                                removeAccountModelMappingRow(account.id, index)
+                              }
+                              disabled={busy}
+                              aria-label={t("common.delete", "删除")}
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={handleCloseAccountModelMappings}
+              >
+                {t("common.cancel", "取消")}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void handleSaveAccountModelMappings()}
+                disabled={busy || mappingMemberAccounts.length === 0}
               >
                 <Check size={15} />
                 {t("common.save", "保存")}
@@ -6740,17 +7342,34 @@ export function CodexApiServicePage() {
         initialSelectedIds={memberIds}
         maskAccountText={maskAccountText}
         onClose={() => setMemberModalOpen(false)}
-        onSaveAccounts={({
+        onSaveAccounts={async ({
           accountIds,
           restrictFreeAccounts,
           backupAccountIds,
-        }) =>
-          handleSaveMembersFromModal(
+          preferredAccountIds,
+          sessionAffinity,
+          sessionAffinityTtlMs,
+        }) => {
+          await handleSaveMembersFromModal(
             accountIds,
             restrictFreeAccounts,
             backupAccountIds,
-          )
-        }
+            preferredAccountIds,
+          );
+          if (collection) {
+            const next = await codexLocalAccessService.updateCodexLocalAccessRoutingOptions({
+              sessionAffinity,
+              sessionAffinityTtlMs,
+              responsesWebsocketsEnabled: collection.responsesWebsocketsEnabled,
+              maxRetryCredentials: collection.maxRetryCredentials,
+              maxRetryIntervalMs: collection.maxRetryIntervalMs,
+              disableCooling: collection.disableCooling,
+              immediateSseResponse: collection.immediateSseResponse,
+              maxConcurrentImageRequests: collection.maxConcurrentImageRequests,
+            });
+            setState(next);
+          }
+        }}
         onClearStats={() =>
           codexLocalAccessService.clearCodexLocalAccessStats().then(setState)
         }
@@ -6788,6 +7407,7 @@ export function CodexApiServicePage() {
         onRotateApiKey={() =>
           codexLocalAccessService.rotateCodexLocalAccessApiKey().then(setState)
         }
+        onRestartSidecar={handleRestartSidecar}
         onKillPort={handleKillPort}
         onToggleEnabled={handleToggleEnabled}
         onRecoverAccounts={handleRecoverAccounts}
@@ -6803,6 +7423,7 @@ export function CodexApiServicePage() {
         testing={testDialogRunning}
         starting={false}
         portCleanupBusy={portKilling}
+        sidecarRestarting={sidecarRestarting}
       />
     </div>
   );

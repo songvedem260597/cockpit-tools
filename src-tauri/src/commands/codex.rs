@@ -1,9 +1,10 @@
 use crate::models::codex::{
-    CodexAccount, CodexApiProviderMode, CodexAppSpeed, CodexAppSpeedConfig, CodexQuickConfig,
-    CodexQuota, CodexTokens,
+    CodexAccount, CodexApiModelMapping, CodexApiProviderMode, CodexAppSpeed, CodexAppSpeedConfig,
+    CodexQuickConfig, CodexQuota, CodexTokens,
 };
 use crate::models::codex_local_access::{
-    CodexLocalAccessAccountModelRule, CodexLocalAccessAppendAccountsResult,
+    CodexLocalAccessAccountModelRule, CodexLocalAccessAccountWindowQuery,
+    CodexLocalAccessAccountWindowStats, CodexLocalAccessAppendAccountsResult,
     CodexLocalAccessChatMessage, CodexLocalAccessChatResult, CodexLocalAccessClientBaseUrlHost,
     CodexLocalAccessCustomRoutingRule, CodexLocalAccessGatewayMode, CodexLocalAccessModelAlias,
     CodexLocalAccessModelPricing, CodexLocalAccessPortCleanupResult, CodexLocalAccessQuotaReserve,
@@ -32,6 +33,47 @@ const CODEX_BATCH_DELETE_JOBS_DIR: &str = "codex_batch_delete_jobs";
 const CODEX_MAIL_PREVIEW_MAX_BYTES: usize = 512 * 1024;
 static CODEX_BATCH_DELETE_JOBS: LazyLock<Mutex<HashMap<String, CodexBatchDeleteJob>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct CodexSwitchProgressGuard {
+    app: AppHandle,
+    account_id: String,
+    completed: bool,
+}
+
+impl Drop for CodexSwitchProgressGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let _ = self.app.emit(
+            "codex:switch-progress",
+            serde_json::json!({
+                "accountId": self.account_id,
+                "type": "error",
+            }),
+        );
+    }
+}
+
+fn emit_codex_switch_step(
+    app: &AppHandle,
+    account_id: &str,
+    step: &str,
+    status: &str,
+    progress: u8,
+    details: serde_json::Value,
+) {
+    let _ = app.emit(
+        "codex:switch-progress",
+        serde_json::json!({
+            "accountId": account_id,
+            "step": step,
+            "stepStatus": status,
+            "progress": progress,
+            "details": details,
+        }),
+    );
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -626,6 +668,29 @@ fn restart_codex_specified_app_if_enabled(user_config: &config::UserConfig) {
     }
 }
 
+async fn stop_default_codex_runtime_before_auth_commit() -> Result<(), String> {
+    let codex_home = codex_account::get_codex_home();
+    let launch_mode = crate::modules::codex_instance::load_default_settings()?.launch_mode;
+    crate::modules::codex_app_injection::stop_for_profile(&codex_home);
+
+    if launch_mode == crate::models::InstanceLaunchMode::App {
+        tauri::async_runtime::spawn_blocking(|| process::close_codex_default(20))
+            .await
+            .map_err(|error| format!("停止 Codex 旧授权运行态后台任务失败: {}", error))??;
+    } else {
+        logger::log_info("[Codex Switch][Backend] CLI 模式无需关闭桌面运行态，继续提交新授权");
+    }
+
+    codex_local_access::stop_provider_gateways_for_profile(&codex_home).await;
+    if let Err(error) = crate::modules::codex_instance::update_default_pid(None) {
+        logger::log_warn(&format!(
+            "[Codex Switch][Backend] 清理默认实例 PID 失败，继续提交新授权: {}",
+            error
+        ));
+    }
+    Ok(())
+}
+
 /// 列出所有 Codex 账号
 #[tauri::command]
 pub async fn list_codex_accounts() -> Result<Vec<CodexAccount>, String> {
@@ -659,16 +724,37 @@ pub fn open_codex_config_toml(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn get_codex_quick_config() -> Result<CodexQuickConfig, String> {
-    codex_account::load_current_quick_config()
+pub async fn get_codex_quick_config() -> Result<CodexQuickConfig, String> {
+    tauri::async_runtime::spawn_blocking(codex_account::load_current_quick_config)
+        .await
+        .map_err(|error| format!("读取 Codex 快捷配置后台任务失败: {}", error))?
 }
 
 #[tauri::command]
-pub fn save_codex_quick_config(
+pub async fn save_codex_quick_config(
     model_context_window: Option<i64>,
     auto_compact_token_limit: Option<i64>,
+    experimental_model_catalog_enabled: Option<bool>,
+    experimental_model_catalog_models: Option<
+        Vec<crate::models::codex::CodexExperimentalModelDefinition>,
+    >,
+    experimental_model_catalog_default_model_id: Option<String>,
 ) -> Result<CodexQuickConfig, String> {
-    codex_account::save_current_quick_config(model_context_window, auto_compact_token_limit)
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        let saved = codex_account::save_current_quick_config(
+            model_context_window,
+            auto_compact_token_limit,
+            experimental_model_catalog_enabled,
+            experimental_model_catalog_models,
+            experimental_model_catalog_default_model_id,
+        )?;
+        crate::modules::codex_local_access::refresh_api_service_experimental_model_ids();
+        Ok::<CodexQuickConfig, String>(saved)
+    })
+    .await
+    .map_err(|error| format!("保存 Codex 快捷配置后台任务失败: {}", error))??;
+    crate::modules::codex_local_access::trigger_gateway_reload_in_background("实验模型目录已更新");
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -780,27 +866,274 @@ pub async fn switch_codex_account(
     app: AppHandle,
     account_id: String,
     auto_repair_mode: Option<codex_session_visibility::CodexSessionVisibilityAutoRepairMode>,
+    reauth_token_generation: Option<u64>,
+    launch_after_switch: Option<bool>,
+    skip_official_account_check: Option<bool>,
 ) -> Result<CodexAccount, String> {
+    let mut progress_guard = CodexSwitchProgressGuard {
+        app: app.clone(),
+        account_id: account_id.clone(),
+        completed: false,
+    };
+    emit_codex_switch_step(
+        &app,
+        &account_id,
+        "credentials",
+        "running",
+        4,
+        serde_json::json!({}),
+    );
     let flow_started = Instant::now();
     logger::log_info(&format!(
         "[Codex Switch][Backend] switch_codex_account started: account_id={}",
         account_id
     ));
+    let initial_account = codex_account::load_account(&account_id)
+        .ok_or_else(|| format!("账号不存在: {}", account_id))?;
+    let is_oauth_account = !initial_account.is_api_key_auth()
+        && !initial_account.is_agent_identity_auth()
+        && !initial_account.is_web_session_auth();
+    let access_token_present = !initial_account.tokens.access_token.trim().is_empty();
+    let id_token_present = !initial_account.tokens.id_token.trim().is_empty();
+    let refresh_token_present = codex_account::account_has_refresh_token(&initial_account);
+    let access_token_expires_at =
+        codex_oauth::jwt_token_expiration_timestamp(&initial_account.tokens.access_token);
+    let id_token_expires_at =
+        codex_oauth::jwt_token_expiration_timestamp(&initial_account.tokens.id_token);
+    let access_token_refresh_due =
+        is_oauth_account && codex_oauth::is_token_expired(&initial_account.tokens.access_token);
+    let is_reauth_handoff = reauth_token_generation.is_some();
+    let credentials_need_refresh =
+        !is_reauth_handoff && is_oauth_account && access_token_refresh_due;
+    let initial_token_generation = initial_account.token_generation;
+    let user_config = config::get_user_config();
+    let launch_after_switch = launch_after_switch.unwrap_or(user_config.codex_launch_on_switch);
+    let skip_official_account_check = skip_official_account_check.unwrap_or(false);
+    if launch_after_switch {
+        let default_settings = crate::modules::codex_instance::load_default_settings()?;
+        if default_settings.launch_mode != crate::models::InstanceLaunchMode::Cli {
+            process::ensure_codex_launch_path_configured()?;
+        }
+    }
+
+    emit_codex_switch_step(
+        &app,
+        &account_id,
+        "credentials",
+        "completed",
+        10,
+        serde_json::json!({
+            "accountKind": if is_oauth_account { "oauth" } else { "other" },
+            "hasAccessToken": access_token_present,
+            "hasIdToken": id_token_present,
+            "hasRefreshToken": refresh_token_present,
+        }),
+    );
+    emit_codex_switch_step(
+        &app,
+        &account_id,
+        "accessToken",
+        if !is_oauth_account {
+            "skipped"
+        } else if access_token_refresh_due {
+            "warning"
+        } else {
+            "running"
+        },
+        16,
+        serde_json::json!({
+            "present": access_token_present,
+            "expiresAt": access_token_expires_at,
+            "refreshDue": access_token_refresh_due,
+            "opaque": access_token_present && access_token_expires_at.is_none(),
+            "remoteCheckPending": is_oauth_account && !access_token_refresh_due,
+        }),
+    );
+    emit_codex_switch_step(
+        &app,
+        &account_id,
+        "idToken",
+        "skipped",
+        22,
+        serde_json::json!({
+            "present": id_token_present,
+            "expiresAt": id_token_expires_at,
+            "refreshDue": false,
+            "metadataOnly": is_oauth_account,
+        }),
+    );
+
     let previous_credential = read_current_codex_launch_credential_snapshot();
     logger::log_info(&format!(
         "[Codex Switch][Backend] previous credential resolved: account_id={}, elapsed_ms={}",
         account_id,
         flow_started.elapsed().as_millis()
     ));
-    // 切换账号（写入 auth.json）
+    // 切换账号事务：先准备并验证目标凭据，通过后再按启动模式停止旧运行态并提交。
+    // 桌面模式关闭官方客户端；CLI 模式保留终端进程，仅停止受管 profile 服务。
     let switch_started = Instant::now();
-    let account = codex_account::switch_account_managed(&account_id).await?;
+    let step_app = app.clone();
+    let step_account_id = account_id.clone();
+    if credentials_need_refresh {
+        emit_codex_switch_step(
+            &app,
+            &account_id,
+            "refreshTokens",
+            "running",
+            26,
+            serde_json::json!({
+                "required": true,
+                "hasRefreshToken": refresh_token_present,
+            }),
+        );
+    } else {
+        emit_codex_switch_step(
+            &app,
+            &account_id,
+            "refreshTokens",
+            "skipped",
+            30,
+            serde_json::json!({ "required": false }),
+        );
+    }
+    let before_commit = move || {
+        let step_app = step_app.clone();
+        let step_account_id = step_account_id.clone();
+        async move {
+            if credentials_need_refresh {
+                let prepared_account = codex_account::load_account(&step_account_id);
+                emit_codex_switch_step(
+                    &step_app,
+                    &step_account_id,
+                    "refreshTokens",
+                    "completed",
+                    40,
+                    serde_json::json!({
+                        "required": true,
+                        "tokenGenerationChanged": prepared_account.as_ref().is_some_and(|account| {
+                            account.token_generation > initial_token_generation
+                        }),
+                        "accessTokenExpiresAt": prepared_account.as_ref().and_then(|account| {
+                            codex_oauth::jwt_token_expiration_timestamp(
+                                &account.tokens.access_token,
+                            )
+                        }),
+                        "idTokenExpiresAt": prepared_account.as_ref().and_then(|account| {
+                            codex_oauth::jwt_token_expiration_timestamp(&account.tokens.id_token)
+                        }),
+                    }),
+                );
+            }
+            emit_codex_switch_step(
+                &step_app,
+                &step_account_id,
+                "accessToken",
+                if is_oauth_account {
+                    "completed"
+                } else {
+                    "skipped"
+                },
+                42,
+                serde_json::json!({
+                    "present": access_token_present,
+                    "expiresAt": codex_account::load_account(&step_account_id).as_ref().and_then(|account| {
+                        codex_oauth::jwt_token_expiration_timestamp(&account.tokens.access_token)
+                    }),
+                    "refreshDue": false,
+                    "opaque": access_token_present && access_token_expires_at.is_none(),
+                    "remoteValidated": is_oauth_account && !skip_official_account_check,
+                    "remoteCheckSkipped": is_oauth_account && skip_official_account_check,
+                }),
+            );
+            emit_codex_switch_step(
+                &step_app,
+                &step_account_id,
+                "stopRuntime",
+                "running",
+                44,
+                serde_json::json!({}),
+            );
+            stop_default_codex_runtime_before_auth_commit().await?;
+            emit_codex_switch_step(
+                &step_app,
+                &step_account_id,
+                "stopRuntime",
+                "completed",
+                54,
+                serde_json::json!({}),
+            );
+            emit_codex_switch_step(
+                &step_app,
+                &step_account_id,
+                "writeCredentials",
+                "running",
+                58,
+                serde_json::json!({}),
+            );
+            Ok(())
+        }
+    };
+    let switch_result = if let Some(expected_generation) = reauth_token_generation {
+        codex_account::switch_account_managed_after_reauth_with_before_commit(
+            &account_id,
+            expected_generation,
+            before_commit,
+        )
+        .await
+    } else {
+        codex_account::switch_account_managed_with_before_commit_and_revalidation_options(
+            &account_id,
+            skip_official_account_check,
+            before_commit,
+        )
+        .await
+    };
+    let account = match switch_result {
+        Ok(account) => account,
+        Err(error) => {
+            let formatted_error = codex_account::format_account_switch_error(&account_id, error);
+            let auth_failure = formatted_error.starts_with("CODEX_SWITCH_AUTH_REQUIRED:");
+            let _ = app.emit(
+                "codex:switch-progress",
+                serde_json::json!({
+                    "accountId": account_id,
+                    "type": "error",
+                    "error": formatted_error,
+                    "canRetry": !auth_failure,
+                    "canSkipOfficialCheck": !auth_failure && codex_account::official_account_check_error_can_skip(
+                        &formatted_error
+                    ),
+                }),
+            );
+            progress_guard.completed = true;
+            return Err(formatted_error);
+        }
+    };
+    if is_reauth_handoff {
+        let quota_account_id = account.id.clone();
+        tokio::spawn(async move {
+            if let Err(error) = codex_quota::refresh_account_quota(&quota_account_id).await {
+                logger::log_warn(&format!(
+                    "重新授权切号完成后刷新配额失败: account_id={}, error={}",
+                    quota_account_id, error
+                ));
+            }
+        });
+    }
     logger::log_info(&format!(
         "[Codex Switch][Backend] switch_account_managed finished: account_id={}, elapsed_ms={}, total_ms={}",
         account_id,
         switch_started.elapsed().as_millis(),
         flow_started.elapsed().as_millis()
     ));
+    emit_codex_switch_step(
+        &app,
+        &account_id,
+        "writeCredentials",
+        "completed",
+        68,
+        serde_json::json!({}),
+    );
     let account_speed = account.app_speed.clone();
     let speed_started = Instant::now();
     codex_speed::write_official_app_speed(account_speed.clone())?;
@@ -810,6 +1143,14 @@ pub async fn switch_codex_account(
         speed_started.elapsed().as_millis(),
         flow_started.elapsed().as_millis()
     ));
+    emit_codex_switch_step(
+        &app,
+        &account_id,
+        "syncSettings",
+        "running",
+        72,
+        serde_json::json!({}),
+    );
     let repair_started = Instant::now();
     repair_codex_session_visibility_after_credential_kind_change(
         "after-account-switch",
@@ -829,8 +1170,15 @@ pub async fn switch_codex_account(
 
     // 同步更新 Codex 默认实例的绑定账号（不同步到 Antigravity，因为账号体系不同）
     let default_settings_started = Instant::now();
+    let default_bind_account_id =
+        if crate::modules::codex_local_access::account_requires_provider_gateway(&account) {
+            crate::modules::codex_instance::provider_gateway_bind_account_id(&account.id)
+                .unwrap_or_else(|| account.id.clone())
+        } else {
+            account.id.clone()
+        };
     if let Err(e) = crate::modules::codex_instance::update_default_settings(
-        Some(Some(account_id.clone())),
+        Some(Some(default_bind_account_id.clone())),
         None,
         Some(false),
         None,
@@ -840,7 +1188,7 @@ pub async fn switch_codex_account(
     } else {
         logger::log_info(&format!(
             "已同步更新 Codex 默认实例绑定账号: {}",
-            account_id
+            default_bind_account_id
         ));
     }
     if let Err(e) = crate::modules::codex_instance::update_default_app_speed(account_speed) {
@@ -853,7 +1201,6 @@ pub async fn switch_codex_account(
         flow_started.elapsed().as_millis()
     ));
 
-    let user_config = config::get_user_config();
     apply_codex_switch_auth_projections(&account, &user_config);
 
     // Full #1404: optional auto SSH sync after switch (hash-verified remote projection + app-server reload).
@@ -875,28 +1222,65 @@ pub async fn switch_codex_account(
         let _ = app.emit("codex:ssh-sync-result", &ssh_sync);
     }
 
-    if user_config.codex_launch_on_switch {
+    emit_codex_switch_step(
+        &app,
+        &account_id,
+        "syncSettings",
+        "completed",
+        82,
+        serde_json::json!({}),
+    );
+
+    if launch_after_switch {
+        emit_codex_switch_step(
+            &app,
+            &account_id,
+            "startClient",
+            "running",
+            86,
+            serde_json::json!({}),
+        );
         let launch_started = Instant::now();
         #[cfg(target_os = "macos")]
         if process::is_codex_running() {
             logger::log_info("检测到 Codex 正在运行，将按默认实例 PID 逻辑重启");
         }
-        match crate::commands::codex_instance::codex_start_default_with_prepared_profile(
-            app.clone(),
-        )
-        .await
-        {
-            Ok(_) => {}
-            Err(e) => {
-                logger::log_warn(&format!("Codex 启动失败: {}", e));
-                if e.starts_with("APP_PATH_NOT_FOUND:") {
-                    let _ = app.emit(
-                        "app:path_missing",
-                        serde_json::json!({ "app": "codex", "retry": { "kind": "default" } }),
-                    );
+        let launch_error =
+            match crate::commands::codex_instance::codex_start_default_with_prepared_profile(
+                app.clone(),
+                skip_official_account_check,
+                false,
+            )
+            .await
+            {
+                Ok(_) => None,
+                Err(e) => {
+                    logger::log_warn(&format!("Codex 启动失败: {}", e));
+                    if e.starts_with("APP_PATH_NOT_FOUND:") {
+                        let _ = app.emit(
+                            "app:path_missing",
+                            serde_json::json!({ "app": "codex", "retry": { "kind": "default" } }),
+                        );
+                    }
+                    Some(e)
                 }
-            }
-        }
+            };
+        emit_codex_switch_step(
+            &app,
+            &account_id,
+            "startClient",
+            if launch_error.is_some() {
+                "error"
+            } else {
+                "completed"
+            },
+            96,
+            serde_json::json!({
+                "error": launch_error,
+                "canRetry": launch_error.is_some(),
+                "canSkipOfficialCheck": false,
+            }),
+        );
         logger::log_info(&format!(
             "[Codex Switch][Backend] codex_start_default_with_prepared_profile finished: account_id={}, elapsed_ms={}, total_ms={}",
             account_id,
@@ -905,6 +1289,14 @@ pub async fn switch_codex_account(
         ));
     } else {
         logger::log_info("已关闭切换 Codex 时自动启动 Codex App");
+        emit_codex_switch_step(
+            &app,
+            &account_id,
+            "startClient",
+            "skipped",
+            96,
+            serde_json::json!({ "launchDisabled": true }),
+        );
     }
 
     let restart_specified_started = Instant::now();
@@ -924,6 +1316,16 @@ pub async fn switch_codex_account(
         tray_started.elapsed().as_millis(),
         flow_started.elapsed().as_millis()
     ));
+    let _ = app.emit(
+        "codex:switch-progress",
+        serde_json::json!({
+            "accountId": account_id,
+            "type": "complete",
+            "stage": "completed",
+            "progress": 100,
+        }),
+    );
+    progress_guard.completed = true;
     Ok(account)
 }
 
@@ -938,7 +1340,8 @@ async fn run_codex_post_refresh_checks(app: &AppHandle) {
     match codex_account::pick_auto_switch_target_if_needed() {
         Ok(Some(target)) => {
             let target_id = target.id.clone();
-            match switch_codex_account(app.clone(), target_id.clone(), None).await {
+            match switch_codex_account(app.clone(), target_id.clone(), None, None, None, None).await
+            {
                 Ok(switched_account) => {
                     logger::log_info(&format!(
                         "[AutoSwitch][Codex] 自动切号完成: target_id={}, email={}",
@@ -1178,7 +1581,7 @@ pub async fn import_codex_access_token_account(
         .ok_or_else(|| "Account could not be loaded after import".to_string())
 }
 
-/// 从本地 auth.json 导入账号
+/// 从官方 Codex 本机凭据存储导入账号（auth.json / macOS Keychain）
 #[tauri::command]
 pub async fn import_codex_from_local(app: AppHandle) -> Result<CodexAccount, String> {
     let account = codex_account::import_from_local()?;
@@ -1375,12 +1778,31 @@ async fn save_codex_oauth_tokens(
         codex_account::upsert_account(tokens)?
     };
 
-    if let Err(e) = codex_quota::refresh_account_quota(&account.id).await {
-        logger::log_error(&format!("刷新配额失败: {}", e));
+    // 旧官方客户端可能仍持有同一账号的旧 auth.json。普通新增授权使用刚落库的
+    // 凭据直接查询配额，避免 live authority 把新 Token 覆盖回旧 Token；重新授权
+    // 则等自动切号提交完成后再按正常流程刷新。
+    if reauth_account_id.is_none() {
+        if let Err(e) = codex_quota::refresh_freshly_authorized_account_quota(
+            &account.id,
+            account.token_generation,
+        )
+        .await
+        {
+            logger::log_error(&format!("刷新配额失败: {}", e));
+        }
     }
 
     let loaded =
         codex_account::load_account(&account.id).ok_or_else(|| "账号保存后无法读取".to_string())?;
+    if reauth_account_id.is_some() {
+        if let Err(error) = codex_account::sync_bound_oauth_consumers_after_reauth(&loaded.id).await
+        {
+            logger::log_warn(&format!(
+                "OAuth 重新授权后同步绑定消费者失败，保留已保存授权: account_id={}, error={}",
+                loaded.id, error
+            ));
+        }
+    }
     logger::log_info(&format!(
         "Codex OAuth 账号已保存: account_id={}, email={}",
         loaded.id, loaded.email
@@ -1400,6 +1822,15 @@ pub async fn codex_oauth_login_start(
         response.login_id
     ));
     Ok(response)
+}
+
+/// OAuth：使用官方设备授权流程（无本地回调端口）
+#[tauri::command]
+pub async fn codex_oauth_device_auth_start(
+    app_handle: AppHandle,
+) -> Result<codex_oauth::CodexDeviceAuthStartResponse, String> {
+    logger::log_info("Codex OAuth device-auth 命令触发");
+    codex_oauth::start_device_auth(app_handle).await
 }
 
 /// OAuth：在内置无痕 WebView 中打开当前授权地址
@@ -1518,6 +1949,7 @@ pub fn add_codex_account_with_api_key(
     api_model_vision_support: Option<std::collections::HashMap<String, bool>>,
     api_vision_routing_model: Option<String>,
     account_name: Option<String>,
+    api_model_context_windows: Option<std::collections::HashMap<String, i64>>,
 ) -> Result<CodexAccount, String> {
     let account = codex_account::upsert_api_key_account(
         api_key,
@@ -1533,6 +1965,7 @@ pub fn add_codex_account_with_api_key(
         api_model_vision_support.unwrap_or_default(),
         api_vision_routing_model,
         account_name,
+        api_model_context_windows,
     )?;
     codex_account::load_account(&account.id).ok_or_else(|| "账号保存后无法读取".to_string())
 }
@@ -1557,6 +1990,8 @@ pub fn update_codex_api_key_credentials(
     api_supports_vision: Option<bool>,
     api_model_vision_support: Option<std::collections::HashMap<String, bool>>,
     api_vision_routing_model: Option<String>,
+    account_name: Option<String>,
+    api_model_context_windows: Option<std::collections::HashMap<String, i64>>,
 ) -> Result<CodexAccount, String> {
     codex_account::update_api_key_credentials(
         &account_id,
@@ -1572,6 +2007,8 @@ pub fn update_codex_api_key_credentials(
         api_supports_vision.unwrap_or(false),
         api_model_vision_support.unwrap_or_default(),
         api_vision_routing_model,
+        account_name,
+        api_model_context_windows,
     )
 }
 
@@ -1588,6 +2025,7 @@ pub async fn sync_codex_api_key_provider_accounts(
     api_supports_vision: Option<bool>,
     api_model_vision_support: Option<std::collections::HashMap<String, bool>>,
     api_vision_routing_model: Option<String>,
+    api_model_context_windows: Option<std::collections::HashMap<String, i64>>,
 ) -> Result<usize, String> {
     tauri::async_runtime::spawn_blocking(move || {
         codex_account::sync_api_key_provider_accounts(
@@ -1602,6 +2040,7 @@ pub async fn sync_codex_api_key_provider_accounts(
             api_supports_vision.unwrap_or(false),
             api_model_vision_support.unwrap_or_default(),
             api_vision_routing_model,
+            api_model_context_windows,
         )
     })
     .await
@@ -1625,6 +2064,57 @@ pub async fn update_codex_account_tags(
 }
 
 #[tauri::command]
+pub async fn update_codex_accounts_fingerprint_mode(
+    account_ids: Vec<String>,
+    mode: String,
+) -> Result<Vec<CodexAccount>, String> {
+    codex_account::update_accounts_fingerprint_mode(&account_ids, mode)
+}
+
+#[tauri::command]
+pub async fn update_codex_account_client_policy(
+    account_id: String,
+    codex_cli_only: bool,
+    allow_app_server: bool,
+) -> Result<CodexAccount, String> {
+    codex_account::update_account_client_policy(&account_id, codex_cli_only, allow_app_server)
+}
+
+#[tauri::command]
+pub async fn update_codex_account_instance_access(
+    account_id: String,
+    access_mode: Option<String>,
+    startup_model: Option<String>,
+) -> Result<CodexAccount, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        codex_account::update_account_instance_access(&account_id, access_mode, startup_model)
+    })
+    .await
+    .map_err(|error| format!("保存 DeepSeek 接入方式失败: {}", error))?
+}
+
+#[tauri::command]
+pub async fn update_codex_account_api_model_mappings(
+    account_id: String,
+    mappings: Vec<CodexApiModelMapping>,
+    api_model_context_windows: Option<std::collections::HashMap<String, i64>>,
+) -> Result<CodexAccount, String> {
+    let account = tauri::async_runtime::spawn_blocking(move || {
+        codex_account::update_account_api_model_mappings(
+            &account_id,
+            mappings,
+            api_model_context_windows,
+        )
+    })
+    .await
+    .map_err(|error| format!("保存模型映射失败: {}", error))??;
+    if codex_local_access::collection_contains_account(&account.id) {
+        codex_local_access::trigger_gateway_reload_in_background("保存账号模型映射");
+    }
+    Ok(account)
+}
+
+#[tauri::command]
 pub async fn update_codex_account_note(
     account_id: String,
     note: Option<String>,
@@ -1632,6 +2122,7 @@ pub async fn update_codex_account_note(
     account_password: Option<String>,
     phone_number: Option<String>,
     mail_url: Option<String>,
+    chatgpt_account_id: Option<String>,
 ) -> Result<CodexAccount, String> {
     codex_account::update_account_note(
         &account_id,
@@ -1642,6 +2133,7 @@ pub async fn update_codex_account_note(
             phone_number,
             mail_url,
         },
+        chatgpt_account_id,
     )
 }
 
@@ -1942,6 +2434,91 @@ fn codex_model_provider_usage_url(base_url: &str) -> Result<String, String> {
     Ok(url.to_string())
 }
 
+fn codex_model_provider_deepseek_balance_url(base_url: &str) -> Result<Option<String>, String> {
+    let mut url = reqwest::Url::parse(base_url.trim())
+        .map_err(|_| "PROVIDER_BASE_URL_INVALID".to_string())?;
+    if url.scheme() != "https"
+        || !url
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("api.deepseek.com"))
+    {
+        return Ok(None);
+    }
+    url.set_path("/user/balance");
+    url.set_query(None);
+    Ok(Some(url.to_string()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodexTokenPlanProvider {
+    MiniMax,
+    Zhipu,
+}
+
+fn codex_model_provider_token_plan_provider(
+    base_url: &str,
+) -> Result<Option<CodexTokenPlanProvider>, String> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return Err("PROVIDER_BASE_URL_INVALID".to_string());
+    }
+    let url = reqwest::Url::parse(trimmed).map_err(|_| "PROVIDER_BASE_URL_INVALID".to_string())?;
+    match url.scheme() {
+        "http" | "https" => {}
+        _ => return Err("PROVIDER_BASE_URL_INVALID".to_string()),
+    }
+    let Some(host) = url.host_str() else {
+        return Ok(None);
+    };
+    let host = host.to_ascii_lowercase();
+    if matches!(
+        host.as_str(),
+        "api.minimaxi.com" | "www.minimaxi.com" | "api.minimax.io" | "www.minimax.io"
+    ) {
+        return Ok(Some(CodexTokenPlanProvider::MiniMax));
+    }
+    if matches!(
+        host.as_str(),
+        "open.bigmodel.cn" | "bigmodel.cn" | "api.z.ai" | "z.ai"
+    ) {
+        return Ok(Some(CodexTokenPlanProvider::Zhipu));
+    }
+    Ok(None)
+}
+
+fn codex_model_provider_token_plan_urls(
+    base_url: &str,
+    provider: CodexTokenPlanProvider,
+) -> Result<Vec<String>, String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("PROVIDER_BASE_URL_INVALID".to_string());
+    }
+    let mut url =
+        reqwest::Url::parse(trimmed).map_err(|_| "PROVIDER_BASE_URL_INVALID".to_string())?;
+    match url.scheme() {
+        "http" | "https" => {}
+        _ => return Err("PROVIDER_BASE_URL_INVALID".to_string()),
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    let endpoints: &[&str] = match provider {
+        CodexTokenPlanProvider::MiniMax => &[
+            "/v1/token_plan/remains",
+            "/v1/api/openplatform/coding_plan/remains",
+        ],
+        CodexTokenPlanProvider::Zhipu => &["/api/monitor/usage/quota/limit"],
+    };
+    Ok(endpoints
+        .iter()
+        .map(|endpoint| {
+            let mut candidate = url.clone();
+            candidate.set_path(endpoint);
+            candidate.to_string()
+        })
+        .collect())
+}
+
 fn codex_model_provider_new_api_billing_url(
     base_url: &str,
     endpoint: &str,
@@ -2102,13 +2679,20 @@ fn emit_model_provider_chat_test_progress(
 
 fn normalize_model_provider_wire_api(value: Option<&str>, base_url: &str) -> String {
     match value.map(str::trim) {
-        Some("chat_completions") => return "chat_completions".to_string(),
+        Some("chat_completions") | Some("chat") => return "chat_completions".to_string(),
         Some("responses") => return "responses".to_string(),
         _ => {}
     }
+    // DeepSeek defaults to official Responses when the caller did not choose a protocol.
+    if reqwest::Url::parse(base_url.trim())
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .is_some_and(|host| host.eq_ignore_ascii_case("api.deepseek.com"))
+    {
+        return "responses".to_string();
+    }
     let lower = base_url.trim().to_ascii_lowercase();
     if lower.contains("/chat/completions")
-        || lower.contains("api.deepseek.com")
         || lower.contains("api.moonshot.cn")
         || lower.contains("api.siliconflow.cn")
         || lower.contains("api.siliconflow.com")
@@ -2475,7 +3059,9 @@ fn json_f64_at(value: &serde_json::Value, path: &[&str]) -> Option<f64> {
     for key in path {
         current = current.get(*key)?;
     }
-    current.as_f64()
+    current
+        .as_f64()
+        .or_else(|| current.as_str()?.trim().parse::<f64>().ok())
 }
 
 fn json_i64_at(value: &serde_json::Value, path: &[&str]) -> Option<i64> {
@@ -2601,6 +3187,470 @@ fn summarize_model_provider_usage(
         latency_ms,
         details,
     }
+}
+
+fn summarize_deepseek_balance(
+    body: &serde_json::Value,
+    latency_ms: u64,
+) -> CodexModelProviderUsageSummary {
+    let is_available = json_bool_at(body, &["is_available"]).unwrap_or(false);
+    let balance_info = body
+        .get("balance_infos")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| {
+                    json_string_at(item, &["currency"])
+                        .is_some_and(|currency| currency.eq_ignore_ascii_case("CNY"))
+                })
+                .or_else(|| items.first())
+        });
+    let currency = balance_info.and_then(|item| json_string_at(item, &["currency"]));
+    let total_balance = balance_info.and_then(|item| json_f64_at(item, &["total_balance"]));
+    let mut details = Vec::new();
+    push_usage_detail(
+        &mut details,
+        "isAvailable",
+        "Available",
+        Some(is_available.to_string()),
+    );
+    push_usage_detail(&mut details, "currency", "Currency", currency.clone());
+    for (key, label) in [
+        ("total_balance", "Total Balance"),
+        ("granted_balance", "Granted Balance"),
+        ("topped_up_balance", "Topped-up Balance"),
+    ] {
+        push_usage_detail(
+            &mut details,
+            match key {
+                "total_balance" => "totalBalance",
+                "granted_balance" => "grantedBalance",
+                _ => "toppedUpBalance",
+            },
+            label,
+            balance_info
+                .and_then(|item| json_f64_at(item, &[key]))
+                .map(format_usage_number),
+        );
+    }
+
+    CodexModelProviderUsageSummary {
+        mode: Some("deepseek".to_string()),
+        is_valid: Some(is_available),
+        status: Some(
+            if is_available {
+                "available"
+            } else {
+                "unavailable"
+            }
+            .to_string(),
+        ),
+        plan_name: None,
+        remaining: total_balance,
+        balance: total_balance,
+        unit: currency,
+        quota_unlimited: None,
+        quota_limit: None,
+        quota_used: None,
+        quota_remaining: total_balance,
+        today_requests: None,
+        today_total_tokens: None,
+        today_cost: None,
+        total_requests: None,
+        total_total_tokens: None,
+        total_cost: None,
+        model_stats_count: 0,
+        latency_ms,
+        details,
+    }
+}
+
+fn json_f64_field(value: &serde_json::Value, keys: &[&str]) -> Option<f64> {
+    keys.iter().find_map(|key| {
+        value.get(*key).and_then(|current| {
+            current
+                .as_f64()
+                .or_else(|| current.as_str()?.trim().parse::<f64>().ok())
+        })
+    })
+}
+
+fn json_string_field(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        value
+            .get(*key)
+            .and_then(|current| current.as_str())
+            .map(str::trim)
+            .filter(|current| !current.is_empty())
+            .map(ToOwned::to_owned)
+    })
+}
+
+fn json_timestamp_seconds(value: &serde_json::Value) -> Option<i64> {
+    if let Some(number) = value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse::<f64>().ok())
+    {
+        if !number.is_finite() || number <= 0.0 {
+            return None;
+        }
+        let seconds = if number > 10_000_000_000.0 {
+            number / 1000.0
+        } else {
+            number
+        };
+        return Some(seconds.floor() as i64);
+    }
+    value
+        .as_str()
+        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text.trim()).ok())
+        .map(|date| date.timestamp())
+}
+
+fn json_timestamp_field(value: &serde_json::Value, keys: &[&str]) -> Option<i64> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(json_timestamp_seconds))
+}
+
+fn clamp_usage_percent(value: f64) -> f64 {
+    value.clamp(0.0, 100.0)
+}
+
+fn token_plan_payload(body: &serde_json::Value) -> &serde_json::Value {
+    body.get("data")
+        .filter(|value| value.is_object())
+        .unwrap_or(body)
+}
+
+fn token_plan_remaining_percent(remaining: Option<f64>, total: Option<f64>) -> Option<f64> {
+    match (remaining, total) {
+        (Some(remaining), Some(total)) if total > 0.0 => {
+            Some(clamp_usage_percent((remaining / total) * 100.0))
+        }
+        _ => None,
+    }
+}
+
+fn summarize_minimax_token_plan_usage(
+    body: &serde_json::Value,
+    latency_ms: u64,
+) -> Result<CodexModelProviderUsageSummary, String> {
+    let payload = token_plan_payload(body);
+    let model_remains = payload
+        .get("model_remains")
+        .and_then(serde_json::Value::as_array);
+    let model = model_remains
+        .and_then(|models| {
+            models
+                .iter()
+                .find(|item| {
+                    json_string_field(item, &["model_name", "modelName"])
+                        .is_some_and(|name| name.to_ascii_lowercase().starts_with("minimax-m"))
+                })
+                .or_else(|| models.first())
+        })
+        .unwrap_or(payload);
+
+    let model_name = json_string_field(model, &["model_name", "modelName"]);
+    let plan_name = json_string_field(payload, &["plan_name", "planName"])
+        .or_else(|| json_string_field(body, &["plan_name", "planName"]))
+        .or_else(|| Some("MiniMax Token Plan".to_string()));
+    let interval_total = json_f64_field(
+        model,
+        &["current_interval_total_count", "currentIntervalTotalCount"],
+    );
+    let interval_remaining = json_f64_field(
+        model,
+        &[
+            "current_interval_usage_count",
+            "currentIntervalUsageCount",
+            "current_interval_remaining",
+            "currentIntervalRemaining",
+        ],
+    );
+    let interval_remaining_percent = json_f64_field(
+        model,
+        &[
+            "current_interval_remaining_percent",
+            "currentIntervalRemainingPercent",
+            "remaining_percent",
+            "remainingPercent",
+        ],
+    )
+    .map(clamp_usage_percent)
+    .or_else(|| token_plan_remaining_percent(interval_remaining, interval_total));
+    let weekly_total = json_f64_field(
+        model,
+        &["current_weekly_total_count", "currentWeeklyTotalCount"],
+    );
+    let weekly_remaining = json_f64_field(
+        model,
+        &[
+            "current_weekly_usage_count",
+            "currentWeeklyUsageCount",
+            "current_weekly_remaining",
+            "currentWeeklyRemaining",
+        ],
+    );
+    let weekly_remaining_percent = json_f64_field(
+        model,
+        &[
+            "current_weekly_remaining_percent",
+            "currentWeeklyRemainingPercent",
+            "weekly_remaining_percent",
+            "weeklyRemainingPercent",
+        ],
+    )
+    .map(clamp_usage_percent)
+    .or_else(|| token_plan_remaining_percent(weekly_remaining, weekly_total));
+    let remaining_percent = interval_remaining_percent
+        .or(weekly_remaining_percent)
+        .ok_or_else(|| {
+            "PROVIDER_USAGE_PARSE_FAILED: MiniMax token plan fields missing".to_string()
+        })?;
+    let used_percent = 100.0 - remaining_percent;
+    let interval_expires_at = json_timestamp_field(model, &["end_time", "endTime"]);
+    let weekly_expires_at = json_timestamp_field(model, &["weekly_end_time", "weeklyEndTime"]);
+    let mut details = Vec::new();
+    push_usage_detail(&mut details, "planName", "Plan", plan_name.clone());
+    push_usage_detail(&mut details, "modelName", "Model", model_name);
+    push_usage_detail(
+        &mut details,
+        "remaining",
+        "Remaining",
+        Some(format_usage_number(remaining_percent)),
+    );
+    push_usage_detail(
+        &mut details,
+        "intervalRemaining",
+        "Interval Remaining",
+        interval_remaining.map(format_usage_number),
+    );
+    push_usage_detail(
+        &mut details,
+        "intervalLimit",
+        "Interval Limit",
+        interval_total.map(format_usage_number),
+    );
+    push_usage_detail(
+        &mut details,
+        "intervalRemainingPercent",
+        "Interval Remaining %",
+        interval_remaining_percent.map(format_usage_number),
+    );
+    push_usage_detail(
+        &mut details,
+        "intervalExpiresAt",
+        "Interval Reset",
+        interval_expires_at.map(|value| value.to_string()),
+    );
+    push_usage_detail(
+        &mut details,
+        "weeklyRemaining",
+        "Weekly Remaining",
+        weekly_remaining.map(format_usage_number),
+    );
+    push_usage_detail(
+        &mut details,
+        "weeklyLimit",
+        "Weekly Limit",
+        weekly_total.map(format_usage_number),
+    );
+    push_usage_detail(
+        &mut details,
+        "weeklyRemainingPercent",
+        "Weekly Remaining %",
+        weekly_remaining_percent.map(format_usage_number),
+    );
+    push_usage_detail(
+        &mut details,
+        "weeklyExpiresAt",
+        "Weekly Reset",
+        weekly_expires_at.map(|value| value.to_string()),
+    );
+    push_usage_detail(
+        &mut details,
+        "expiresAt",
+        "Next Reset",
+        interval_expires_at
+            .or(weekly_expires_at)
+            .map(|value| value.to_string()),
+    );
+
+    Ok(CodexModelProviderUsageSummary {
+        mode: Some("token_plan".to_string()),
+        is_valid: Some(remaining_percent > 0.0),
+        status: Some(if remaining_percent > 0.0 {
+            "available".to_string()
+        } else {
+            "exhausted".to_string()
+        }),
+        plan_name,
+        remaining: Some(remaining_percent),
+        balance: Some(remaining_percent),
+        unit: Some("%".to_string()),
+        quota_unlimited: None,
+        quota_limit: Some(100.0),
+        quota_used: Some(used_percent),
+        quota_remaining: Some(remaining_percent),
+        today_requests: None,
+        today_total_tokens: None,
+        today_cost: None,
+        total_requests: None,
+        total_total_tokens: None,
+        total_cost: None,
+        model_stats_count: model_remains.map_or(0, Vec::len),
+        latency_ms,
+        details,
+    })
+}
+
+fn summarize_zhipu_token_plan_usage(
+    body: &serde_json::Value,
+    latency_ms: u64,
+) -> Result<CodexModelProviderUsageSummary, String> {
+    let payload = token_plan_payload(body);
+    let mut limits: Vec<&serde_json::Value> = payload
+        .get("limits")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| {
+                    json_string_field(item, &["type"])
+                        .is_some_and(|kind| kind.eq_ignore_ascii_case("TOKENS_LIMIT"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if limits.is_empty() {
+        return Err("PROVIDER_USAGE_PARSE_FAILED: Zhipu token limit fields missing".to_string());
+    }
+    limits.sort_by_key(|item| {
+        json_timestamp_field(item, &["nextResetTime", "next_reset_time"]).unwrap_or(i64::MAX)
+    });
+
+    let mut window_data = Vec::with_capacity(limits.len());
+    for item in &limits {
+        let total = json_f64_field(*item, &["usage", "total", "limit"]);
+        let used = json_f64_field(*item, &["currentValue", "current_value", "used"]);
+        let remaining = json_f64_field(*item, &["remaining", "remain"]);
+        let used_percent = json_f64_field(*item, &["percentage", "usedPercentage"])
+            .or_else(|| match (used, total) {
+                (Some(used), Some(total)) if total > 0.0 => Some((used / total) * 100.0),
+                _ => None,
+            })
+            .map(clamp_usage_percent)
+            .ok_or_else(|| {
+                "PROVIDER_USAGE_PARSE_FAILED: Zhipu token percentage missing".to_string()
+            })?;
+        let remaining_percent = clamp_usage_percent(100.0 - used_percent);
+        let reset_at = json_timestamp_field(item, &["nextResetTime", "next_reset_time"]);
+        window_data.push((
+            total,
+            used,
+            remaining,
+            used_percent,
+            remaining_percent,
+            reset_at,
+        ));
+    }
+
+    let primary = window_data.first().copied().ok_or_else(|| {
+        "PROVIDER_USAGE_PARSE_FAILED: Zhipu token limit fields missing".to_string()
+    })?;
+    let remaining_percent = primary.4;
+    let plan_name =
+        json_string_field(payload, &["level", "planName"]).or_else(|| Some("ZHIPU".to_string()));
+    let mut details = Vec::new();
+    push_usage_detail(&mut details, "planName", "Plan", plan_name.clone());
+    push_usage_detail(
+        &mut details,
+        "remaining",
+        "Remaining",
+        Some(format_usage_number(remaining_percent)),
+    );
+    push_usage_detail(
+        &mut details,
+        "expiresAt",
+        "Next Reset",
+        primary.5.map(|value| value.to_string()),
+    );
+    for (index, (total, used, remaining, used_percent, remaining_percent, reset_at)) in
+        window_data.into_iter().enumerate()
+    {
+        let prefix = if index == 0 {
+            "interval"
+        } else if index == 1 {
+            "weekly"
+        } else {
+            "window"
+        };
+        push_usage_detail(
+            &mut details,
+            &format!("{}Limit", prefix),
+            &format!("{} Limit", prefix),
+            total.map(format_usage_number),
+        );
+        push_usage_detail(
+            &mut details,
+            &format!("{}Used", prefix),
+            &format!("{} Used", prefix),
+            used.map(format_usage_number),
+        );
+        push_usage_detail(
+            &mut details,
+            &format!("{}Remaining", prefix),
+            &format!("{} Remaining", prefix),
+            remaining.map(format_usage_number),
+        );
+        push_usage_detail(
+            &mut details,
+            &format!("{}UsedPercent", prefix),
+            &format!("{} Used %", prefix),
+            Some(format_usage_number(used_percent)),
+        );
+        push_usage_detail(
+            &mut details,
+            &format!("{}RemainingPercent", prefix),
+            &format!("{} Remaining %", prefix),
+            Some(format_usage_number(remaining_percent)),
+        );
+        push_usage_detail(
+            &mut details,
+            &format!("{}ExpiresAt", prefix),
+            &format!("{} Reset", prefix),
+            reset_at.map(|value| value.to_string()),
+        );
+    }
+
+    Ok(CodexModelProviderUsageSummary {
+        mode: Some("token_plan".to_string()),
+        is_valid: Some(remaining_percent > 0.0),
+        status: Some(if remaining_percent > 0.0 {
+            "available".to_string()
+        } else {
+            "exhausted".to_string()
+        }),
+        plan_name,
+        remaining: Some(remaining_percent),
+        balance: Some(remaining_percent),
+        unit: Some("%".to_string()),
+        quota_unlimited: None,
+        quota_limit: Some(100.0),
+        quota_used: Some(100.0 - remaining_percent),
+        quota_remaining: Some(remaining_percent),
+        today_requests: None,
+        today_total_tokens: None,
+        today_cost: None,
+        total_requests: None,
+        total_total_tokens: None,
+        total_cost: None,
+        model_stats_count: limits.len(),
+        latency_ms,
+        details,
+    })
 }
 
 fn format_usage_number(value: f64) -> String {
@@ -3052,6 +4102,14 @@ pub async fn codex_query_model_provider_usage(
         .build()
         .map_err(|e| format!("CREATE_HTTP_CLIENT_FAILED: {}", e))?;
 
+    if let Some(provider) = codex_model_provider_token_plan_provider(&base_url)? {
+        return query_token_plan_model_provider_usage(&client, &base_url, key, provider).await;
+    }
+
+    if let Some(url) = codex_model_provider_deepseek_balance_url(&base_url)? {
+        return query_deepseek_model_provider_balance(&client, &url, key).await;
+    }
+
     let requested_type = integration_type
         .as_deref()
         .map(str::trim)
@@ -3075,6 +4133,100 @@ pub async fn codex_query_model_provider_usage(
             }
         }
     }
+}
+
+async fn query_deepseek_model_provider_balance(
+    client: &reqwest::Client,
+    url: &str,
+    key: &str,
+) -> Result<CodexModelProviderUsageSummary, String> {
+    let started = Instant::now();
+    let response = client
+        .get(url)
+        .bearer_auth(key)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("PROVIDER_USAGE_NETWORK_FAILED: {}", e))?;
+    let latency_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "PROVIDER_USAGE_HTTP_{}: {}",
+            status.as_u16(),
+            text.chars().take(300).collect::<String>()
+        ));
+    }
+    let parsed = serde_json::from_str::<serde_json::Value>(&text)
+        .map_err(|e| format!("PROVIDER_USAGE_PARSE_FAILED: {}", e))?;
+    Ok(summarize_deepseek_balance(&parsed, latency_ms))
+}
+
+async fn query_token_plan_model_provider_usage(
+    client: &reqwest::Client,
+    base_url: &str,
+    key: &str,
+    provider: CodexTokenPlanProvider,
+) -> Result<CodexModelProviderUsageSummary, String> {
+    let urls = codex_model_provider_token_plan_urls(base_url, provider)?;
+    let mut last_not_found = None;
+    let mut last_parse_error = None;
+    for url in urls {
+        let started = Instant::now();
+        let request = client
+            .get(&url)
+            .header(reqwest::header::ACCEPT, "application/json");
+        let response = match provider {
+            CodexTokenPlanProvider::MiniMax => request.bearer_auth(key).send().await,
+            CodexTokenPlanProvider::Zhipu => {
+                request
+                    .header(reqwest::header::AUTHORIZATION, key)
+                    .send()
+                    .await
+            }
+        }
+        .map_err(|e| format!("PROVIDER_USAGE_NETWORK_FAILED: {}", e))?;
+        let latency_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            last_not_found = Some(format!(
+                "PROVIDER_USAGE_HTTP_404: {}",
+                text.chars().take(300).collect::<String>()
+            ));
+            continue;
+        }
+        if !status.is_success() {
+            return Err(format!(
+                "PROVIDER_USAGE_HTTP_{}: {}",
+                status.as_u16(),
+                text.chars().take(300).collect::<String>()
+            ));
+        }
+        let parsed = serde_json::from_str::<serde_json::Value>(&text)
+            .map_err(|e| format!("PROVIDER_USAGE_PARSE_FAILED: {}", e))?;
+        let summary = match provider {
+            CodexTokenPlanProvider::MiniMax => {
+                summarize_minimax_token_plan_usage(&parsed, latency_ms)
+            }
+            CodexTokenPlanProvider::Zhipu => summarize_zhipu_token_plan_usage(&parsed, latency_ms),
+        };
+        match summary {
+            Ok(summary) => return Ok(summary),
+            Err(error)
+                if provider == CodexTokenPlanProvider::MiniMax
+                    && error.starts_with("PROVIDER_USAGE_PARSE_FAILED") =>
+            {
+                last_parse_error = Some(error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_parse_error
+        .or(last_not_found)
+        .unwrap_or_else(|| "PROVIDER_USAGE_HTTP_404: token plan endpoint not found".to_string()))
 }
 
 async fn query_new_api_model_provider_usage(
@@ -3184,6 +4336,7 @@ pub async fn codex_local_access_save_accounts(
     account_ids: Vec<String>,
     restrict_free_accounts: Option<bool>,
     backup_account_ids: Option<Vec<String>>,
+    preferred_account_ids: Option<Vec<String>>,
     session_affinity: Option<bool>,
     session_affinity_ttl_ms: Option<i64>,
 ) -> Result<CodexLocalAccessState, String> {
@@ -3191,6 +4344,7 @@ pub async fn codex_local_access_save_accounts(
         account_ids,
         restrict_free_accounts.unwrap_or(true),
         backup_account_ids,
+        preferred_account_ids,
         session_affinity,
         session_affinity_ttl_ms,
     )
@@ -3283,8 +4437,20 @@ pub async fn codex_local_access_query_stats(
 }
 
 #[tauri::command]
+pub async fn codex_local_access_query_account_window_stats(
+    queries: Vec<CodexLocalAccessAccountWindowQuery>,
+) -> Result<Vec<CodexLocalAccessAccountWindowStats>, String> {
+    codex_local_access::query_local_access_account_window_stats(queries).await
+}
+
+#[tauri::command]
 pub async fn codex_local_access_prepare_restart() -> Result<CodexLocalAccessState, String> {
     codex_local_access::prepare_local_access_gateway_for_restart().await
+}
+
+#[tauri::command]
+pub async fn codex_local_access_restart_sidecar() -> Result<CodexLocalAccessState, String> {
+    codex_local_access::restart_local_access_sidecar().await
 }
 
 #[tauri::command]
@@ -3433,6 +4599,7 @@ pub async fn codex_local_access_update_api_key(
     model_prefix: Option<String>,
     allowed_models: Option<Vec<String>>,
     excluded_models: Option<Vec<String>>,
+    token_limit: Option<u64>,
     account_ids: Option<Vec<String>>,
     inherit_account_pool: Option<bool>,
 ) -> Result<CodexLocalAccessState, String> {
@@ -3443,6 +4610,7 @@ pub async fn codex_local_access_update_api_key(
         model_prefix,
         allowed_models,
         excluded_models,
+        token_limit,
         account_ids,
         inherit_account_pool,
     )
@@ -3572,6 +4740,8 @@ pub async fn codex_local_access_activate(
         }
         match crate::commands::codex_instance::codex_start_default_with_prepared_profile(
             app.clone(),
+            false,
+            true,
         )
         .await
         {
@@ -3726,5 +4896,187 @@ mod tests {
                 .as_deref(),
             Some("custom-model")
         );
+    }
+
+    #[test]
+    fn deepseek_defaults_to_native_responses_when_unspecified() {
+        assert_eq!(
+            normalize_model_provider_wire_api(None, "https://api.deepseek.com/v1"),
+            "responses"
+        );
+        assert_eq!(
+            normalize_model_provider_wire_api(
+                Some("chat_completions"),
+                "https://api.deepseek.com/v1",
+            ),
+            "chat_completions"
+        );
+        assert_eq!(
+            normalize_model_provider_wire_api(Some("responses"), "https://api.deepseek.com/v1"),
+            "responses"
+        );
+    }
+
+    #[test]
+    fn deepseek_balance_url_ignores_optional_v1_path() {
+        assert_eq!(
+            codex_model_provider_deepseek_balance_url("https://api.deepseek.com/v1")
+                .expect("valid URL")
+                .as_deref(),
+            Some("https://api.deepseek.com/user/balance")
+        );
+        assert_eq!(
+            codex_model_provider_deepseek_balance_url("https://example.com/v1").expect("valid URL"),
+            None
+        );
+    }
+
+    #[test]
+    fn deepseek_balance_prefers_cny_and_parses_string_amounts() {
+        let summary = summarize_deepseek_balance(
+            &serde_json::json!({
+                "is_available": true,
+                "balance_infos": [
+                    {
+                        "currency": "USD",
+                        "total_balance": "9.00",
+                        "granted_balance": "1.00",
+                        "topped_up_balance": "8.00"
+                    },
+                    {
+                        "currency": "CNY",
+                        "total_balance": "110.00",
+                        "granted_balance": "10.00",
+                        "topped_up_balance": "100.00"
+                    }
+                ]
+            }),
+            12,
+        );
+
+        assert_eq!(summary.mode.as_deref(), Some("deepseek"));
+        assert_eq!(summary.unit.as_deref(), Some("CNY"));
+        assert_eq!(summary.balance, Some(110.0));
+        assert_eq!(summary.is_valid, Some(true));
+        assert!(summary
+            .details
+            .iter()
+            .any(|detail| detail.key == "grantedBalance" && detail.value == "10"));
+    }
+
+    #[test]
+    fn token_plan_provider_detection_uses_known_hosts() {
+        assert_eq!(
+            codex_model_provider_token_plan_provider("https://api.minimaxi.com/v1")
+                .expect("valid URL"),
+            Some(CodexTokenPlanProvider::MiniMax)
+        );
+        assert_eq!(
+            codex_model_provider_token_plan_provider("https://open.bigmodel.cn/api/coding/paas/v4")
+                .expect("valid URL"),
+            Some(CodexTokenPlanProvider::Zhipu)
+        );
+        assert_eq!(
+            codex_model_provider_token_plan_provider("https://example.com/v1").expect("valid URL"),
+            None
+        );
+    }
+
+    #[test]
+    fn token_plan_urls_ignore_provider_version_path() {
+        assert_eq!(
+            codex_model_provider_token_plan_urls(
+                "https://api.minimaxi.com/v1",
+                CodexTokenPlanProvider::MiniMax,
+            )
+            .expect("valid URL"),
+            vec![
+                "https://api.minimaxi.com/v1/token_plan/remains",
+                "https://api.minimaxi.com/v1/api/openplatform/coding_plan/remains",
+            ]
+        );
+        assert_eq!(
+            codex_model_provider_token_plan_urls(
+                "https://api.z.ai/api/coding/paas/v4",
+                CodexTokenPlanProvider::Zhipu,
+            )
+            .expect("valid URL"),
+            vec!["https://api.z.ai/api/monitor/usage/quota/limit"]
+        );
+    }
+
+    #[test]
+    fn minimax_token_plan_prefers_remaining_percent_for_time_windows() {
+        let summary = summarize_minimax_token_plan_usage(
+            &serde_json::json!({
+                "model_remains": [{
+                    "model_name": "MiniMax-M2.7",
+                    "current_interval_total_count": 0,
+                    "current_interval_usage_count": 0,
+                    "current_interval_remaining_percent": 72,
+                    "current_weekly_remaining_percent": 61,
+                    "end_time": 1773914400000i64,
+                    "weekly_end_time": 1774224000000i64
+                }]
+            }),
+            15,
+        )
+        .expect("token plan response");
+
+        assert_eq!(summary.mode.as_deref(), Some("token_plan"));
+        assert_eq!(summary.remaining, Some(72.0));
+        assert_eq!(summary.quota_used, Some(28.0));
+        assert_eq!(summary.quota_limit, Some(100.0));
+        assert!(summary
+            .details
+            .iter()
+            .any(|detail| detail.key == "intervalRemainingPercent" && detail.value == "72"));
+        assert!(summary
+            .details
+            .iter()
+            .any(|detail| detail.key == "weeklyExpiresAt" && detail.value == "1774224000"));
+    }
+
+    #[test]
+    fn zhipu_token_plan_uses_raw_authorization_shape_and_next_reset() {
+        let summary = summarize_zhipu_token_plan_usage(
+            &serde_json::json!({
+                "code": 200,
+                "success": true,
+                "data": {
+                    "level": "pro",
+                    "limits": [
+                        {
+                            "type": "TOKENS_LIMIT",
+                            "usage": 800000000,
+                            "currentValue": 127694464,
+                            "remaining": 672305536,
+                            "percentage": 15,
+                            "nextResetTime": 1770648402389i64
+                        },
+                        {
+                            "type": "TIME_LIMIT",
+                            "percentage": 30
+                        }
+                    ]
+                }
+            }),
+            21,
+        )
+        .expect("token plan response");
+
+        assert_eq!(summary.mode.as_deref(), Some("token_plan"));
+        assert_eq!(summary.plan_name.as_deref(), Some("pro"));
+        assert_eq!(summary.remaining, Some(85.0));
+        assert_eq!(summary.unit.as_deref(), Some("%"));
+        assert_eq!(
+            summary
+                .details
+                .iter()
+                .find(|detail| detail.key == "expiresAt")
+                .map(|detail| detail.value.as_str()),
+            Some("1770648402")
+        );
+        assert_eq!(summary.model_stats_count, 1);
     }
 }

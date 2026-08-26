@@ -545,6 +545,37 @@ fn collect_subscription_account_records(payload: &serde_json::Value) -> Vec<Acco
     records
 }
 
+fn account_check_record_parts(
+    item: &AccountCheckRecord,
+) -> Option<(
+    &serde_json::Map<String, serde_json::Value>,
+    Option<&serde_json::Map<String, serde_json::Value>>,
+)> {
+    let record = item.node.as_object()?;
+    let account_record = record
+        .get("account")
+        .and_then(|value| value.as_object())
+        .unwrap_or(record);
+    let entitlement = record
+        .get("entitlement")
+        .and_then(|value| value.as_object());
+    Some((account_record, entitlement))
+}
+
+fn account_check_record_plan_type(item: &AccountCheckRecord) -> Option<String> {
+    let (account_record, entitlement) = account_check_record_parts(item)?;
+    entitlement
+        .and_then(|value| extract_account_record_field(value, &["subscription_plan"]))
+        .or_else(|| extract_account_record_field(account_record, &["plan_type", "planType"]))
+}
+
+fn account_check_record_is_default(item: &AccountCheckRecord) -> bool {
+    account_check_record_parts(item)
+        .and_then(|(account_record, _)| account_record.get("is_default"))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
 fn parse_account_check_snapshot(
     payload: &serde_json::Value,
     account: &CodexAccount,
@@ -554,44 +585,60 @@ fn parse_account_check_snapshot(
         return Err("accounts/check 返回里没有可用账号".to_string());
     }
 
+    let preferred_organization_id = normalize_optional_ref(account.organization_id.as_deref())
+        .or_else(|| {
+            codex_account::extract_chatgpt_organization_id_from_access_token(
+                &account.tokens.access_token,
+            )
+        });
     let preferred_account_id =
         normalize_optional_ref(account.account_id.as_deref()).or_else(|| {
             codex_account::extract_chatgpt_account_id_from_access_token(
                 &account.tokens.access_token,
             )
         });
-    let ordering_first_key = payload
-        .get("account_ordering")
-        .and_then(|value| value.as_array())
-        .and_then(|items| items.first())
-        .and_then(|value| value.as_str())
-        .and_then(|value| normalize_optional_ref(Some(value)));
 
     let selected = records
         .iter()
         .find(|item| {
-            let Some(record) = item.node.as_object() else {
-                return false;
-            };
-            let account_record = record
-                .get("account")
-                .and_then(|value| value.as_object())
-                .unwrap_or(record);
-            let candidate_id = extract_account_record_field(
-                account_record,
-                &["account_id", "id", "chatgpt_account_id", "workspace_id"],
-            );
-            candidate_id == preferred_account_id
+            preferred_organization_id
+                .as_deref()
+                .is_some_and(|preferred| {
+                    item.key
+                        .as_deref()
+                        .and_then(|value| normalize_optional_ref(Some(value)))
+                        .as_deref()
+                        == Some(preferred)
+                })
         })
         .or_else(|| {
             records.iter().find(|item| {
-                item.key
-                    .as_deref()
-                    .and_then(|value| normalize_optional_ref(Some(value)))
-                    == ordering_first_key
+                let Some(preferred) = preferred_account_id.as_deref() else {
+                    return false;
+                };
+                let Some((account_record, _)) = account_check_record_parts(item) else {
+                    return false;
+                };
+                let candidate_id = extract_account_record_field(
+                    account_record,
+                    &["account_id", "id", "chatgpt_account_id", "workspace_id"],
+                );
+                candidate_id.as_deref() == Some(preferred)
             })
         })
-        .unwrap_or(&records[0]);
+        .or_else(|| {
+            records
+                .iter()
+                .find(|item| account_check_record_is_default(item))
+        })
+        .or_else(|| {
+            records.iter().find(|item| {
+                account_check_record_plan_type(item)
+                    .is_some_and(|plan_type| !plan_type.eq_ignore_ascii_case("free"))
+            })
+        })
+        .or_else(|| records.first())
+        .ok_or_else(|| "accounts/check 返回里没有可用账号".to_string())?;
 
     let record = selected
         .node
@@ -876,6 +923,16 @@ pub async fn fetch_quota(account: &CodexAccount) -> Result<FetchQuotaResult, Str
         "Codex 配额请求: {} (account_id: {:?})",
         USAGE_URL, account_id
     ));
+    crate::modules::codex_auth_diagnostic::log_event(
+        "quota_request_start",
+        serde_json::json!({
+            "account_id": account.id,
+            "email": account.email,
+            "account_id_claim": account.account_id,
+            "token_generation": account.token_generation,
+            "tokens": crate::modules::codex_auth_diagnostic::tokens_summary(&account.tokens),
+        }),
+    );
 
     let response = send_codex_api_request(account, Method::GET, USAGE_URL, None).await?;
     let status = response.status;
@@ -894,6 +951,22 @@ pub async fn fetch_quota(account: &CodexAccount) -> Result<FetchQuotaResult, Str
 
     if !status.is_success() {
         let detail_code = extract_detail_code_from_body(&body);
+
+        crate::modules::codex_auth_diagnostic::log_event(
+            "quota_request_failed",
+            serde_json::json!({
+                "account_id": account.id,
+                "email": account.email,
+                "status": status.as_u16(),
+                "detail_code": detail_code.clone(),
+                "request_id": request_id.clone(),
+                "x_request_id": x_request_id.clone(),
+                "cf_ray": cf_ray.clone(),
+                "body_length": body_len,
+                "token_generation": account.token_generation,
+                "tokens": crate::modules::codex_auth_diagnostic::tokens_summary(&account.tokens),
+            }),
+        );
 
         logger::log_error(&format!(
             "Codex 配额接口返回非成功状态: url={}, status={}, request-id={}, x-request-id={}, cf-ray={}, detail_code={:?}, body_len={}, body={}",
@@ -1492,9 +1565,21 @@ async fn refresh_account_quota_once(
     account_id: &str,
     options: RefreshQuotaOptions,
 ) -> Result<CodexQuota, String> {
-    let mut account = match codex_account::prepare_account_for_injection(account_id).await {
+    let mut account = match codex_account::prepare_account_for_quota_query(account_id).await {
         Ok(account) => account,
         Err(error) => {
+            if codex_account::is_refresh_ownership_deferred_error(&error) {
+                logger::log_warn(&format!(
+                    "Codex 额度查询暂缓 Token 轮换，保留已有额度: account_id={}, reason={}",
+                    account_id, error
+                ));
+                if let Some(existing_quota) =
+                    codex_account::load_account(account_id).and_then(|account| account.quota)
+                {
+                    return Ok(existing_quota);
+                }
+                return Err("暂未获取到最新额度，请稍后重试".to_string());
+            }
             if let Some(mut stored_account) = codex_account::load_account(account_id) {
                 write_quota_error(&mut stored_account, error.clone());
                 if let Err(save_error) = codex_account::save_account(&stored_account) {
@@ -1625,13 +1710,81 @@ async fn refresh_account_quota_once(
 }
 
 pub async fn refresh_account_quota(account_id: &str) -> Result<CodexQuota, String> {
+    crate::modules::codex_auth_diagnostic::log_event(
+        "quota_refresh_flow_start",
+        serde_json::json!({"account_id": account_id}),
+    );
     let result = refresh_account_quota_once(account_id, RefreshQuotaOptions::default()).await;
+    crate::modules::codex_auth_diagnostic::log_event(
+        "quota_refresh_flow_finished",
+        serde_json::json!({
+            "account_id": account_id,
+            "success": result.is_ok(),
+            "error": result.as_ref().err(),
+        }),
+    );
     crate::modules::codex_local_access::reevaluate_bound_oauth_quota_reserve_after_refresh(
         account_id,
         result.is_ok(),
     )
     .await;
     result
+}
+
+/// OAuth 刚完成时使用授权回调返回并已落库的凭据查询配额。
+///
+/// 此时旧官方运行态可能仍持有同一账号的旧 auth.json，因此不能走常规额度准备逻辑，
+/// 否则 live authority 同步会把刚授权的新 Token 覆盖回旧 Token。
+pub async fn refresh_freshly_authorized_account_quota(
+    account_id: &str,
+    expected_token_generation: u64,
+) -> Result<CodexQuota, String> {
+    let account = codex_account::load_account(account_id)
+        .ok_or_else(|| format!("账号不存在: {}", account_id))?;
+    if account.token_generation != expected_token_generation {
+        return Err("授权完成后的账号凭据已发生变化，已跳过本次配额刷新".to_string());
+    }
+    if crate::modules::codex_oauth::is_token_expired(&account.tokens.access_token) {
+        return Err("授权返回的 access_token 已过期，无法刷新配额".to_string());
+    }
+
+    let result = match fetch_quota(&account).await {
+        Ok(result) => result,
+        Err(error) => {
+            if let Some(mut latest) = codex_account::load_account(account_id) {
+                if latest.token_generation == expected_token_generation {
+                    write_quota_error(&mut latest, error.clone());
+                    if let Err(save_error) = codex_account::save_account(&latest) {
+                        logger::log_warn(&format!(
+                            "写入 OAuth 授权后配额错误失败: account_id={}, error={}",
+                            account_id, save_error
+                        ));
+                    }
+                }
+            }
+            return Err(error);
+        }
+    };
+
+    let mut latest = codex_account::load_account(account_id)
+        .ok_or_else(|| format!("账号不存在: {}", account_id))?;
+    if latest.token_generation != expected_token_generation {
+        return Err("配额请求期间账号凭据已发生变化，已丢弃旧请求结果".to_string());
+    }
+    if result.plan_type.is_some() {
+        sync_subscription_from_token(&mut latest, result.plan_type.clone(), None);
+    }
+    normalize_subscription_retry_state(&mut latest);
+    latest.quota = Some(result.quota.clone());
+    latest.quota_error = None;
+    latest.usage_updated_at = Some(now_timestamp());
+    codex_account::save_account(&latest)?;
+
+    crate::modules::codex_local_access::reevaluate_bound_oauth_quota_reserve_after_refresh(
+        account_id, true,
+    )
+    .await;
+    Ok(result.quota)
 }
 
 pub async fn refresh_account_quota_with_options(
@@ -1785,11 +1938,40 @@ pub async fn refresh_quotas_for_account_ids_with_options(
 
 /// 刷新所有账号配额（自动跳过分组「不刷新」账号）
 pub async fn refresh_all_quotas() -> Result<Vec<(String, Result<CodexQuota, String>)>, String> {
+    refresh_all_quotas_with_options(false).await
+}
+
+/// 后台自动刷新所有账号配额；运行中的 OAuth 账号由官方 app-server 自己维护凭据，
+/// 避免外部轮换 refresh_token 后让已运行进程进入 Auth/relogin。
+pub async fn refresh_all_quotas_for_background(
+) -> Result<Vec<(String, Result<CodexQuota, String>)>, String> {
+    refresh_all_quotas_with_options(true).await
+}
+
+async fn refresh_all_quotas_with_options(
+    skip_running_oauth_accounts: bool,
+) -> Result<Vec<(String, Result<CodexQuota, String>)>, String> {
     let disabled = codex_account::load_quota_refresh_disabled_account_ids();
+    let running_oauth_account_ids = if skip_running_oauth_accounts {
+        codex_account::running_codex_oauth_account_ids().unwrap_or_else(|error| {
+            logger::log_warn(&format!(
+                "[Codex配额] 无法确认运行中账号，自动刷新将跳过 OAuth 账号: {}",
+                error
+            ));
+            codex_account::list_accounts()
+                .into_iter()
+                .filter(|account| !account.is_api_key_auth())
+                .map(|account| account.id)
+                .collect()
+        })
+    } else {
+        std::collections::HashSet::new()
+    };
     let account_ids: Vec<String> = codex_account::list_accounts()
         .into_iter()
         .filter(supports_quota_refresh)
         .filter(|account| !disabled.contains(&account.id))
+        .filter(|account| !running_oauth_account_ids.contains(&account.id))
         .map(|account| account.id)
         .collect();
     refresh_quotas_for_account_ids_with_options(&account_ids, false).await
@@ -1799,7 +1981,7 @@ pub async fn refresh_all_quotas() -> Result<Vec<(String, Result<CodexQuota, Stri
 mod tests {
     use super::{
         build_codex_api_headers, normalize_http_error_body_for_display,
-        normalize_remaining_percentage, parse_reset_credits_snapshot,
+        normalize_remaining_percentage, parse_account_check_snapshot, parse_reset_credits_snapshot,
         send_codex_api_request_with_agent_auth_base_url, WindowInfo,
         HTTP_ERROR_BODY_DISPLAY_MAX_CHARS,
     };
@@ -1837,6 +2019,18 @@ mod tests {
             chatgpt_account_is_fedramp: true,
         });
         account
+    }
+
+    fn subscription_test_account() -> CodexAccount {
+        CodexAccount::new(
+            "subscription-test".to_string(),
+            "subscription@example.com".to_string(),
+            CodexTokens {
+                id_token: String::new(),
+                access_token: String::new(),
+                refresh_token: None,
+            },
+        )
     }
 
     fn assertion_task_id(request: &str) -> Option<String> {
@@ -1965,6 +2159,103 @@ mod tests {
         assert_eq!(snapshot.available_count, Some(1));
         assert_eq!(snapshot.next_expires_at, Some(future));
         assert_eq!(snapshot.credits[1].status.as_deref(), Some("expired"));
+    }
+
+    #[test]
+    fn account_check_prefers_organization_key_for_subscription() {
+        let mut account = subscription_test_account();
+        account.organization_id = Some("org-team".to_string());
+        account.account_id = Some("account-personal".to_string());
+        let snapshot = parse_account_check_snapshot(
+            &json!({
+                "accounts": {
+                    "org-personal": {
+                        "account": {
+                            "account_id": "account-personal",
+                            "plan_type": "free",
+                            "is_default": true
+                        },
+                        "entitlement": {
+                            "subscription_plan": "free",
+                            "expires_at": "2027-01-01T00:00:00Z"
+                        }
+                    },
+                    "org-team": {
+                        "account": {
+                            "account_id": "account-team",
+                            "plan_type": "team"
+                        },
+                        "entitlement": {
+                            "subscription_plan": "team",
+                            "expires_at": "2027-06-01T00:00:00Z"
+                        }
+                    }
+                }
+            }),
+            &account,
+        )
+        .expect("parse accounts/check");
+
+        assert_eq!(snapshot.account_id.as_deref(), Some("account-team"));
+        assert_eq!(snapshot.plan_type.as_deref(), Some("team"));
+        assert_eq!(
+            snapshot.subscription_active_until.as_deref(),
+            Some("2027-06-01T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn account_check_fallback_prefers_default_then_paid() {
+        let account = subscription_test_account();
+        let default_snapshot = parse_account_check_snapshot(
+            &json!({
+                "accounts": {
+                    "org-paid": {
+                        "account": { "account_id": "paid", "plan_type": "plus" },
+                        "entitlement": {
+                            "subscription_plan": "plus",
+                            "expires_at": "2027-06-01T00:00:00Z"
+                        }
+                    },
+                    "org-default": {
+                        "account": {
+                            "account_id": "default",
+                            "plan_type": "free",
+                            "is_default": true
+                        },
+                        "entitlement": {
+                            "subscription_plan": "free",
+                            "expires_at": "2027-01-01T00:00:00Z"
+                        }
+                    }
+                }
+            }),
+            &account,
+        )
+        .expect("parse default account");
+        assert_eq!(default_snapshot.account_id.as_deref(), Some("default"));
+
+        let paid_snapshot = parse_account_check_snapshot(
+            &json!({
+                "accounts": [
+                    {
+                        "account": { "account_id": "free", "plan_type": "free" },
+                        "entitlement": { "subscription_plan": "free" }
+                    },
+                    {
+                        "account": { "account_id": "paid", "plan_type": "plus" },
+                        "entitlement": {
+                            "subscription_plan": "plus",
+                            "expires_at": "2027-06-01T00:00:00Z"
+                        }
+                    }
+                ]
+            }),
+            &account,
+        )
+        .expect("parse paid account");
+        assert_eq!(paid_snapshot.account_id.as_deref(), Some("paid"));
+        assert_eq!(paid_snapshot.plan_type.as_deref(), Some("plus"));
     }
 
     #[tokio::test]

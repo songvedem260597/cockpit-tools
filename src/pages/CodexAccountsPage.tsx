@@ -8907,6 +8907,7 @@ export function CodexAccountsPage() {
       options?: {
         restrictFreeAccounts?: boolean;
         backupAccountIds?: string[];
+        preferredAccountIds?: string[];
         sessionAffinity?: boolean;
         sessionAffinityTtlMs?: number;
       },
@@ -8934,11 +8935,15 @@ export function CodexAccountsPage() {
         const backupAccountIds = (options?.backupAccountIds ?? []).filter((id) =>
           filteredAccountIdSet.has(id),
         );
+        const preferredAccountIds = (options?.preferredAccountIds ?? []).filter((id) =>
+          filteredAccountIdSet.has(id),
+        );
         const nextState =
           await codexLocalAccessService.saveCodexLocalAccessAccounts(
             filteredAccountIds,
             restrictFreeAccounts,
             backupAccountIds,
+            preferredAccountIds,
             options?.sessionAffinity,
             options?.sessionAffinityTtlMs,
           );
@@ -18535,12 +18540,14 @@ export function CodexAccountsPage() {
               accountIds,
               restrictFreeAccounts,
               backupAccountIds,
+              preferredAccountIds,
               sessionAffinity,
               sessionAffinityTtlMs,
             }) =>
               handleSaveLocalAccessAccounts(accountIds, {
                 restrictFreeAccounts,
                 backupAccountIds,
+                preferredAccountIds,
                 sessionAffinity,
                 sessionAffinityTtlMs,
               })

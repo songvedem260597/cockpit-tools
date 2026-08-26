@@ -29,6 +29,9 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/klauspost/compress/zstd"
+	codexlive "github.com/router-for-me/CLIProxyAPI/v7/internal/client/codex/live"
+	codexmodels "github.com/router-for-me/CLIProxyAPI/v7/internal/client/codex/models"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v7/internal/logging"
 	internalregistry "github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
 	responsesconverter "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/openai/openai/responses"
@@ -131,7 +134,89 @@ type apiKeySpec struct {
 	ResponsesWebsockets bool                 `json:"responsesWebsockets,omitempty"`
 	AllowedModels       []string             `json:"allowedModels"`
 	ExcludedModels      []string             `json:"excludedModels"`
+	TokenLimit          uint64               `json:"tokenLimit,omitempty"`
+	TokenUsed           uint64               `json:"tokenUsed,omitempty"`
 	Enabled             bool                 `json:"enabled"`
+}
+
+type apiKeyTokenState struct {
+	limit uint64
+	used  uint64
+}
+
+type apiKeyTokenLimiter struct {
+	mu    sync.Mutex
+	byKey map[string]*apiKeyTokenState
+}
+
+func apiKeyTokenIdentity(spec *apiKeySpec) string {
+	if spec == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(spec.ID); id != "" {
+		return id
+	}
+	return strings.TrimSpace(spec.Key)
+}
+
+func newAPIKeyTokenLimiter(m *manifest) *apiKeyTokenLimiter {
+	limiter := &apiKeyTokenLimiter{byKey: make(map[string]*apiKeyTokenState)}
+	if m == nil {
+		return limiter
+	}
+	for i := range m.APIKeys {
+		spec := &m.APIKeys[i]
+		identity := apiKeyTokenIdentity(spec)
+		if identity == "" {
+			continue
+		}
+		limiter.byKey[identity] = &apiKeyTokenState{
+			limit: spec.TokenLimit,
+			used:  spec.TokenUsed,
+		}
+	}
+	return limiter
+}
+
+func (l *apiKeyTokenLimiter) exceeded(spec *apiKeySpec) (used, limit uint64, exceeded bool) {
+	if l == nil || spec == nil {
+		return 0, 0, false
+	}
+	identity := apiKeyTokenIdentity(spec)
+	if identity == "" {
+		return 0, 0, false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	state := l.byKey[identity]
+	if state == nil {
+		state = &apiKeyTokenState{limit: spec.TokenLimit, used: spec.TokenUsed}
+		l.byKey[identity] = state
+	}
+	return state.used, state.limit, state.limit > 0 && state.used >= state.limit
+}
+
+func (l *apiKeyTokenLimiter) addUsage(spec *apiKeySpec, totalTokens int64) {
+	if l == nil || spec == nil || totalTokens <= 0 {
+		return
+	}
+	identity := apiKeyTokenIdentity(spec)
+	if identity == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	state := l.byKey[identity]
+	if state == nil {
+		state = &apiKeyTokenState{limit: spec.TokenLimit, used: spec.TokenUsed}
+		l.byKey[identity] = state
+	}
+	addition := uint64(totalTokens)
+	if ^uint64(0)-state.used < addition {
+		state.used = ^uint64(0)
+	} else {
+		state.used += addition
+	}
 }
 
 type apiKeyPriorityState struct {
@@ -253,6 +338,7 @@ type accountSpec struct {
 	RemainingQuota       *int              `json:"remainingQuota,omitempty"`
 	SubscriptionExpiryMS *int64            `json:"subscriptionExpiryMs,omitempty"`
 	QuotaReserve         *quotaReserveSpec `json:"quotaReserve,omitempty"`
+	ModelContextWindows  map[string]int64  `json:"modelContextWindows,omitempty"`
 }
 
 type quotaReserveSpec struct {
@@ -292,10 +378,11 @@ type modelAliasSpec struct {
 }
 
 type customRoutingRule struct {
-	AccountID string `json:"accountId"`
-	Priority  int    `json:"priority"`
-	Weight    int    `json:"weight"`
-	IsBackup  bool   `json:"isBackup"`
+	AccountID   string `json:"accountId"`
+	Priority    int    `json:"priority"`
+	Weight      int    `json:"weight"`
+	IsBackup    bool   `json:"isBackup"`
+	IsPreferred bool   `json:"isPreferred"`
 }
 
 type usagePayload struct {
@@ -312,6 +399,7 @@ type usagePayload struct {
 	ClientInstanceID string       `json:"clientInstanceId,omitempty"`
 	RequestKind      string       `json:"requestKind,omitempty"`
 	ServiceTier      string       `json:"serviceTier,omitempty"`
+	ReasoningEffort  string       `json:"reasoningEffort,omitempty"`
 	Success          bool         `json:"success"`
 	Status           int          `json:"status,omitempty"`
 	ErrorCategory    string       `json:"errorCategory,omitempty"`
@@ -389,11 +477,24 @@ func (e relayStatusError) StatusCode() int {
 }
 
 type usageDetails struct {
-	InputTokens     int64 `json:"inputTokens,omitempty"`
-	OutputTokens    int64 `json:"outputTokens,omitempty"`
-	ReasoningTokens int64 `json:"reasoningTokens,omitempty"`
-	CachedTokens    int64 `json:"cachedTokens,omitempty"`
-	TotalTokens     int64 `json:"totalTokens,omitempty"`
+	InputTokens     int64                    `json:"inputTokens,omitempty"`
+	OutputTokens    int64                    `json:"outputTokens,omitempty"`
+	ReasoningTokens int64                    `json:"reasoningTokens,omitempty"`
+	CachedTokens    int64                    `json:"cachedTokens,omitempty"`
+	TotalTokens     int64                    `json:"totalTokens,omitempty"`
+	TokenBreakdown  coreusage.TokenBreakdown `json:"tokenBreakdown,omitempty"`
+}
+
+func effectiveUsageTotalTokens(usage usageDetails) int64 {
+	if usage.TotalTokens > 0 {
+		return usage.TotalTokens
+	}
+	input := max(usage.InputTokens, 0)
+	output := max(usage.OutputTokens, 0)
+	if input > int64(^uint64(0)>>1)-output {
+		return int64(^uint64(0) >> 1)
+	}
+	return input + output
 }
 
 type usageFinalizeInput struct {
@@ -880,9 +981,10 @@ func withClientInstanceID(ctx context.Context, instanceID string) context.Contex
 }
 
 type requestPolicy struct {
-	manifest *manifest
-	emitter  *eventEmitter
-	tracker  *requestUsageTracker
+	manifest     *manifest
+	emitter      *eventEmitter
+	tracker      *requestUsageTracker
+	tokenLimiter *apiKeyTokenLimiter
 }
 
 func (p *requestPolicy) middleware() gin.HandlerFunc {
@@ -928,7 +1030,7 @@ func (p *requestPolicy) middleware() gin.HandlerFunc {
 		if spec != nil && isModelsRequest(c.Request) {
 			models := clientCatalogModelsForAPIKey(p.manifest, spec)
 			if isCodexClientModelsRequest(c.Request) {
-				c.JSON(http.StatusOK, buildCodexClientModelsResponse(models, spec))
+				c.JSON(http.StatusOK, buildCodexClientModelsResponse(models, spec, contextWindowsForAPIKey(p.manifest, spec)))
 			} else {
 				c.JSON(http.StatusOK, buildModelsResponse(models))
 			}
@@ -936,7 +1038,33 @@ func (p *requestPolicy) middleware() gin.HandlerFunc {
 			return
 		}
 
-		if spec == nil || !shouldInspectJSONBody(c.Request) {
+		if used, limit, exceeded := p.tokenLimiter.exceeded(spec); shouldEmitRequestDiagnostic(c.Request) && exceeded {
+			emitStart()
+			message := fmt.Sprintf(
+				"API key token limit exceeded (%d of %d tokens used)",
+				used,
+				limit,
+			)
+			p.emitTokenLimitBlockedRequest(
+				c,
+				requestID,
+				spec,
+				model,
+				requestKind,
+				startedAt,
+				message,
+			)
+			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+				"error": gin.H{
+					"message": message,
+					"type":    "invalid_request_error",
+					"code":    "token_limit_exceeded",
+				},
+			})
+			return
+		}
+
+		if spec == nil || isCodexLiveRequest(c.Request) || !shouldInspectJSONBody(c.Request) {
 			emitStart()
 			c.Next()
 			return
@@ -1087,6 +1215,39 @@ func (p *requestPolicy) emitRequestCompleted(c *gin.Context, requestID string, s
 		completedAtMS: completedAtMS,
 		errorMessage:  strings.TrimSpace(c.Errors.String()),
 	}); ok {
+		p.tokenLimiter.addUsage(spec, effectiveUsageTotalTokens(payload.Usage))
+		p.emitter.emit(payload)
+	}
+}
+
+func (p *requestPolicy) emitTokenLimitBlockedRequest(c *gin.Context, requestID string, spec *apiKeySpec, model, requestKind string, startedAt time.Time, message string) {
+	if p == nil || spec == nil {
+		return
+	}
+	clientInstanceID := ""
+	if c != nil && c.Request != nil {
+		clientInstanceID = clientInstanceIDFromContext(c.Request.Context())
+	}
+	payload := usagePayload{
+		Type:             "usage",
+		RequestID:        requestID,
+		Model:            model,
+		APIKeyID:         spec.ID,
+		APIKeyLabel:      spec.Label,
+		ClientInstanceID: clientInstanceID,
+		RequestKind:      requestKind,
+		Success:          false,
+		Status:           http.StatusTooManyRequests,
+		ErrorCategory:    "token_limit_exceeded",
+		ErrorMessage:     message,
+		LatencyMS:        time.Since(startedAt).Milliseconds(),
+		RequestedAtMS:    time.Now().UnixMilli(),
+	}
+	if p.tracker != nil {
+		p.tracker.record(payload)
+		return
+	}
+	if p.emitter != nil {
 		p.emitter.emit(payload)
 	}
 }
@@ -1277,7 +1438,80 @@ func ollamaDefaultReasoningEffort(model string) string {
 	return "medium"
 }
 
-func buildCodexClientModelsResponse(models []string, spec *apiKeySpec) gin.H {
+func lookupExplicitContextWindow(windows map[string]int64, slug string) int64 {
+	slug = strings.TrimSpace(slug)
+	if slug == "" || len(windows) == 0 {
+		return 0
+	}
+	candidates := []string{slug}
+	if index := strings.LastIndex(slug, "/"); index >= 0 {
+		candidates = append(candidates, strings.TrimSpace(slug[index+1:]))
+	}
+	for _, candidate := range candidates {
+		if candidate == "" {
+			continue
+		}
+		if window, ok := windows[candidate]; ok && window > 0 {
+			return window
+		}
+		for name, window := range windows {
+			if window > 0 && strings.EqualFold(strings.TrimSpace(name), candidate) {
+				return window
+			}
+		}
+	}
+	return 0
+}
+
+func contextWindowsForAPIKey(m *manifest, spec *apiKeySpec) map[string]int64 {
+	if m == nil {
+		return nil
+	}
+	accountIDs := make([]string, 0)
+	if spec != nil {
+		accountIDs = append(accountIDs, spec.AccountIDs...)
+	}
+	if len(accountIDs) == 0 {
+		for i := range m.Accounts {
+			if id := strings.TrimSpace(m.Accounts[i].ID); id != "" {
+				accountIDs = append(accountIDs, id)
+			}
+		}
+	}
+	merged := make(map[string]int64)
+	for _, accountID := range accountIDs {
+		account := m.accountByID[strings.TrimSpace(accountID)]
+		if account == nil {
+			continue
+		}
+		for name, window := range account.ModelContextWindows {
+			key := strings.TrimSpace(name)
+			if key == "" || window <= 0 {
+				continue
+			}
+			merged[key] = window
+		}
+	}
+	if len(merged) == 0 {
+		return nil
+	}
+	return merged
+}
+
+func applyExplicitContextWindows(models []map[string]any, windows map[string]int64) {
+	if len(windows) == 0 {
+		return
+	}
+	for _, model := range models {
+		slug, _ := model["slug"].(string)
+		if window := lookupExplicitContextWindow(windows, slug); window > 0 {
+			model["context_window"] = window
+			model["max_context_window"] = window
+		}
+	}
+}
+
+func buildCodexClientModelsResponse(models []string, spec *apiKeySpec, windows map[string]int64) gin.H {
 	sourceModels := make([]map[string]any, 0, len(models))
 	for _, model := range models {
 		displayName := displayNameForModel(model)
@@ -1293,12 +1527,12 @@ func buildCodexClientModelsResponse(models []string, spec *apiKeySpec) gin.H {
 		}
 		sourceModels = append(sourceModels, entry)
 	}
-	response := gin.H(sdkopenai.CodexClientModelsResponseWithProviders(sourceModels, func(string) []string {
+	response := gin.H(codexmodels.BuildResponse(sourceModels, func(string) []string {
 		if spec != nil && spec.ProviderGateway != nil {
 			return []string{"provider-gateway"}
 		}
 		return []string{"codex"}
-	}))
+	}, false))
 	if data, ok := response["models"].([]map[string]any); ok {
 		hydrateCodexCompatibilityModels(data)
 		preferWebsockets := spec != nil && spec.ProviderGateway == nil && spec.ResponsesWebsockets
@@ -1331,6 +1565,7 @@ func buildCodexClientModelsResponse(models []string, spec *apiKeySpec) gin.H {
 				model["upgrade"] = nil
 			}
 		}
+		applyExplicitContextWindows(data, windows)
 	}
 	return response
 }
@@ -1448,14 +1683,107 @@ func shouldInspectJSONBody(r *http.Request) bool {
 	return strings.Contains(contentType, "application/json") || contentType == ""
 }
 
+func isCodexLiveRequest(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	path := strings.TrimRight(strings.TrimSpace(r.URL.Path), "/")
+	return path == "/v1/live" ||
+		strings.HasPrefix(path, "/v1/live/") ||
+		path == "/v1/realtime" ||
+		path == "/v1/realtime/calls" ||
+		strings.HasPrefix(path, "/v1/realtime/calls/") ||
+		strings.HasPrefix(path, "/v1/realtime/")
+}
+
 func readAndRestoreBody(r *http.Request) ([]byte, error) {
 	if r == nil || r.Body == nil {
 		return nil, nil
 	}
-	body, err := io.ReadAll(r.Body)
+
+	raw, err := io.ReadAll(r.Body)
 	_ = r.Body.Close()
+	if err != nil {
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		return raw, err
+	}
+
+	contentEncoding := strings.TrimSpace(r.Header.Get("Content-Encoding"))
+	if contentEncoding == "" || strings.EqualFold(contentEncoding, "identity") {
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		return raw, nil
+	}
+
+	body, err := decodeRelayRequestBody(raw, contentEncoding)
+	if err != nil {
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		return nil, err
+	}
+
+	// 请求体现在是普通 JSON，禁止后续处理器再次按 zstd 解压。
+	r.Header.Del("Content-Encoding")
+	r.Header.Del("Transfer-Encoding")
+	r.TransferEncoding = nil
+
 	r.Body = io.NopCloser(bytes.NewReader(body))
-	return body, err
+	r.ContentLength = int64(len(body))
+	r.Header.Set(
+		"Content-Length",
+		strconv.FormatInt(r.ContentLength, 10),
+	)
+
+	return body, nil
+}
+
+func decodeRelayRequestBody(
+	raw []byte,
+	contentEncoding string,
+) ([]byte, error) {
+	encodings := strings.Split(contentEncoding, ",")
+	body := raw
+
+	// Content-Encoding 必须按编码应用顺序的反方向解码。
+	for i := len(encodings) - 1; i >= 0; i-- {
+		encoding := strings.ToLower(
+			strings.TrimSpace(encodings[i]),
+		)
+
+		switch encoding {
+		case "", "identity":
+			continue
+
+		case "zstd":
+			decoder, err := zstd.NewReader(
+				bytes.NewReader(body),
+			)
+			if err != nil {
+				return nil, fmt.Errorf(
+					"failed to create zstd request decoder: %w",
+					err,
+				)
+			}
+
+			decoded, readErr := io.ReadAll(decoder)
+			decoder.Close()
+
+			if readErr != nil {
+				return nil, fmt.Errorf(
+					"failed to decode zstd request body: %w",
+					readErr,
+				)
+			}
+
+			body = decoded
+
+		default:
+			return nil, fmt.Errorf(
+				"unsupported request content encoding: %s",
+				encoding,
+			)
+		}
+	}
+
+	return body, nil
 }
 
 func rewriteBodyModel(m *manifest, spec *apiKeySpec, body []byte) ([]byte, string, error) {
@@ -2176,42 +2504,59 @@ func (s *backupAccountSelector) Pick(ctx context.Context, provider, model string
 	if s == nil || s.fallback == nil {
 		return nil, fmt.Errorf("backup account selector is not initialized")
 	}
-	if s.manifest == nil || !strings.EqualFold(strings.TrimSpace(s.manifest.RoutingStrategy), "custom") {
+	if s.manifest == nil {
 		return s.fallback.Pick(ctx, provider, model, opts, auths)
 	}
 
 	now := time.Now()
+	preferred := make([]*coreauth.Auth, 0)
 	regular := make([]*coreauth.Auth, 0, len(auths))
 	backup := make([]*coreauth.Auth, 0)
+	preferredAvailable := false
 	regularAvailable := false
 	for _, auth := range auths {
-		if s.isBackupAuth(auth) {
+		switch s.authUsagePriority(auth) {
+		case 1:
+			preferred = append(preferred, auth)
+			if authAvailable(auth, model, now) {
+				preferredAvailable = true
+			}
+		case -1:
 			backup = append(backup, auth)
-			continue
-		}
-		regular = append(regular, auth)
-		if authAvailable(auth, model, now) {
-			regularAvailable = true
+		default:
+			regular = append(regular, auth)
+			if authAvailable(auth, model, now) {
+				regularAvailable = true
+			}
 		}
 	}
 
+	if preferredAvailable {
+		return s.fallback.Pick(ctx, provider, model, opts, preferred)
+	}
 	if regularAvailable || len(backup) == 0 {
 		return s.fallback.Pick(ctx, provider, model, opts, regular)
 	}
 	return s.fallback.Pick(ctx, provider, model, opts, backup)
 }
 
-func (s *backupAccountSelector) isBackupAuth(auth *coreauth.Auth) bool {
+func (s *backupAccountSelector) authUsagePriority(auth *coreauth.Auth) int {
 	account := accountForAuthInManifest(s.manifest, auth)
 	if account == nil {
-		return false
+		return 0
 	}
 	for _, rule := range s.manifest.CustomRoutingRules {
 		if rule.AccountID == account.ID {
-			return rule.IsBackup
+			if rule.IsPreferred {
+				return 1
+			}
+			if rule.IsBackup {
+				return -1
+			}
+			return 0
 		}
 	}
-	return false
+	return 0
 }
 
 func (s *backupAccountSelector) Stop() {
@@ -2232,6 +2577,9 @@ func (s *cockpitSelector) Pick(ctx context.Context, provider, model string, opts
 	quotaReserveReasons := make([]string, 0)
 	for _, auth := range auths {
 		if !authAvailable(auth, model, now) {
+			continue
+		}
+		if authModelExcluded(s.manifest, auth, model) {
 			continue
 		}
 		if reason := quotaReserveBlockReasonWithState(s.accountForAuth(auth), s.quota, now); reason != "" {
@@ -2844,8 +3192,12 @@ func (p *usagePlugin) HandleUsage(ctx context.Context, record coreusage.Record) 
 	}
 	requestModel, _ := ctx.Value(requestModelContextKey).(string)
 	model := strings.TrimSpace(record.Model)
-	if requestModel != "" {
-		model = requestModel
+	if model == "" {
+		model = strings.TrimSpace(requestModel)
+	}
+	alias := strings.TrimSpace(record.Alias)
+	if alias == "" {
+		alias = strings.TrimSpace(requestModel)
 	}
 	status := record.Fail.StatusCode
 	success := !record.Failed
@@ -2854,7 +3206,7 @@ func (p *usagePlugin) HandleUsage(ctx context.Context, record coreusage.Record) 
 		RequestID:        internallogging.GetRequestID(ctx),
 		Provider:         record.Provider,
 		Model:            model,
-		Alias:            record.Alias,
+		Alias:            alias,
 		AccountID:        stringFromAccount(account, "id"),
 		AccountEmail:     stringFromAccount(account, "email"),
 		AuthID:           record.AuthID,
@@ -2863,6 +3215,7 @@ func (p *usagePlugin) HandleUsage(ctx context.Context, record coreusage.Record) 
 		ClientInstanceID: clientInstanceIDFromContext(ctx),
 		RequestKind:      requestKind,
 		ServiceTier:      normalizedUsageServiceTier(record.ServiceTier),
+		ReasoningEffort:  strings.TrimSpace(record.ReasoningEffort),
 		Success:          success,
 		Status:           status,
 		ErrorCategory:    errorCategory(status, record.Fail.Body, success),
@@ -2874,6 +3227,7 @@ func (p *usagePlugin) HandleUsage(ctx context.Context, record coreusage.Record) 
 			ReasoningTokens: record.Detail.ReasoningTokens,
 			CachedTokens:    record.Detail.CachedTokens,
 			TotalTokens:     record.Detail.TotalTokens,
+			TokenBreakdown:  record.Detail.TokenBreakdown,
 		},
 		RequestedAtMS: record.RequestedAt.UnixMilli(),
 	})
@@ -2993,9 +3347,9 @@ func (h *authHook) OnResult(ctx context.Context, result coreauth.Result) {
 	if requestKind == "" {
 		requestKind = requestKindFromPath(internallogging.GetEndpoint(ctx))
 	}
-	model := result.Model
+	model := strings.TrimSpace(result.Model)
 	if requestModel, _ := ctx.Value(requestModelContextKey).(string); strings.TrimSpace(requestModel) != "" {
-		model = requestModel
+		model = strings.TrimSpace(requestModel)
 	}
 	account := h.accountForAuthID(result.AuthID)
 	status := 0
@@ -3130,7 +3484,7 @@ func (s *cockpitSessionAffinitySelector) Pick(ctx context.Context, provider, mod
 		for key, value := range opts.Metadata {
 			metadata[key] = value
 		}
-		metadata[cliproxyexecutor.SessionAffinityNamespaceMetadataKey] = spec.ID
+		metadata[cliproxyexecutor.CallerScopeMetadataKey] = spec.ID
 		opts.Metadata = metadata
 	}
 	return s.inner.Pick(ctx, provider, model, opts, auths)
@@ -3270,9 +3624,12 @@ func buildCodexAlphaSearchHeaders(src http.Header, auth *coreauth.Auth) http.Hea
 	for _, name := range []string{
 		"Version",
 		"User-Agent",
+		"Session-Id",
 		"Session_id",
 		"X-Session-ID",
 		"X-Client-Request-Id",
+		"X-Codex-Window-Id",
+		"Thread-Id",
 		"X-Openai-Actor-Authorization",
 		"x-openai-actor-authorization",
 	} {
@@ -3319,7 +3676,6 @@ func newSidecarRuntime(ctx context.Context, configPath string, cfg *config.Confi
 
 	authManager := sdkauth.NewManager(
 		sdkauth.GetTokenStore(),
-		sdkauth.NewGeminiAuthenticator(),
 		sdkauth.NewCodexAuthenticator(),
 		sdkauth.NewClaudeAuthenticator(),
 		sdkauth.NewAntigravityAuthenticator(),
@@ -3553,6 +3909,9 @@ func readManifestCodexTokenAuth(account *accountSpec, authDir, path string) (*co
 	}
 	if proxyURL := firstMetadataString(metadata, "proxy_url", "proxy-url"); proxyURL != "" {
 		auth.ProxyURL = proxyURL
+	}
+	if excluded := extractExcludedModelsFromMetadataMap(metadata); len(excluded) > 0 {
+		auth.Attributes["excluded_models"] = strings.Join(excluded, ",")
 	}
 	coreauth.ApplyCustomHeadersFromMetadata(auth)
 	return auth, nil
@@ -3788,7 +4147,9 @@ func excludedModelsForAuth(m *manifest, auth *coreauth.Auth) []string {
 	if auth != nil {
 		add(extractExcludedModelsFromMetadataMap(auth.Metadata))
 		if auth.Attributes != nil {
-			add(strings.Split(auth.Attributes["excluded_models"], ","))
+			if value := strings.TrimSpace(auth.Attributes["excluded_models"]); value != "" {
+				add(strings.Split(value, ","))
+			}
 		}
 	}
 	if len(seen) == 0 {
@@ -3937,8 +4298,43 @@ func manifestRegistryModelInfo(id string, source string, created int64) *cliprox
 		}
 		return info
 	}
+	if thinking := codexClientThinkingSupport(lookupID); thinking != nil {
+		info.Thinking = thinking
+		return info
+	}
 	info.UserDefined = true
 	return info
+}
+
+func codexClientThinkingSupport(modelID string) *internalregistry.ThinkingSupport {
+	var catalog struct {
+		Models []map[string]any `json:"models"`
+	}
+	if errDecode := json.Unmarshal(internalregistry.GetCodexClientModelsJSON(), &catalog); errDecode != nil {
+		return nil
+	}
+	for _, model := range catalog.Models {
+		if !strings.EqualFold(strings.TrimSpace(stringFieldFromAny(model["slug"])), strings.TrimSpace(modelID)) {
+			continue
+		}
+		levels, ok := model["supported_reasoning_levels"].([]any)
+		if !ok || len(levels) == 0 {
+			return nil
+		}
+		out := &internalregistry.ThinkingSupport{}
+		for _, raw := range levels {
+			if level, ok := raw.(map[string]any); ok {
+				if effort := strings.TrimSpace(stringFieldFromAny(level["effort"])); effort != "" {
+					out.Levels = append(out.Levels, effort)
+				}
+			}
+		}
+		if len(out.Levels) == 0 {
+			return nil
+		}
+		return out
+	}
+	return nil
 }
 
 type sidecarRoundTripperProvider struct {
@@ -3993,6 +4389,7 @@ type relayServer struct {
 	emitter            *eventEmitter
 	policy             *requestPolicy
 	responsesWebsocket gin.HandlerFunc
+	codexLive          *codexlive.Handler
 	quotaPoolStatePath string
 }
 
@@ -4004,6 +4401,23 @@ func (s *relayServer) router() *gin.Engine {
 	router.GET("/v1/models", s.handleModels)
 	router.GET(cockpitQuotaPath, s.handleCockpitQuota)
 	router.POST("/v1/cockpit/auth/reset", s.handleResetAuthState)
+	router.POST("/v1/cockpit/accounts/reset-scheduler", s.handleResetSchedulerState)
+	router.POST("/v1/live", s.handleCodexLive)
+	router.GET("/v1/live/:call_id", s.handleCodexLiveSideband)
+	router.POST("/v1/realtime/calls", s.handleCodexLive)
+	router.GET("/v1/realtime/calls/:call_id", s.handleCodexLiveSideband)
+	router.GET("/v1/realtime", s.handleCodexRealtimeWebsocket)
+	router.POST("/v1/realtime", s.handleCodexRealtime)
+	router.POST("/v1/realtime/client_secrets", s.handleCodexClientSecret)
+	router.POST("/v1/realtime/sessions", s.handleCodexLegacySession)
+	router.POST("/v1/realtime/transcription_sessions", s.handleCodexTranscriptionSession)
+	router.GET("/v1/realtime/translations", s.handleCodexTranslation)
+	router.POST("/v1/realtime/translations", s.handleCodexTranslation)
+	router.POST("/v1/realtime/translations/client_secrets", s.handleCodexTranslation)
+	router.POST("/v1/realtime/calls/:call_id/hangup", s.handleCodexHangup)
+	router.POST("/v1/realtime/calls/:call_id/accept", s.handleCodexSIPControl)
+	router.POST("/v1/realtime/calls/:call_id/reject", s.handleCodexSIPControl)
+	router.POST("/v1/realtime/calls/:call_id/refer", s.handleCodexSIPControl)
 	// Codex Responses WebSocket upgrade uses GET /v1/responses (not POST/SSE).
 	router.GET("/v1/responses", s.handleResponsesWebsocket)
 	router.POST("/v1/responses", s.handleResponses)
@@ -4409,6 +4823,104 @@ func (s *relayServer) handleResetAuthState(c *gin.Context) {
 	})
 }
 
+// handleResetSchedulerState resets the runtime scheduler state for accounts in
+// the current API key scope. It resolves auth-manager entries through manifest
+// identity data so both OAuth accounts and API-key accounts without authId are
+// handled by the same endpoint.
+func (s *relayServer) handleResetSchedulerState(c *gin.Context) {
+	spec, ok := s.requireAPIKey(c)
+	if !ok {
+		return
+	}
+	if s.manifest == nil {
+		writeAPIError(c, http.StatusServiceUnavailable, "account manifest unavailable", "service_unavailable")
+		return
+	}
+
+	var req resetAuthStateRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeAPIError(c, http.StatusBadRequest, "invalid request body", "invalid_request")
+		return
+	}
+
+	accountIDs := normalizeStringList(req.AccountIDs)
+	if len(accountIDs) == 0 {
+		writeAPIError(c, http.StatusBadRequest, "accountIds is required", "invalid_request")
+		return
+	}
+
+	allowed := make(map[string]struct{}, len(spec.AccountIDs))
+	for _, accountID := range spec.AccountIDs {
+		if accountID = strings.TrimSpace(accountID); accountID != "" {
+			allowed[accountID] = struct{}{}
+		}
+	}
+
+	selected := make([]string, 0, len(accountIDs))
+	for _, accountID := range accountIDs {
+		account := s.manifest.accountByID[accountID]
+		if account == nil {
+			continue
+		}
+		if len(allowed) > 0 {
+			if _, ok := allowed[accountID]; !ok {
+				continue
+			}
+		}
+		selected = append(selected, accountID)
+	}
+	if len(selected) == 0 {
+		writeAPIError(c, http.StatusNotFound, "no matching accounts found", "account_not_found")
+		return
+	}
+
+	selectedSet := make(map[string]struct{}, len(selected))
+	for _, accountID := range selected {
+		selectedSet[accountID] = struct{}{}
+	}
+	authIDs := make(map[string]struct{})
+	if s.authManager != nil {
+		for _, auth := range s.authManager.List() {
+			account := accountForAuthInManifest(s.manifest, auth)
+			if account == nil {
+				continue
+			}
+			if _, ok := selectedSet[account.ID]; ok && strings.TrimSpace(auth.ID) != "" {
+				authIDs[auth.ID] = struct{}{}
+			}
+		}
+	}
+	for _, accountID := range selected {
+		if authID := strings.TrimSpace(s.manifest.accountByID[accountID].AuthID); authID != "" {
+			authIDs[authID] = struct{}{}
+		}
+	}
+	if len(authIDs) > 0 && s.authManager == nil {
+		writeAPIError(c, http.StatusServiceUnavailable, "auth manager unavailable", "service_unavailable")
+		return
+	}
+
+	resetAuthCount := 0
+	for authID := range authIDs {
+		updated, err := s.authManager.ResetAuthState(c.Request.Context(), authID)
+		if err != nil {
+			writeAPIError(c, http.StatusBadGateway, err.Error(), "scheduler_reset_failed")
+			return
+		}
+		if updated != nil {
+			resetAuthCount++
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":         "ok",
+		"reset":          resetAuthCount,
+		"accountIds":     selected,
+		"authReset":      resetAuthCount,
+		"schedulerReset": len(selected),
+	})
+}
+
 func corsMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Header("Access-Control-Allow-Origin", "*")
@@ -4429,7 +4941,7 @@ func (s *relayServer) handleModels(c *gin.Context) {
 	}
 	models := clientCatalogModelsForAPIKey(s.manifest, spec)
 	if isCodexClientModelsRequest(c.Request) {
-		c.JSON(http.StatusOK, buildCodexClientModelsResponse(models, spec))
+		c.JSON(http.StatusOK, buildCodexClientModelsResponse(models, spec, contextWindowsForAPIKey(s.manifest, spec)))
 		return
 	}
 	c.JSON(http.StatusOK, buildModelsResponse(models))
@@ -4437,6 +4949,86 @@ func (s *relayServer) handleModels(c *gin.Context) {
 
 func (s *relayServer) handleResponses(c *gin.Context) {
 	s.handleExecutorRequest(c, sdktranslator.FormatOpenAIResponse, "")
+}
+
+func (s *relayServer) handleCodexLive(c *gin.Context) {
+	spec, ok := s.requireAPIKey(c)
+	if !ok {
+		return
+	}
+	if spec.ProviderGateway != nil {
+		writeAPIError(c, http.StatusBadRequest, "provider gateway does not support Codex live", "live_not_supported")
+		return
+	}
+	if s.codexLive == nil {
+		writeAPIError(c, http.StatusServiceUnavailable, "Codex live unavailable", "service_unavailable")
+		return
+	}
+	s.codexLive.Handle(c)
+}
+
+func (s *relayServer) handleCodexLiveSideband(c *gin.Context) {
+	spec, ok := s.requireAPIKey(c)
+	if !ok {
+		return
+	}
+	if spec.ProviderGateway != nil {
+		writeAPIError(c, http.StatusBadRequest, "provider gateway does not support Codex live", "live_not_supported")
+		return
+	}
+	if s.codexLive == nil {
+		writeAPIError(c, http.StatusServiceUnavailable, "Codex live unavailable", "service_unavailable")
+		return
+	}
+	s.codexLive.HandleSideband(c)
+}
+
+func (s *relayServer) codexRealtimeHandler(c *gin.Context, handle func(*codexlive.Handler, *gin.Context)) {
+	spec, ok := s.requireAPIKey(c)
+	if !ok {
+		return
+	}
+	if spec.ProviderGateway != nil {
+		writeAPIError(c, http.StatusBadRequest, "provider gateway does not support Codex realtime", "realtime_not_supported")
+		return
+	}
+	if s.codexLive == nil {
+		writeAPIError(c, http.StatusServiceUnavailable, "Codex realtime unavailable", "service_unavailable")
+		return
+	}
+	handle(s.codexLive, c)
+}
+
+func (s *relayServer) handleCodexRealtimeWebsocket(c *gin.Context) {
+	s.codexRealtimeHandler(c, func(h *codexlive.Handler, ctx *gin.Context) { h.HandleRealtimeWebsocket(ctx) })
+}
+
+func (s *relayServer) handleCodexRealtime(c *gin.Context) {
+	s.codexRealtimeHandler(c, func(h *codexlive.Handler, ctx *gin.Context) { h.Handle(ctx) })
+}
+
+func (s *relayServer) handleCodexClientSecret(c *gin.Context) {
+	s.codexRealtimeHandler(c, func(h *codexlive.Handler, ctx *gin.Context) { h.CreateClientSecret(ctx) })
+}
+
+func (s *relayServer) handleCodexLegacySession(c *gin.Context) {
+	s.codexRealtimeHandler(c, func(h *codexlive.Handler, ctx *gin.Context) { h.CreateLegacySession(ctx) })
+}
+
+func (s *relayServer) handleCodexTranscriptionSession(c *gin.Context) {
+	s.codexRealtimeHandler(c, func(h *codexlive.Handler, ctx *gin.Context) { h.HandleTranscriptionSession(ctx) })
+}
+
+func (s *relayServer) handleCodexTranslation(c *gin.Context) {
+	s.codexRealtimeHandler(c, func(h *codexlive.Handler, ctx *gin.Context) { h.HandleTranslation(ctx) })
+}
+
+func (s *relayServer) handleCodexHangup(c *gin.Context) {
+	s.codexRealtimeHandler(c, func(h *codexlive.Handler, ctx *gin.Context) { h.HandleHangup(ctx) })
+}
+
+func (s *relayServer) handleCodexSIPControl(c *gin.Context) {
+	s.codexRealtimeHandler(c, func(h *codexlive.Handler, ctx *gin.Context) { h.HandleSIPControl(ctx) })
 }
 
 func (s *relayServer) handleResponsesWebsocket(c *gin.Context) {
@@ -4524,8 +5116,8 @@ func (s *relayServer) handleCodexAlphaSearch(c *gin.Context) {
 	headers := c.Request.Header.Clone()
 	if sessionID := strings.TrimSpace(routing.ID); sessionID != "" {
 		headers.Set("X-Session-ID", sessionID)
-		if headers.Get("Session_id") == "" {
-			headers.Set("Session_id", sessionID)
+		if headers.Get("Session-Id") == "" && headers.Get("Session_id") == "" {
+			headers.Set("Session-Id", sessionID)
 		}
 	}
 
@@ -8066,7 +8658,13 @@ func main() {
 	}
 
 	usageTracker := newRequestUsageTracker()
-	policy := &requestPolicy{manifest: m, emitter: emitter, tracker: usageTracker}
+	tokenLimiter := newAPIKeyTokenLimiter(m)
+	policy := &requestPolicy{
+		manifest:     m,
+		emitter:      emitter,
+		tracker:      usageTracker,
+		tokenLimiter: tokenLimiter,
+	}
 	hook := &authHook{manifest: m, emitter: emitter}
 	priorityState := newAPIKeyPriorityStateStore(*manifestPath)
 	selector := &cockpitSelector{
@@ -8103,6 +8701,8 @@ func main() {
 	}
 	baseHandlers := sdkhandlers.NewBaseAPIHandlers(sdkCfg, coreManager)
 	responsesHandler := sdkopenai.NewOpenAIResponsesAPIHandler(baseHandlers)
+	liveHandler := codexlive.NewHandler(coreManager, cfg)
+	defer liveHandler.Close()
 	relay := &relayServer{
 		runtime:            runtime,
 		cfg:                cfg,
@@ -8111,6 +8711,7 @@ func main() {
 		emitter:            emitter,
 		policy:             policy,
 		responsesWebsocket: responsesHandler.ResponsesWebsocket,
+		codexLive:          liveHandler,
 		quotaPoolStatePath: *quotaPoolStatePath,
 	}
 	if err := runRelayHTTPServer(ctx, cfg, relay.router(), emitter); err != nil && !errors.Is(err, context.Canceled) {

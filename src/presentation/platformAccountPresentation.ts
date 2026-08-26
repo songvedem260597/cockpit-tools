@@ -35,7 +35,9 @@ import {
   formatCodexResetTime,
   getCodexAdditionalQuotaWindows,
   getCodexCodeReviewQuotaMetric,
+  getCodexQuotaWindowLabel,
   getCodexEffectiveQuotaPercentages,
+  getCodexMonthlyCreditUsage,
   getCodexPlanBadgePresentation,
   getCodexQuotaClass,
   getCodexQuotaWindows,
@@ -45,13 +47,17 @@ import {
   isCodexPendingOAuthAccount,
 } from "../types/codex";
 import { withCodexPlanBadgeStyle } from "../utils/codexPreferences";
+import { placeCodexMonthlyCreditsLast } from "../utils/codexQuotaItemOrder";
 import {
   formatClaudeResetTime,
   getClaudeAccountDisplayEmail,
   getClaudePlanBadge,
   getClaudePlanBadgeClass,
-  getClaudeQuotaClass,
 } from "../types/claude";
+import {
+  resolveClaudeDisplayPercentage,
+  resolveClaudeDisplayQuotaClass,
+} from "../utils/claudeQuotaDisplayPreference";
 import {
   formatGitHubCopilotResetTime,
   getGitHubCopilotPlanBadge,
@@ -154,6 +160,16 @@ export interface UnifiedQuotaMetric {
   total?: number;
   left?: number;
   hintText?: string;
+  windowStatsText?: string;
+  windowStats?: {
+    requestCount: number;
+    inputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+    userCostUsd?: number | null;
+  };
 }
 
 export interface UnifiedAccountPresentation {
@@ -690,6 +706,49 @@ function buildCodexNewApiQuotaItems(
   ];
 }
 
+function getCodexQuotaWindowTitle(
+  windowMinutes: number | undefined,
+  fallback: "hourly" | "weekly",
+  t: Translate,
+): string {
+  const label = getCodexQuotaWindowLabel(windowMinutes, fallback);
+  if (label === "5h") {
+    return t("codex.quota.hourly", "5小时配额");
+  }
+  if (label === "7d" || label === "Weekly") {
+    return t("codex.quota.weekly", "周配额");
+  }
+  const weeks = /^(\d+)\s*w(?:eek)?s?$/i.exec(label);
+  if (weeks) {
+    return t("codex.quota.windowWeeks", {
+      count: Number(weeks[1]),
+      defaultValue: "{{count}} 周配额",
+    });
+  }
+  const days = /^(\d+)d$/.exec(label);
+  if (days) {
+    return t("codex.quota.windowDays", {
+      count: Number(days[1]),
+      defaultValue: "{{count}} 天配额",
+    });
+  }
+  const hours = /^(\d+)h$/.exec(label);
+  if (hours) {
+    return t("codex.quota.windowHours", {
+      count: Number(hours[1]),
+      defaultValue: "{{count}} 小时配额",
+    });
+  }
+  const minutes = /^(\d+)m$/.exec(label);
+  if (minutes) {
+    return t("codex.quota.windowMinutes", {
+      count: Number(minutes[1]),
+      defaultValue: "{{count}} 分钟配额",
+    });
+  }
+  return label;
+}
+
 export function buildCodexAccountPresentation(
   account: CodexAccount,
   t: Translate,
@@ -713,29 +772,100 @@ export function buildCodexAccountPresentation(
       ? []
       : newApiQuotaItems.length > 0
       ? newApiQuotaItems
-      : getCodexQuotaWindows(account.quota).map((window) => ({
-          key: window.id,
-          label: window.label,
-          percentage: window.percentage,
-          quotaClass: getCodexQuotaClass(window.percentage),
-          valueText: `${window.percentage}%`,
-          resetText: window.resetTime
-            ? formatCodexResetTime(window.resetTime, t)
-            : "",
-          resetAt: window.resetTime,
-          hintText:
-            window.id === "primary" && weeklyBlocksHourlyHint
-              ? weeklyBlocksHourlyHint
-              : undefined,
-        }));
+      : getCodexQuotaWindows(account.quota).map((window) => {
+          const windowTitle = getCodexQuotaWindowTitle(
+            window.windowMinutes,
+            window.id === "secondary" ? "weekly" : "hourly",
+            t,
+          );
+          return {
+            key: window.id,
+            label: window.label,
+            percentage: window.percentage,
+            quotaClass: getCodexQuotaClass(window.percentage),
+            valueText: `${window.percentage}%`,
+            resetText: window.resetTime
+              ? formatCodexResetTime(window.resetTime, t)
+              : "",
+            resetAt: window.resetTime,
+            hintText: [
+              windowTitle,
+              window.id === "primary" ? weeklyBlocksHourlyHint : "",
+            ]
+              .filter(Boolean)
+              .join("\n"),
+          };
+        });
+  const monthlyCreditUsage = isCodexChatCompletionsApiKeyAccount(account)
+    ? null
+    : getCodexMonthlyCreditUsage(account.quota);
+  const monthlyCreditAmount =
+    monthlyCreditUsage?.remaining ??
+    Number.parseFloat(monthlyCreditUsage?.balance ?? "");
+  const hasMonthlyCredits =
+    monthlyCreditUsage != null &&
+    (monthlyCreditUsage.unlimited === true ||
+      (typeof monthlyCreditAmount === "number" &&
+        Number.isFinite(monthlyCreditAmount) &&
+        monthlyCreditAmount > 0));
+  if (hasMonthlyCredits) {
+    const total = monthlyCreditUsage.total;
+    const remaining = monthlyCreditUsage.remaining;
+    const percentage = monthlyCreditUsage.unlimited
+      ? 100
+      : monthlyCreditUsage.remainingPercent != null
+        ? monthlyCreditUsage.remainingPercent
+        : total != null && total > 0 && remaining != null
+          ? clampPercent((remaining / total) * 100)
+          : 0;
+    const amountText = monthlyCreditUsage.unlimited
+      ? t("codex.quota.unlimitedCredits", "∞")
+      : remaining != null
+        ? formatQuotaNumber(remaining)
+        : monthlyCreditUsage.balance
+          ? t("codex.quota.creditBalance", {
+              balance: monthlyCreditUsage.balance,
+              defaultValue: "{{balance}}",
+            })
+          : t("common.shared.quota.noData", "暂无配额数据");
+    quotaItems.push({
+      key: "monthly_credits",
+      label: t("codex.quota.monthlyCredits", "Credits"),
+      percentage,
+      quotaClass: "neutral",
+      valueText: t("codex.quota.monthlyCreditsInline", {
+        value: amountText,
+        defaultValue: "Credits：{{value}}",
+      }),
+      resetText: monthlyCreditUsage.resetTime
+        ? formatCodexResetTime(monthlyCreditUsage.resetTime, t)
+        : "",
+      resetAt: monthlyCreditUsage.resetTime,
+      used: monthlyCreditUsage.used,
+      total,
+      left: remaining,
+      hintText: t("codex.quota.monthlyCreditsHint", "本月 credits 剩余"),
+      showProgress: false,
+    });
+  }
   const additionalQuotaItems =
     !isCodexChatCompletionsApiKeyAccount(account)
       ? getCodexAdditionalQuotaWindows(account.quota).map((window) => {
-          const hintText = [window.limitName, window.meteredFeature]
-            .filter(Boolean)
-            .join(" · ");
+          const windowTitle = getCodexQuotaWindowTitle(
+            window.windowMinutes,
+            window.windowKind === "secondary" ? "weekly" : "hourly",
+            t,
+          );
           const limitLabel =
             window.limitLabel || t("codex.quota.additional", "额外额度");
+          const hintText = [
+            `${limitLabel} · ${windowTitle}`,
+            [window.limitName, window.meteredFeature]
+              .filter(Boolean)
+              .join(" · "),
+          ]
+            .filter(Boolean)
+            .join("\n");
           return {
             key: window.id,
             label: `${limitLabel} ${window.label}`,
@@ -746,7 +876,7 @@ export function buildCodexAccountPresentation(
               ? formatCodexResetTime(window.resetTime, t)
               : "",
             resetAt: window.resetTime,
-            hintText: hintText || undefined,
+            hintText,
           };
         })
       : [];
@@ -763,6 +893,7 @@ export function buildCodexAccountPresentation(
         ? formatCodexResetTime(codeReviewMetric.resetTime, t)
         : "",
       resetAt: codeReviewMetric.resetTime,
+      hintText: t("codex.quota.codeReview", "Code Review"),
     });
   }
   const planBadge = isCodexPendingOAuthAccount(account)
@@ -777,7 +908,7 @@ export function buildCodexAccountPresentation(
     displayName,
     planLabel: planBadge.label,
     planClass: withCodexPlanBadgeStyle(planBadge.className),
-    quotaItems,
+    quotaItems: placeCodexMonthlyCreditsLast(quotaItems),
   };
 }
 
@@ -787,21 +918,31 @@ export function buildClaudeAccountPresentation(
 ): UnifiedAccountPresentation {
   const quotaItems: UnifiedQuotaMetric[] = [];
   if (account.quota) {
+    const fiveHourDisplay = resolveClaudeDisplayPercentage(
+      account.quota.five_hour_percentage,
+    );
+    const sevenDayDisplay = resolveClaudeDisplayPercentage(
+      account.quota.seven_day_percentage,
+    );
     quotaItems.push({
       key: "five_hour",
       label: t("claude.quota.fiveHour", "Current session"),
-      percentage: account.quota.five_hour_percentage,
-      quotaClass: getClaudeQuotaClass(account.quota.five_hour_percentage),
-      valueText: `${account.quota.five_hour_percentage}%`,
+      percentage: fiveHourDisplay,
+      quotaClass: resolveClaudeDisplayQuotaClass(
+        account.quota.five_hour_percentage,
+      ),
+      valueText: `${fiveHourDisplay}%`,
       resetText: formatClaudeResetTime(account.quota.five_hour_reset_time),
       resetAt: account.quota.five_hour_reset_time,
     });
     quotaItems.push({
       key: "seven_day",
       label: t("claude.quota.sevenDay", "Current week (all models)"),
-      percentage: account.quota.seven_day_percentage,
-      quotaClass: getClaudeQuotaClass(account.quota.seven_day_percentage),
-      valueText: `${account.quota.seven_day_percentage}%`,
+      percentage: sevenDayDisplay,
+      quotaClass: resolveClaudeDisplayQuotaClass(
+        account.quota.seven_day_percentage,
+      ),
+      valueText: `${sevenDayDisplay}%`,
       resetText: formatClaudeResetTime(account.quota.seven_day_reset_time),
       resetAt: account.quota.seven_day_reset_time,
     });

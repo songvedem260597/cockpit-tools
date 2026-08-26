@@ -72,6 +72,7 @@ import {
   isCodexChatCompletionsApiKeyAccount,
   isCodexNewApiAccount,
 } from '../types/codex';
+import { isDeepSeekAccount } from '../utils/codexDeepSeekAccess';
 import './DashboardPage.css';
 import apiKeyFunIcon from '../assets/icons/apikey-fun.png';
 import { RobotIcon } from '../components/icons/RobotIcon';
@@ -117,6 +118,7 @@ import {
 } from '../services/codexApiKeyUsageRefreshService';
 import {
   isModelProviderUsageUnavailableError,
+  resolveNewApiQuotaSnapshot,
   type ModelProviderUsageSummary,
 } from '../services/modelProviderUsageService';
 import * as traeService from '../services/traeService';
@@ -192,9 +194,13 @@ function toFiniteNumber(value: number | null | undefined): number | null {
 
 function resolveDashboardCodexApiUsageMode(
   summary?: ModelProviderUsageSummary | null,
-): 'new_api' | 'sub2api' | null {
+): 'new_api' | 'sub2api' | 'deepseek' | null {
   if (!summary) return null;
-  if (summary.mode === 'new_api' || summary.mode === 'sub2api') {
+  if (
+    summary.mode === 'new_api' ||
+    summary.mode === 'sub2api' ||
+    summary.mode === 'deepseek'
+  ) {
     return summary.mode;
   }
   if (
@@ -862,7 +868,12 @@ export function DashboardPage({
     account: CodexAccount,
     options?: { force?: boolean },
   ) => {
-    if (isCodexChatCompletionsApiKeyAccount(account)) return;
+    if (
+      isCodexChatCompletionsApiKeyAccount(account) &&
+      !isDeepSeekAccount(account)
+    ) {
+      return;
+    }
     const apiKey = (account.openai_api_key || '').trim();
     const baseUrl = (account.api_base_url || '').trim();
     if (!apiKey || !baseUrl) return;
@@ -1583,7 +1594,9 @@ export function DashboardPage({
 
     const others = codexAccounts.filter((a) => {
       if (a.id === currentId) return false;
-      if (isCodexChatCompletionsApiKeyAccount(a)) return false;
+      if (isCodexChatCompletionsApiKeyAccount(a) && !isDeepSeekAccount(a)) {
+        return false;
+      }
       if (!a.quota) return false;
       return true;
     });
@@ -1601,7 +1614,13 @@ export function DashboardPage({
   const codexCardRefreshTargets = useMemo(() => {
     const deduped = new Map<string, CodexAccount>();
     [codexCurrentAccount, codexRecommended].forEach((account) => {
-      if (!account || isCodexChatCompletionsApiKeyAccount(account)) return;
+      if (
+        !account ||
+        (isCodexChatCompletionsApiKeyAccount(account) &&
+          !isDeepSeekAccount(account))
+      ) {
+        return;
+      }
       deduped.set(account.id, account);
     });
     return Array.from(deduped.values());
@@ -2283,18 +2302,27 @@ export function DashboardPage({
       const usageState = codexApiUsageMap[account.id];
       const usageSummary = usageState?.summary;
       const usageMode = resolveDashboardCodexApiUsageMode(usageSummary);
-      const newApiGranted = Number(
-        usageSummary?.details?.find((item) => item.key === 'totalGranted')?.value ?? NaN,
-      );
-      const newApiAvailable = Number(
-        usageSummary?.details?.find((item) => item.key === 'totalAvailable')?.value ?? NaN,
-      );
-      const newApiExpiresAt = Number(
-        usageSummary?.details?.find((item) => item.key === 'expiresAt')?.value ?? NaN,
-      );
+      const formatMiniUsageMoney = (
+        value?: number | null,
+        unit?: string | null,
+      ) => {
+        if (typeof value !== 'number' || !Number.isFinite(value)) return '-';
+        const normalized = (unit || 'CNY').trim();
+        if (normalized === 'USD') return `$${value.toFixed(2)}`;
+        if (normalized === 'CNY') return `¥${value.toFixed(2)}`;
+        return `${value.toFixed(2)} ${normalized}`;
+      };
+      const deepSeekDetailValue = (key: string) => {
+        const item = usageSummary?.details?.find((detail) => detail.key === key);
+        return item?.value || '-';
+      };
+      const newApiQuota = resolveNewApiQuotaSnapshot(usageSummary);
+      const newApiGranted = newApiQuota.granted;
+      const newApiAvailable = newApiQuota.available;
+      const newApiExpiresAt = newApiQuota.expiresAt;
       const isUnlimited = usageSummary?.quotaUnlimited === true;
       const progressPercent =
-        usageMode === 'new_api' && Number.isFinite(newApiGranted) && Number.isFinite(newApiAvailable) && newApiGranted > 0
+        usageMode === 'new_api' && newApiGranted != null && newApiAvailable != null && newApiGranted > 0
           ? Math.max(0, Math.min(100, Math.round(((newApiGranted - newApiAvailable) / newApiGranted) * 100)))
           : isUnlimited
             ? 100
@@ -2313,7 +2341,7 @@ export function DashboardPage({
             </div>
           </div>
 
-          {!isChatCompletionsApiKey && (
+          {(!isChatCompletionsApiKey || isDeepSeekAccount(account)) && (
             <div className="account-mini-quotas codex-api-mini-quotas">
               {usageMode === 'new_api' ? (
                 <div className="mini-quota-row-stacked">
@@ -2322,7 +2350,7 @@ export function DashboardPage({
                     <span className="model-pct high">
                       {isUnlimited
                         ? t('codex.newApi.quota.unlimited', '不限量')
-                        : Number.isFinite(newApiAvailable) && Number.isFinite(newApiGranted)
+                        : newApiAvailable != null && newApiGranted != null
                           ? `$${newApiAvailable.toFixed(2)} / $${newApiGranted.toFixed(2)}`
                           : '-'}
                     </span>
@@ -2334,7 +2362,7 @@ export function DashboardPage({
                     />
                   </div>
                   <div className="mini-reset-time">
-                    {Number.isFinite(newApiExpiresAt) && newApiExpiresAt > 0
+                    {newApiExpiresAt != null && newApiExpiresAt > 0
                       ? `${t('codex.modelProviders.usage.fields.expiresAt', '过期时间')} ${new Date(newApiExpiresAt * 1000).toLocaleDateString()}`
                       : t('dashboard.noData', '暂无数据')}
                   </div>
@@ -2354,6 +2382,21 @@ export function DashboardPage({
                     <strong>{typeof usageSummary?.todayTotalTokens === 'number' ? usageSummary.todayTotalTokens.toLocaleString('en-US') : '-'}</strong>
                   </div>
                 </div>
+              ) : usageMode === 'deepseek' ? (
+                <div className="codex-api-mini-stats">
+                  <div className="codex-api-mini-stat">
+                    <span>{t('codex.modelProviders.usage.fields.totalBalance', '总余额')}</span>
+                    <strong>{formatMiniUsageMoney(usageSummary?.balance, usageSummary?.unit)}</strong>
+                  </div>
+                  <div className="codex-api-mini-stat">
+                    <span>{t('codex.modelProviders.usage.fields.grantedBalance', '赠金余额')}</span>
+                    <strong>{deepSeekDetailValue('grantedBalance')}</strong>
+                  </div>
+                  <div className="codex-api-mini-stat">
+                    <span>{t('codex.modelProviders.usage.fields.toppedUpBalance', '充值余额')}</span>
+                    <strong>{deepSeekDetailValue('toppedUpBalance')}</strong>
+                  </div>
+                </div>
               ) : (
                 <span className="no-data-text">{t('dashboard.noData', '暂无数据')}</span>
               )}
@@ -2361,7 +2404,7 @@ export function DashboardPage({
           )}
 
           <div className="account-mini-actions icon-only-row">
-            {!isChatCompletionsApiKey && (
+            {(!isChatCompletionsApiKey || isDeepSeekAccount(account)) && (
               <button
                 className="mini-icon-btn"
                 onClick={() => void refreshCodexApiUsage(account, { force: true })}
@@ -2401,7 +2444,8 @@ export function DashboardPage({
         Boolean(account) &&
         isCodexApiKeyAccount(account!) &&
         !isCodexNewApiAccount(account!) &&
-        !isCodexChatCompletionsApiKeyAccount(account!),
+        (!isCodexChatCompletionsApiKeyAccount(account!) ||
+          isDeepSeekAccount(account!)),
     );
     targetAccounts.forEach((account) => {
       const usageState = codexApiUsageMap[account.id];

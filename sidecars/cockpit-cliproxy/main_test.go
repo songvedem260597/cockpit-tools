@@ -189,7 +189,7 @@ func TestSplitResponsesConcatenatedJSONDocumentsRejectsMalformedPayload(t *testi
 }
 
 func TestCodexClientModelsResponseShape(t *testing.T) {
-	response := buildCodexClientModelsResponse([]string{"gpt-5.4", "gpt-image-2", codexAutoReviewModel}, &apiKeySpec{})
+	response := buildCodexClientModelsResponse([]string{"gpt-5.4", "gpt-image-2", codexAutoReviewModel}, &apiKeySpec{}, nil)
 	models, ok := response["models"].([]map[string]any)
 	if !ok {
 		t.Fatalf("models response should contain a models array: %#v", response["models"])
@@ -235,7 +235,7 @@ func TestCodexClientModelsResponseShape(t *testing.T) {
 }
 
 func TestCodexClientModelsResponsePreserves56Template(t *testing.T) {
-	response := buildCodexClientModelsResponse([]string{"gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "custom-compat-model"}, &apiKeySpec{})
+	response := buildCodexClientModelsResponse([]string{"gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "custom-compat-model"}, &apiKeySpec{}, nil)
 	models, ok := response["models"].([]map[string]any)
 	if !ok {
 		t.Fatalf("models response should contain a models array: %#v", response["models"])
@@ -244,7 +244,7 @@ func TestCodexClientModelsResponsePreserves56Template(t *testing.T) {
 	if sol == nil {
 		t.Fatal("expected gpt-5.6-sol")
 	}
-	if intFromAny(sol["context_window"]) != 372000 || intFromAny(sol["max_context_window"]) != 372000 {
+	if intFromAny(sol["context_window"]) != 272000 || intFromAny(sol["max_context_window"]) != 921000 {
 		t.Fatalf("sol context windows = %#v / %#v", sol["context_window"], sol["max_context_window"])
 	}
 	if tiers, ok := sol["service_tiers"].([]any); !ok || len(tiers) != 1 {
@@ -283,6 +283,67 @@ func TestCodexClientModelsResponsePreserves56Template(t *testing.T) {
 	}
 }
 
+func TestCodexClientModelsResponseAppliesExplicitContextWindows(t *testing.T) {
+	response := buildCodexClientModelsResponse(
+		[]string{"gpt-5.4", "gpt-5.6-sol", "custom-flash"},
+		&apiKeySpec{},
+		map[string]int64{
+			"gpt-5.6-sol":  900000,
+			"custom-flash": 1048576,
+		},
+	)
+	models, ok := response["models"].([]map[string]any)
+	if !ok {
+		t.Fatalf("models response should contain a models array: %#v", response["models"])
+	}
+	official := findCodexClientModelForTest(models, "gpt-5.4")
+	sol := findCodexClientModelForTest(models, "gpt-5.6-sol")
+	custom := findCodexClientModelForTest(models, "custom-flash")
+	if official == nil || sol == nil || custom == nil {
+		t.Fatalf("expected official, remapped, and custom models: %#v", models)
+	}
+	if intFromAny(official["context_window"]) != 272000 {
+		t.Fatalf("official model should keep vendor context_window, got %#v", official["context_window"])
+	}
+	if intFromAny(sol["context_window"]) != 900000 || intFromAny(sol["max_context_window"]) != 900000 {
+		t.Fatalf("explicit remap window = %#v / %#v", sol["context_window"], sol["max_context_window"])
+	}
+	if intFromAny(custom["context_window"]) != 1048576 || intFromAny(custom["max_context_window"]) != 1048576 {
+		t.Fatalf("explicit custom window = %#v / %#v", custom["context_window"], custom["max_context_window"])
+	}
+}
+
+func TestContextWindowsForAPIKeyMergesScopedAccounts(t *testing.T) {
+	manifest := &manifest{
+		Accounts: []accountSpec{
+			{
+				ID: "account-a",
+				ModelContextWindows: map[string]int64{
+					"gpt-5.6-sol": 900000,
+				},
+			},
+			{
+				ID: "account-b",
+				ModelContextWindows: map[string]int64{
+					"custom-flash": 1048576,
+					"gpt-5.6-sol":  128000,
+				},
+			},
+		},
+	}
+	manifest.accountByID = map[string]*accountSpec{
+		"account-a": &manifest.Accounts[0],
+		"account-b": &manifest.Accounts[1],
+	}
+	merged := contextWindowsForAPIKey(manifest, &apiKeySpec{AccountIDs: []string{"account-b"}})
+	if merged["gpt-5.6-sol"] != 128000 || merged["custom-flash"] != 1048576 {
+		t.Fatalf("scoped merge = %#v", merged)
+	}
+	if _, ok := contextWindowsForAPIKey(manifest, &apiKeySpec{AccountIDs: []string{"account-a"}})["custom-flash"]; ok {
+		t.Fatal("account-a should not expose account-b windows")
+	}
+}
+
 func TestCodexClientModelsResponseDoesNotInjectFastMode(t *testing.T) {
 	for _, test := range []struct {
 		name string
@@ -293,7 +354,7 @@ func TestCodexClientModelsResponseDoesNotInjectFastMode(t *testing.T) {
 		{name: "provider gateway", spec: &apiKeySpec{ProviderGateway: &providerGatewaySpec{}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			response := buildCodexClientModelsResponse([]string{"gpt-5.6-sol", "custom-compat-model"}, test.spec)
+			response := buildCodexClientModelsResponse([]string{"gpt-5.6-sol", "custom-compat-model"}, test.spec, nil)
 			models, ok := response["models"].([]map[string]any)
 			if !ok {
 				t.Fatalf("models response should contain a models array: %#v", response["models"])
@@ -324,7 +385,7 @@ func TestCodexClientModelsResponseDoesNotInjectFastMode(t *testing.T) {
 func TestCodexClientModelsResponseEnablesWebsocketsWhenConfigured(t *testing.T) {
 	response := buildCodexClientModelsResponse([]string{"gpt-5.6-sol"}, &apiKeySpec{
 		ResponsesWebsockets: true,
-	})
+	}, nil)
 	models, ok := response["models"].([]map[string]any)
 	if !ok {
 		t.Fatalf("models response should contain a models array: %#v", response["models"])
@@ -560,7 +621,7 @@ func TestRelayServerCockpitQuotaUpstreamFailureReturnsScopedEmptyState(t *testin
 func TestCodexClientModelsResponseDisablesSearchForProviderGateway(t *testing.T) {
 	response := buildCodexClientModelsResponse([]string{"gpt-5.6-sol"}, &apiKeySpec{
 		ProviderGateway: &providerGatewaySpec{},
-	})
+	}, nil)
 	models, ok := response["models"].([]map[string]any)
 	if !ok {
 		t.Fatalf("models response should contain a models array: %#v", response["models"])
@@ -617,7 +678,7 @@ func TestCodexClientModelsResponseGatesProviderGatewayImageInput(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			response := buildCodexClientModelsResponse([]string{test.model}, &apiKeySpec{
 				ProviderGateway: test.gateway,
-			})
+			}, nil)
 			models, ok := response["models"].([]map[string]any)
 			if !ok {
 				t.Fatalf("models response should contain a models array: %#v", response["models"])
@@ -683,7 +744,7 @@ func stringFromAny(value any) string {
 }
 
 func TestCodexSparkUsesCompleteCodexClientCatalogTemplate(t *testing.T) {
-	response := buildCodexClientModelsResponse([]string{codexSparkCatalogTemplateModel, codexSparkModel}, &apiKeySpec{})
+	response := buildCodexClientModelsResponse([]string{codexSparkCatalogTemplateModel, codexSparkModel}, &apiKeySpec{}, nil)
 	models, ok := response["models"].([]map[string]any)
 	if !ok {
 		t.Fatalf("models response should contain a models array: %#v", response["models"])
@@ -1537,6 +1598,72 @@ func TestBackupAccountSelectorOverridesCachedAffinityWhenRegularRecovers(t *test
 	}
 }
 
+func TestUsagePrioritySelectorPrefersHighestAcrossRoutingStrategies(t *testing.T) {
+	preferredAccount := &accountSpec{ID: "preferred", AuthID: "preferred.json"}
+	regularAccount := &accountSpec{ID: "regular", AuthID: "regular.json"}
+	backupAccount := &accountSpec{ID: "backup", AuthID: "backup.json"}
+	m := &manifest{
+		Accounts:        []accountSpec{*preferredAccount, *regularAccount, *backupAccount},
+		RoutingStrategy: "auto",
+		CustomRoutingRules: []customRoutingRule{
+			{AccountID: "preferred", IsPreferred: true},
+			{AccountID: "regular"},
+			{AccountID: "backup", IsBackup: true},
+		},
+		accountByID: map[string]*accountSpec{
+			"preferred": preferredAccount,
+			"regular":   regularAccount,
+			"backup":    backupAccount,
+		},
+		accountByAuthID: map[string]*accountSpec{
+			"preferred.json": preferredAccount,
+			"regular.json":   regularAccount,
+			"backup.json":    backupAccount,
+		},
+		originalIndexByID: map[string]int{"preferred": 0, "regular": 1, "backup": 2},
+	}
+	cfg := &config.Config{}
+	cfg.Routing.SessionAffinity = true
+	cfg.Routing.SessionAffinityTTL = time.Minute.String()
+	selector := buildCoreAuthSelector(cfg, &cockpitSelector{manifest: m}, m, nil)
+	if stoppable, ok := selector.(coreauth.StoppableSelector); ok {
+		defer stoppable.Stop()
+	}
+
+	preferredAuth := &coreauth.Auth{
+		ID:             "preferred.json",
+		Unavailable:    true,
+		NextRetryAfter: time.Now().Add(time.Minute),
+	}
+	regularAuth := &coreauth.Auth{ID: "regular.json"}
+	backupAuth := &coreauth.Auth{ID: "backup.json"}
+	auths := []*coreauth.Auth{preferredAuth, regularAuth, backupAuth}
+	opts := cliproxyexecutor.Options{
+		OriginalRequest: []byte(`{"metadata":{"user_id":"user_xxx_account__session_c425b37d-e64d-4798-aef9-c8b0402fd713"}}`),
+	}
+
+	selected, err := selector.Pick(context.Background(), "codex", "gpt-5.4", opts, auths)
+	if err != nil || selected == nil || selected.ID != "regular.json" {
+		t.Fatalf("expected regular while preferred is unavailable, got auth=%#v err=%v", selected, err)
+	}
+
+	preferredAuth.Unavailable = false
+	preferredAuth.NextRetryAfter = time.Time{}
+	selected, err = selector.Pick(context.Background(), "codex", "gpt-5.4", opts, auths)
+	if err != nil || selected == nil || selected.ID != "preferred.json" {
+		t.Fatalf("expected recovered preferred auth to override regular affinity, got auth=%#v err=%v", selected, err)
+	}
+
+	preferredAuth.Unavailable = true
+	preferredAuth.NextRetryAfter = time.Now().Add(time.Minute)
+	regularAuth.Unavailable = true
+	regularAuth.NextRetryAfter = time.Now().Add(time.Minute)
+	selected, err = selector.Pick(context.Background(), "codex", "gpt-5.4", opts, auths)
+	if err != nil || selected == nil || selected.ID != "backup.json" {
+		t.Fatalf("expected backup when preferred and regular are unavailable, got auth=%#v err=%v", selected, err)
+	}
+}
+
 func int64PointerForTest(value int64) *int64 {
 	return &value
 }
@@ -1861,6 +1988,62 @@ func TestRequestPolicyMiddlewareSetsCPAUsageAPIKey(t *testing.T) {
 	}
 }
 
+func TestAPIKeyTokenLimiterAccumulatesAcrossModels(t *testing.T) {
+	m := &manifest{APIKeys: []apiKeySpec{{
+		ID:         "key_1",
+		Key:        "client-key",
+		TokenLimit: 10_000_000,
+		TokenUsed:  9_000_000,
+		Enabled:    true,
+	}}}
+	limiter := newAPIKeyTokenLimiter(m)
+	spec := &m.APIKeys[0]
+	if used, limit, exceeded := limiter.exceeded(spec); used != 9_000_000 || limit != 10_000_000 || exceeded {
+		t.Fatalf("unexpected initial limiter state: used=%d limit=%d exceeded=%v", used, limit, exceeded)
+	}
+	limiter.addUsage(spec, 400_000)
+	limiter.addUsage(spec, 600_000)
+	if used, limit, exceeded := limiter.exceeded(spec); used != 10_000_000 || limit != 10_000_000 || !exceeded {
+		t.Fatalf("expected limit to be reached across requests: used=%d limit=%d exceeded=%v", used, limit, exceeded)
+	}
+}
+
+func TestRequestPolicyBlocksKeyAtTokenLimit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	m := &manifest{APIKeys: []apiKeySpec{{
+		ID:         "key_1",
+		Label:      "Limited key",
+		Key:        "client-key",
+		TokenLimit: 10_000_000,
+		TokenUsed:  10_000_000,
+		Enabled:    true,
+	}}}
+	m.apiKeyByValue = map[string]*apiKeySpec{"client-key": &m.APIKeys[0]}
+	policy := &requestPolicy{
+		manifest:     m,
+		tracker:      newRequestUsageTracker(),
+		tokenLimiter: newAPIKeyTokenLimiter(m),
+	}
+	router := gin.New()
+	router.Use(policy.middleware())
+	router.POST("/v1/responses", func(c *gin.Context) {
+		t.Fatal("limited request should not reach the handler")
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.5"}`))
+	req.Header.Set("Authorization", "Bearer client-key")
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429, got %d: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"code":"token_limit_exceeded"`) {
+		t.Fatalf("expected token_limit_exceeded response: %s", w.Body.String())
+	}
+}
+
 type testExecutorStatusError struct {
 	status int
 }
@@ -2178,6 +2361,45 @@ func TestUsagePluginResolvesAPIKeyAndRequestKindFromCPARecord(t *testing.T) {
 	}
 	if payload.RequestKind != "text" {
 		t.Fatalf("request kind should be inferred from endpoint, got %q", payload.RequestKind)
+	}
+}
+
+func TestUsagePluginForwardsReasoningEffortInUsagePayload(t *testing.T) {
+	tracker := newRequestUsageTracker()
+	plugin := &usagePlugin{tracker: tracker}
+	ctx := internallogging.WithRequestID(context.Background(), "req-reasoning")
+	ctx = internallogging.WithEndpoint(ctx, "POST /v1/responses")
+
+	plugin.HandleUsage(ctx, coreusage.Record{
+		Provider:        "codex",
+		Model:           "gpt-5.4",
+		ReasoningEffort: "xhigh",
+		RequestedAt:     time.UnixMilli(123),
+		Latency:         50 * time.Millisecond,
+	})
+
+	payload, ok := tracker.finalize("req-reasoning", usageFinalizeInput{
+		status:        http.StatusOK,
+		latencyMS:     50,
+		completedAtMS: 123,
+	})
+	if !ok {
+		t.Fatal("expected usage payload")
+	}
+	if payload.ReasoningEffort != "xhigh" {
+		t.Fatalf("reasoning effort was not forwarded: %#v", payload)
+	}
+
+	wire, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal usage payload: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(wire, &decoded); err != nil {
+		t.Fatalf("decode usage payload: %v", err)
+	}
+	if got, ok := decoded["reasoningEffort"].(string); !ok || got != "xhigh" {
+		t.Fatalf("usage JSON reasoningEffort = %#v, want xhigh", decoded["reasoningEffort"])
 	}
 }
 
@@ -3102,6 +3324,83 @@ func TestRelayServerResetAuthStateClearsSelectedAccountCooldown(t *testing.T) {
 	}
 }
 
+func TestRelayServerResetSchedulerStateAcceptsAPIKeyAccountWithoutAuthID(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	manager := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
+	if _, err := manager.Register(context.Background(), &coreauth.Auth{
+		ID:         "api-auth-1",
+		Provider:   "codex",
+		Attributes: map[string]string{"api_key": "upstream-key"},
+		ModelStates: map[string]*coreauth.ModelState{
+			"gpt-5.5": {
+				Status:         coreauth.StatusError,
+				Unavailable:    true,
+				NextRetryAfter: time.Now().Add(30 * time.Minute),
+			},
+		},
+	}); err != nil {
+		t.Fatalf("register API-key auth: %v", err)
+	}
+	spec := &apiKeySpec{
+		ID:         "key_1",
+		Key:        "client-key",
+		Enabled:    true,
+		AccountIDs: []string{"api-account-1"},
+	}
+	account := &accountSpec{
+		ID:             "api-account-1",
+		AuthKind:       "api_key",
+		UpstreamAPIKey: "upstream-key",
+	}
+	m := &manifest{
+		APIKeys:       []apiKeySpec{*spec},
+		Accounts:      []accountSpec{*account},
+		apiKeyByValue: map[string]*apiKeySpec{"client-key": spec},
+		accountByID:   map[string]*accountSpec{"api-account-1": account},
+		accountByAPIKey: map[string]*accountSpec{
+			"upstream-key": account,
+		},
+	}
+	router := (&relayServer{
+		runtime:     &fakeRuntime{},
+		cfg:         &config.Config{},
+		manifest:    m,
+		authManager: manager,
+		policy:      &requestPolicy{manifest: m},
+	}).router()
+
+	req := httptest.NewRequest(
+		http.MethodPost,
+		"/v1/cockpit/accounts/reset-scheduler",
+		strings.NewReader(`{"accountIds":["api-account-1"]}`),
+	)
+	req.Header.Set("Authorization", "Bearer client-key")
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("unexpected status: %d body=%s", w.Code, w.Body.String())
+	}
+	var payload struct {
+		Reset      int      `json:"reset"`
+		AccountIDs []string `json:"accountIds"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode response: %v body=%s", err, w.Body.String())
+	}
+	if payload.Reset != 1 {
+		t.Fatalf("API-key auth scheduler state was not reset: %#v", payload)
+	}
+	if !reflect.DeepEqual(payload.AccountIDs, []string{"api-account-1"}) {
+		t.Fatalf("unexpected reset account ids: %#v", payload.AccountIDs)
+	}
+	updated, ok := manager.GetByID("api-auth-1")
+	if !ok || updated == nil || len(updated.ModelStates) != 0 || updated.Unavailable {
+		t.Fatalf("API-key auth state was not reset: %#v", updated)
+	}
+}
+
 func TestRelayServerFramesStreamingChatCompletionThroughRuntime(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	stream := make(chan cliproxyexecutor.StreamChunk, 2)
@@ -3709,6 +4008,62 @@ func TestRelayAcceptsResponsesPathAppendedToChatCompletionsBase(t *testing.T) {
 	}
 }
 
+func TestRelayRegistersCodexLiveRoutesAndSkipsModelRewriting(t *testing.T) {
+	t.Parallel()
+	spec := &apiKeySpec{
+		ID:            "live-key",
+		Key:           "client-key",
+		Enabled:       true,
+		AllowedModels: []string{"gpt-5.6-sol"},
+	}
+	m := &manifest{
+		APIKeys:       []apiKeySpec{*spec},
+		ModelIDs:      []string{"gpt-5.6-sol"},
+		apiKeyByValue: map[string]*apiKeySpec{spec.Key: spec},
+	}
+	router := (&relayServer{
+		manifest: m,
+		policy:   &requestPolicy{manifest: m, tokenLimiter: newAPIKeyTokenLimiter(m)},
+	}).router()
+
+	unauthorized := httptest.NewRequest(http.MethodPost, "/v1/live", strings.NewReader(`{"model":"gpt-live-1-codex","sdp":"v=0"}`))
+	unauthorized.Header.Set("Content-Type", "application/json")
+	unauthorizedRecorder := httptest.NewRecorder()
+	router.ServeHTTP(unauthorizedRecorder, unauthorized)
+	if unauthorizedRecorder.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthorized status = %d, want %d; body=%s", unauthorizedRecorder.Code, http.StatusUnauthorized, unauthorizedRecorder.Body.String())
+	}
+
+	authorized := httptest.NewRequest(http.MethodPost, "/v1/live", strings.NewReader(`{"model":"gpt-live-1-codex","sdp":"v=0"}`))
+	authorized.Header.Set("Authorization", "Bearer "+spec.Key)
+	authorized.Header.Set("Content-Type", "application/json")
+	authorizedRecorder := httptest.NewRecorder()
+	router.ServeHTTP(authorizedRecorder, authorized)
+	if authorizedRecorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("authorized status = %d, want %d; body=%s", authorizedRecorder.Code, http.StatusServiceUnavailable, authorizedRecorder.Body.String())
+	}
+	if strings.Contains(authorizedRecorder.Body.String(), "model_not_available") {
+		t.Fatalf("live request was rejected by text model validation: %s", authorizedRecorder.Body.String())
+	}
+
+	sideband := httptest.NewRequest(http.MethodGet, "/v1/live/call-123", nil)
+	sideband.Header.Set("Authorization", "Bearer "+spec.Key)
+	sidebandRecorder := httptest.NewRecorder()
+	router.ServeHTTP(sidebandRecorder, sideband)
+	if sidebandRecorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("sideband status = %d, want %d; body=%s", sidebandRecorder.Code, http.StatusServiceUnavailable, sidebandRecorder.Body.String())
+	}
+
+	realtimeCall := httptest.NewRequest(http.MethodPost, "/v1/realtime/calls", strings.NewReader(`{"model":"gpt-live-1-codex","sdp":"v=0"}`))
+	realtimeCall.Header.Set("Authorization", "Bearer "+spec.Key)
+	realtimeCall.Header.Set("Content-Type", "application/json")
+	realtimeRecorder := httptest.NewRecorder()
+	router.ServeHTTP(realtimeRecorder, realtimeCall)
+	if realtimeRecorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("realtime call status = %d, want %d; body=%s", realtimeRecorder.Code, http.StatusServiceUnavailable, realtimeRecorder.Body.String())
+	}
+}
+
 func TestSanitizeCodexAlphaSearchBodyRemovesLocalRoutingFields(t *testing.T) {
 	t.Parallel()
 	body := []byte(`{"query":"hello","prompt_cache_key":"drop-me","prompt_cache_retention":"24h","id":"sess-1"}`)
@@ -3996,6 +4351,86 @@ func TestResponsesWebsocketRejectsProviderGatewayBeforeCodexAuth(t *testing.T) {
 	}
 }
 
+func TestFilterRegistryModelsByExcludedModels(t *testing.T) {
+	models := []*cliproxy.ModelInfo{
+		{ID: "gpt-5.3-codex"},
+		{ID: "gpt-5.3-codex-spark"},
+		{ID: "gpt-5.4"},
+	}
+	filtered := filterRegistryModelsByExcluded(models, []string{"gpt-5.3-*"})
+	if len(filtered) != 1 || filtered[0].ID != "gpt-5.4" {
+		t.Fatalf("unexpected filtered models: %#v", filtered)
+	}
+}
+
+func TestExcludedModelsForAuthMergesManifestAndMetadata(t *testing.T) {
+	m := &manifest{
+		ExcludedModels: []string{"gpt-image-*"},
+		AccountModelRules: []accountModelRule{{
+			AccountID:      "plus-account",
+			ExcludedModels: []string{"gpt-5.3-codex-spark"},
+		}},
+		Accounts: []accountSpec{{
+			ID:     "plus-account",
+			AuthID: "plus-auth",
+			Email:  "plus@example.com",
+		}},
+	}
+	m.accountByID = map[string]*accountSpec{"plus-account": &m.Accounts[0]}
+	m.accountByAuthID = map[string]*accountSpec{"plus-auth": &m.Accounts[0]}
+	auth := &coreauth.Auth{
+		ID: "plus-auth",
+		Metadata: map[string]any{
+			"excluded_models": []string{"custom-model"},
+		},
+		Attributes: map[string]string{
+			"account_id": "plus-account",
+		},
+	}
+	excluded := excludedModelsForAuth(m, auth)
+	if len(excluded) != 3 {
+		t.Fatalf("expected 3 excluded patterns, got %#v", excluded)
+	}
+	if !authModelExcluded(m, auth, "gpt-5.3-codex-spark") {
+		t.Fatal("spark should be excluded for plus auth")
+	}
+	if authModelExcluded(m, auth, "gpt-5.4") {
+		t.Fatal("gpt-5.4 should remain available")
+	}
+}
+
+func TestRegisterManifestModelsForAuthRespectsPerAccountExclusions(t *testing.T) {
+	m := &manifest{
+		ModelIDs: []string{"gpt-5.3-codex", codexSparkModel, "gpt-5.4"},
+		Accounts: []accountSpec{{
+			ID:     "plus-account",
+			AuthID: "plus-auth",
+		}},
+	}
+	m.accountByID = map[string]*accountSpec{"plus-account": &m.Accounts[0]}
+	m.accountByAuthID = map[string]*accountSpec{"plus-auth": &m.Accounts[0]}
+	auth := &coreauth.Auth{
+		ID: "plus-auth",
+		Metadata: map[string]any{
+			"excluded_models": []string{codexSparkModel},
+		},
+		Attributes: map[string]string{
+			"account_id": "plus-account",
+		},
+	}
+	manager := coreauth.NewManager(nil, &cockpitSelector{manifest: m}, nil)
+	t.Cleanup(func() {
+		cliproxy.GlobalModelRegistry().UnregisterClient(auth.ID)
+	})
+	registerManifestModelsForAuth(manager, m, auth)
+	models := registry.GetGlobalRegistry().GetModelsForClient(auth.ID)
+	for _, model := range models {
+		if strings.EqualFold(model.ID, codexSparkModel) {
+			t.Fatalf("spark should not be registered for excluded auth: %#v", models)
+		}
+	}
+}
+
 func TestCoreAuthSelectorFiltersNewModelExclusionsBeforeSessionAffinity(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Routing.SessionAffinity = true
@@ -4036,5 +4471,89 @@ func TestCoreAuthSelectorFiltersNewModelExclusionsBeforeSessionAffinity(t *testi
 	}
 	if second == nil || second.ID != pro.ID {
 		t.Fatalf("Pick after exclusion = %#v, want %q", second, pro.ID)
+	}
+}
+
+func TestSidecarRuntimeDoesNotSelectAccountWithExcludedModel(t *testing.T) {
+	tempDir := t.TempDir()
+	authDir := filepath.Join(tempDir, "auths")
+	if err := os.MkdirAll(authDir, 0o755); err != nil {
+		t.Fatalf("create auth dir: %v", err)
+	}
+	configPath := filepath.Join(tempDir, "config.json")
+	if err := os.WriteFile(configPath, []byte(`{}`), 0o644); err != nil {
+		t.Fatalf("write config path: %v", err)
+	}
+
+	blockedFile := "blocked-luna.json"
+	allowedFile := "allowed-luna.json"
+	if err := os.WriteFile(filepath.Join(authDir, blockedFile), []byte(`{
+  "type":"codex",
+  "email":"blocked@example.com",
+  "access_token":"blocked-token",
+  "account_id":"acct-blocked",
+  "excluded_models":["GPT-5.6-LUNA", "gpt-5.7-*"]
+}`), 0o600); err != nil {
+		t.Fatalf("write blocked auth: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(authDir, allowedFile), []byte(`{
+  "type":"codex",
+  "email":"allowed@example.com",
+  "access_token":"allowed-token",
+  "account_id":"acct-allowed"
+}`), 0o600); err != nil {
+		t.Fatalf("write allowed auth: %v", err)
+	}
+
+	m := &manifest{
+		Accounts: []accountSpec{
+			{ID: "blocked-account", Email: "blocked@example.com", AuthID: blockedFile, AuthKind: "oauth"},
+			{ID: "allowed-account", Email: "allowed@example.com", AuthID: allowedFile, AuthKind: "oauth"},
+		},
+		ModelIDs:         []string{"gpt-5.6-luna", "gpt-5.7-preview", "gpt-5.4"},
+		accountByID:      make(map[string]*accountSpec),
+		accountByAuthID:  make(map[string]*accountSpec),
+		accountByAPIKey:  make(map[string]*accountSpec),
+		accountByChatGPT: make(map[string]*accountSpec),
+		accountByEmail:   make(map[string]*accountSpec),
+	}
+	for index := range m.Accounts {
+		account := &m.Accounts[index]
+		m.accountByID[account.ID] = account
+		m.accountByAuthID[strings.ToLower(account.AuthID)] = account
+		m.accountByEmail[strings.ToLower(account.Email)] = account
+	}
+
+	cfg := &config.Config{AuthDir: authDir}
+	manager := buildCoreAuthManager(cfg, &cockpitSelector{manifest: m}, &authHook{manifest: m}, m, nil, newRequestUsageTracker())
+	runtime, err := newSidecarRuntime(context.Background(), configPath, cfg, m, manager)
+	if err != nil {
+		t.Fatalf("newSidecarRuntime: %v", err)
+	}
+	defer runtime.Stop()
+
+	for attempt := 0; attempt < 8; attempt++ {
+		selected, errSelect := manager.SelectAuth(context.Background(), "codex", "gpt-5.6-luna", cliproxyexecutor.Options{})
+		if errSelect != nil {
+			t.Fatalf("SelectAuth attempt %d: %v", attempt, errSelect)
+		}
+		if account := accountForAuthInManifest(m, selected); account == nil || account.ID != "allowed-account" {
+			t.Fatalf("SelectAuth attempt %d selected blocked account: auth=%#v account=%#v", attempt, selected, account)
+		}
+	}
+
+	blockedAuth, ok := manager.GetByID(blockedFile)
+	if !ok || blockedAuth == nil {
+		t.Fatalf("blocked auth %q was not registered", blockedFile)
+	}
+	blockedModels := registry.GetGlobalRegistry().GetModelsForClient(blockedAuth.ID)
+	if info := findModelInfoForTest(blockedModels, "gpt-5.6-luna"); info != nil {
+		t.Fatalf("blocked auth still advertises exact excluded model: %#v", info)
+	}
+	if info := findModelInfoForTest(blockedModels, "gpt-5.7-preview"); info != nil {
+		t.Fatalf("blocked auth still advertises wildcard-excluded model: %#v", info)
+	}
+	if info := findModelInfoForTest(blockedModels, "gpt-5.4"); info == nil {
+		t.Fatal("blocked auth lost a non-excluded model")
 	}
 }
