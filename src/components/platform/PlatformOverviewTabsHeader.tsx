@@ -282,6 +282,7 @@ export function PlatformOverviewTabsHeader<T extends string = PlatformOverviewTa
         <div className="page-top-strip-left">
           <span className="page-top-strip-label">
             {t('settings.general.accountManagement', 'Account')}
+
           </span>
           <ManualHelpIconButton className="platform-header-help" />
         </div>

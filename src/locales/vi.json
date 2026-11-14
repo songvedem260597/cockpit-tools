@@ -649,7 +649,8 @@
       },
       "clear": "Xóa",
       "loginSuccess": "Đăng nhập thành công",
-      "switchAccount": "Chuyển tài khoản"
+      "switchAccount": "Chuyển tài khoản",
+      "close": "Đóng"
     },
     "sessionSharing": {
       "title": "Chia sẻ phiên cục bộ khi chuyển tài khoản",
@@ -719,6 +720,23 @@
       "failed": "Không thể hoàn tất thao tác. Trạng thái gần nhất được giữ lại. Vui lòng thử lại.",
       "loginAttempt": "Lần đăng nhập chưa xác định tài khoản",
       "removed": "Tài khoản cục bộ đã xóa"
+    },
+    "codexFingerprint": {
+      "modeLabel": "Chế độ dấu vân tay thiết bị",
+      "modeHint": "Chỉ OAuth; mặc định Phiên. Tách cài đặt/phiên theo tài khoản và viết lại workspace để các tài khoản máy không bị nối.",
+      "session": "Phiên (khuyến nghị)",
+      "device": "Thiết bị",
+      "full": "Đầy đủ",
+      "off": "Tắt",
+      "batchAction": "Đặt dấu vân tay",
+      "batchSaved": "Đã cập nhật chế độ dấu vân tay thiết bị cho {{count}} tài khoản OAuth",
+      "batchFailed": "Không thể cập nhật chế độ dấu vân tay thiết bị: {{error}}",
+      "short": "Dấu vân tay",
+      "settingsTitle": "Cài đặt dấu vân tay Codex",
+      "accountHint": "Đặt cách hội tụ ID thiết bị và phiên cho {{account}}.",
+      "batchHint": "Đặt cách hội tụ ID thiết bị và phiên cho {{count}} tài khoản OAuth đã chọn.",
+      "saved": "Đã lưu chế độ dấu vân tay thiết bị",
+      "saveFailed": "Không thể lưu chế độ dấu vân tay thiết bị: {{error}}"
     }
   },
   "nav": {
@@ -887,7 +905,8 @@
       "email": "Tài khoản",
       "quota": "Trạng thái hạn ngạch",
       "actions": "Hành động",
-      "speed": "Tốc độ"
+      "speed": "Tốc độ",
+      "account": "Tài khoản"
     },
     "empty": {
       "title": "Không có phiên bản nào",
@@ -1048,7 +1067,8 @@
       "syncThreadsNeedTwo": "Cần ít nhất hai phiên bản để đồng bộ luồng",
       "launchPrepared": "Lệnh khởi chạy đã sẵn sàng",
       "codexManagedStoreLaunchUnsafe": "Windows Store không thể truyền thư mục phiên bản một cách đáng tin cậy, vì vậy hệ thống đã chặn việc mở tài khoản mặc định. Hãy chuyển phiên bản này sang chế độ khởi chạy CLI rồi thử lại. Chi tiết: {{detail}}",
-      "speedUpdated": "Đã cập nhật tốc độ"
+      "speedUpdated": "Đã cập nhật tốc độ",
+      "accountMissing": "Tài khoản không tồn tại"
     },
     "accountLease": {
       "title": "Đang khởi động phiên bản Codex",
@@ -1526,7 +1546,20 @@
         "nativePredictionsDesc": "Tạo gợi ý tin nhắn tiếp theo bằng nhà cung cấp API và mô hình của cuộc trò chuyện hiện tại. Tiêu tốn thêm tín dụng API; khởi động lại Codex sau khi lưu."
       },
       "timeDisplayMode": "Hiển thị thời gian",
-      "timeDisplayModeDesc": "Thời gian trên thẻ và danh sách tài khoản. Mặc định là thời gian chuyển tài khoản"
+      "timeDisplayModeDesc": "Thời gian trên thẻ và danh sách tài khoản. Mặc định là thời gian chuyển tài khoản",
+      "codexClientPolicyTitle": "Cho phép máy khách Codex app-server toàn cục",
+      "codexClientPolicyDesc": "Khi bật, các tài khoản OAuth chỉ cho phép máy khách chính thức cũng chấp nhận máy khách app-server bên thứ ba.",
+      "codexAccountPolicies": "Chính sách tài khoản Codex OAuth",
+      "codexAccountPoliciesDesc": "Chỉ áp dụng cho tài khoản OpenAI OAuth tiêu chuẩn. Giá trị được lưu cục bộ và đồng bộ với dịch vụ API cục bộ.",
+      "codexNoOauthAccounts": "Không có tài khoản OpenAI OAuth để cấu hình",
+      "codexOfficialOnly": "Chỉ máy khách chính thức",
+      "codexAppServer": "Cho phép app-server",
+      "codexFingerprintMode": "Hợp nhất dấu vân tay",
+      "codexFingerprintOff": "Tắt",
+      "codexFingerprintDevice": "Chỉ thiết bị",
+      "codexFingerprintSession": "Thiết bị + phiên",
+      "codexFingerprintFull": "Hợp nhất đầy đủ",
+      "account": "Tài khoản"
     },
     "network": {
       "apiTitle": "API Antigravity Cockpit",
@@ -1913,7 +1946,9 @@
       "subscription": "Loại đăng ký",
       "quota": "Trạng thái hạn mức",
       "lastUsed": "Sử dụng lần cuối",
-      "actions": "Thao tác"
+      "actions": "Thao tác",
+      "createdAt": "Thời gian tạo",
+      "plan": "Gói"
     },
     "status": {
       "current": "Hiện tại",
@@ -2050,7 +2085,13 @@
       "show": "Hiện",
       "hide": "Ẩn",
       "short": "Ghi chú",
-      "addShort": "Thêm"
+      "addShort": "Thêm",
+      "fingerprintModeLabel": "Chế độ dấu vân tay thiết bị",
+      "fingerprintModeHint": "Chỉ OAuth; mặc định Phiên. Tách cài đặt/phiên theo tài khoản và viết lại workspace để các tài khoản máy không bị nối.",
+      "fingerprintModeSession": "Phiên (khuyến nghị)",
+      "fingerprintModeDevice": "Thiết bị",
+      "fingerprintModeFull": "Đầy đủ",
+      "fingerprintModeOff": "Tắt"
     },
     "groupByTag": "Nhóm theo thẻ",
     "untagged": "Chưa gắn thẻ",
@@ -2603,7 +2644,8 @@
   "codex": {
     "cli": {
       "launchSuccess": "Đã khởi chạy Codex CLI",
-      "selectWorkingDir": "Chọn thư mục làm việc cho Codex CLI"
+      "selectWorkingDir": "Chọn thư mục làm việc cho Codex CLI",
+      "quickLaunch": "Mở nhanh Codex CLI"
     },
     "resetAutomation": {
       "nothingToReset": "Hiện không có kỳ hạn mức nào cần đặt lại.",
@@ -3023,7 +3065,8 @@
       "oauth": "Ủy quyền OAuth",
       "token": "Nhập JSON",
       "local": "Nhập từ máy",
-      "accessToken": "Token truy cập"
+      "accessToken": "Token truy cập",
+      "targetGroup": "Nhóm đích"
     },
     "oauth": {
       "desc": "Nhấn nút bên dưới và hoàn tất ủy quyền OpenAI trong trình duyệt",
@@ -3056,7 +3099,13 @@
     },
     "agentIdentityRegistration": {
       "apiOnlyActionError": "Tài khoản Agent Identity chỉ khả dụng qua Dịch vụ API và không thể chuyển sang hoặc khởi chạy trực tiếp.",
-      "oauthBindingUnsupported": "Tài khoản Agent Identity chỉ dành cho Dịch vụ API và không thể dùng làm tài khoản liên kết OAuth."
+      "oauthBindingUnsupported": "Tài khoản Agent Identity chỉ dành cho Dịch vụ API và không thể dùng làm tài khoản liên kết OAuth.",
+      "noticeApiOnly": "Các tài khoản này chỉ dành cho Dịch vụ API và sẽ tự động được thêm vào nhóm tài khoản của dịch vụ.",
+      "noticeConfirm": "Tôi đã hiểu, tiếp tục",
+      "noticeCredential": "Ứng dụng tạo và lưu cục bộ khóa riêng Agent Identity. Hãy bảo vệ bản sao xuất ra như mật khẩu.",
+      "noticeMessage": "Đã phát hiện {{count}} tài khoản Web Session. Khi tiếp tục, các tài khoản sẽ tự động được đăng ký dưới dạng Agent Identity.",
+      "noticeNoSwitch": "Không thể dùng chúng để chuyển tài khoản Codex thông thường, khởi chạy trực tiếp ứng dụng chính thức hay CLI hoặc làm tài khoản liên kết OAuth.",
+      "noticeTitle": "Lưu ý khi nhập Web Session"
     },
     "webSessionImport": {
       "noticeTitle": "Lưu ý Web Session",
@@ -3134,7 +3183,9 @@
         "freeNoticeUnstable": "Proxy tài khoản Free có thể không ổn định. Hãy dùng thận trọng.",
         "restrictFreeDisableConfirmTitle": "Cho phép tài khoản Free",
         "restrictFreeDisableConfirmMessage": "Proxy tài khoản Free có thể không ổn định. Bạn có chắc muốn dùng không?",
-        "manageMembers": "Quản lý thành viên"
+        "manageMembers": "Quản lý thành viên",
+        "chatApiKeyUnsupported": "Không hỗ trợ Chat Completions",
+        "deepseekUnsupported": "DeepSeek chưa hỗ trợ"
       },
       "entryAction": "Thêm vào dịch vụ API",
       "testAction": "Kiểm tra",
@@ -3516,6 +3567,14 @@
       "requestDetail": {
         "invalidRequestId": "ID yêu cầu không hợp lệ.",
         "settingsChanged": "Cài đặt đã được thay đổi bởi thao tác khác. Hãy thử lại."
+      },
+      "riskNotice": {
+        "title": "Lưu ý rủi ro",
+        "message": "Các tính năng liên quan đến dịch vụ Codex API hiện tại về bản chất là cách dùng thông qua reverse proxy. Ở thời điểm hiện tại, phía chính thức chưa hạn chế rõ ràng hành vi này, nhưng chính sách, quy định hoặc khả năng sử dụng có thể thay đổi trong tương lai. Khi tiếp tục sử dụng tính năng này, bạn xác nhận đã hiểu tình huống này và tự chịu các rủi ro liên quan.",
+        "remember": "Tôi đã hiểu, đừng nhắc lại",
+        "acknowledge": "Tôi đã hiểu",
+        "continueStart": "Tiếp tục",
+        "continueSwitch": "Tiếp tục"
       }
     },
     "local": {
@@ -3873,7 +3932,11 @@
       "runtimeConfigCodexCliPlaceholder": "ví dụ: /opt/homebrew/bin/codex",
       "runtimeConfigNodeLabel": "Đường dẫn node",
       "runtimeConfigNodePlaceholder": "ví dụ: /opt/homebrew/bin/node",
-      "runtimeConfigApplyHint": "Sau khi chỉnh sửa, bấm \"Kiểm tra lại CLI\" để lưu và áp dụng ngay."
+      "runtimeConfigApplyHint": "Sau khi chỉnh sửa, bấm \"Kiểm tra lại CLI\" để lưu và áp dụng ngay.",
+      "officialChatRuntimeTitle": "Trực tiếp chính thức",
+      "officialChatRuntimePath": "Trò chuyện Codex chính thức của ChatGPT",
+      "officialChatRuntimeSource": "Trực tiếp chính thức",
+      "officialChatRuntimeMessage": "Trò chuyện trực tiếp bằng tài khoản OAuth"
     },
     "sessionManager": {
       "title": "Quản lý phiên",
@@ -4155,7 +4218,8 @@
         "hint": "Phiên này tồn tại trên nhiều instance. Chọn instance để mở vị trí tệp:",
         "rolloutHint": "Phiên này tồn tại trên nhiều instance. Chọn instance để mở tệp phiên:",
         "running": "Đang chạy"
-      }
+      },
+      "pickInstancePrompt": "Phiên tồn tại trên nhiều instance. Nhập ID instance:"
     },
     "sessionUsage": {
       "tab": "Mức dùng",
@@ -4260,7 +4324,8 @@
         "fetchCredentialsRequired": "Hãy nhập API Key và Base URL trước.",
         "fetchEmpty": "Nhà cung cấp không trả về mô hình nào. Danh sách hiện tại được giữ nguyên.",
         "fetchFailed": "Không thể lấy mô hình từ nhà cung cấp: {{error}}",
-        "syncRequiresModels": "Hãy lấy hoặc nhập ít nhất một mô hình trước khi đồng bộ với Codex."
+        "syncRequiresModels": "Hãy lấy hoặc nhập ít nhất một mô hình trước khi đồng bộ với Codex.",
+        "contextWindowInvalid": "Cửa sổ ngữ cảnh không hợp lệ"
       },
       "actions": {
         "addAndSwitch": "Thêm và chuyển"
@@ -4695,7 +4760,8 @@
           "totalGranted": "Đã cấp",
           "totalAvailable": "Khả dụng",
           "isAvailable": "Số dư khả dụng",
-          "modelLimitsEnabled": "Giới hạn mô hình"
+          "modelLimitsEnabled": "Giới hạn mô hình",
+          "modelName": "Tên model"
         },
         "accountBalance": "Số dư tài khoản",
         "unlimitedQuota": "Không giới hạn",
@@ -5266,7 +5332,8 @@
         "progress": "Đang khôi phục cấu hình tài khoản ({{attempt}}/{{total}})",
         "partialUnavailable": "Một số tài khoản không khả dụng. Các tài khoản khác vẫn có thể xử lý yêu cầu. Kiểm tra liên kết tài khoản với Key.",
         "unavailable": "Cần khôi phục cấu hình tài khoản. Kiểm tra liên kết tài khoản với Key rồi thử lại."
-      }
+      },
+      "customRoutingSelected": "Đã chọn {{count}} tài khoản"
     },
     "apiKey": {
       "renameSuccess": "Đã đổi tên",
@@ -6494,7 +6561,37 @@
       "more": "Xem thêm",
       "loadFailed": "Không tải được lịch sử",
       "officialUnavailable": "Tài khoản này không hỗ trợ lịch sử đặt lại chính thức"
-    }
+    },
+    "oauthPolicy": {
+      "globalTitle": "Cho phép app-server bên thứ ba",
+      "globalDescription": "Khi bật, bản tóm tắt chính sách hiện tại sẽ hiển thị; chọn Quản lý để cấu hình hàng loạt hoặc từng tài khoản.",
+      "manage": "Cài đặt",
+      "title": "Chính sách tài khoản Codex OAuth",
+      "description": "Áp dụng chính sách cho các tài khoản đã chọn hoặc sửa trực tiếp một tài khoản.",
+      "noAccounts": "Không có tài khoản Codex OAuth có thể cấu hình",
+      "selectAll": "Chọn tất cả",
+      "selectedCount": "Đã chọn {{count}} tài khoản",
+      "selectAccounts": "Hãy chọn ít nhất một tài khoản.",
+      "selectBatchPolicy": "Hãy chọn ít nhất một chính sách.",
+      "officialOnly": "Chỉ ứng dụng chính thức",
+      "officialOnlyShort": "Chỉ chính thức",
+      "officialOnlyUnchanged": "Ứng dụng chính thức: không đổi",
+      "officialOnlyOn": "Ứng dụng chính thức: bật",
+      "officialOnlyOff": "Ứng dụng chính thức: tắt",
+      "appServer": "Cho phép app-server",
+      "appServerShort": "Cho phép app-server",
+      "appServerUnchanged": "app-server: không đổi",
+      "appServerOn": "app-server: bật",
+      "appServerOff": "app-server: tắt",
+      "fingerprint": "Dấu vân tay thiết bị",
+      "fingerprintMode": "Chế độ dấu vân tay",
+      "fingerprintUnchanged": "Dấu vân tay: không đổi",
+      "fingerprintOn": "Dấu vân tay: đặt chế độ",
+      "fingerprintOff": "Dấu vân tay: tắt",
+      "applyBatch": "Áp dụng cho mục đã chọn"
+    },
+    "exportAuthFailed": "Xuất lỗi",
+    "exportAuthFailedTitle": "Xuất tất cả tài khoản auth lỗi"
   },
   "githubCopilot": {
     "title": "Quản lý tài khoản GitHub Copilot",
@@ -6625,7 +6722,8 @@
   },
   "quickSettings": {
     "codexWindow": {
-      "orDivider": "Chỉ cần thỏa một điều kiện"
+      "orDivider": "Chỉ cần thỏa một điều kiện",
+      "primaryWindowMeaning": "Cửa sổ chính của ứng dụng Codex"
     },
     "antigravity": {
       "title": "Cài đặt Antigravity IDE",
@@ -6800,6 +6898,9 @@
     "traeSoloCn": {
       "appPath": "Đường dẫn TraeWork CN",
       "title": "Cài đặt TraeWork CN"
+    },
+    "appPath": {
+      "scanEmpty": "Không tìm thấy ứng dụng phù hợp"
     }
   },
   "quotaAlert": {
@@ -7473,6 +7574,12 @@
     },
     "quota": {
       "usedOfTotal": "{{used}} / {{total}}​"
+    },
+    "sessions": {
+      "title": "Tệp phiên cục bộ",
+      "desc": "Tệp phiên cục bộ — Quét cục bộ và mở vị trí.",
+      "empty": "Không thấy tệp phiên",
+      "open": "Mở vị trí"
     }
   },
   "qoder": {
@@ -8712,7 +8819,8 @@
       "baseUrlLabel": "URL gốc",
       "baseUrlPlaceholder": "Để trống dùng địa chỉ Anthropic",
       "keyFieldLabel": "Trường auth",
-      "baseUrlInvalid": "Base URL không hợp lệ"
+      "baseUrlInvalid": "Base URL không hợp lệ",
+      "label": "API Key"
     },
     "desktopOAuth": {
       "cliUnsupported": "Tài khoản này không thể khởi chạy Claude Code CLI.",
@@ -8815,7 +8923,13 @@
       "saveFailed": "Lưu ghi chú thất bại: {{error}}",
       "emptyTitle": "Thêm ghi chú tài khoản",
       "short": "Ghi chú",
-      "addShort": "Ghi chú"
+      "addShort": "Ghi chú",
+      "fingerprintModeLabel": "Chế độ dấu vân tay thiết bị",
+      "fingerprintModeHint": "Chỉ OAuth; mặc định Phiên. Tách cài đặt/phiên theo tài khoản và viết lại workspace để các tài khoản máy không bị nối.",
+      "fingerprintModeSession": "Phiên (khuyến nghị)",
+      "fingerprintModeDevice": "Thiết bị",
+      "fingerprintModeFull": "Đầy đủ",
+      "fingerprintModeOff": "Tắt"
     },
     "account": {
       "signedInWith": "Đăng nhập bằng {{provider}}",

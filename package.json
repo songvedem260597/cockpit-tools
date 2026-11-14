@@ -22,7 +22,11 @@
     "tauri:dev": "node scripts/tauri-dev.cjs",
     "tauri": "node scripts/tauri.cjs",
     "sync-version": "node scripts/sync-version.js",
-    "test:rust:core": "cargo test --package cockpit-core -- --test-threads=1"
+    "test:rust:core": "cargo test --package cockpit-core -- --test-threads=1",
+    "lite:web": "vite build --config vite.lite.config.ts",
+    "lite:check": "node scripts/check-lite-translations.cjs",
+    "lite:build": "node scripts/build-lite.cjs"
+
   },
   "dependencies": {
     "@tauri-apps/api": "~2.10.0",

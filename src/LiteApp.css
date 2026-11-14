@@ -1,0 +1,754 @@
+.cockpit-lite-shell {
+  --lite-rail-width: 92px;
+  background:
+    radial-gradient(circle at 8% 4%, rgba(37, 99, 235, 0.09), transparent 34%),
+    radial-gradient(circle at 96% 0%, rgba(13, 148, 136, 0.08), transparent 30%),
+    var(--bg-primary);
+}
+
+.lite-platform-rail {
+  position: fixed;
+  inset-inline-start: 14px;
+  top: 50%;
+  z-index: 1050;
+  width: 74px;
+  padding: 10px 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  transform: translateY(-50%);
+  border: 1px solid var(--border);
+  border-radius: 22px;
+  background: color-mix(in srgb, var(--bg-secondary) 96%, transparent);
+  box-shadow: 0 14px 40px rgba(15, 23, 42, 0.11);
+  backdrop-filter: blur(14px);
+  -webkit-app-region: no-drag;
+}
+
+.lite-brand {
+  width: 38px;
+  height: 38px;
+  margin: 2px auto 4px;
+  display: grid;
+  place-items: center;
+  border-radius: 13px;
+  color: #fff;
+  background: linear-gradient(135deg, #2563eb, #0ea5a5);
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: -0.04em;
+  box-shadow: 0 8px 18px rgba(37, 99, 235, 0.24);
+}
+
+.lite-platform-button {
+  min-height: 62px;
+  padding: 8px 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: 0;
+  border-radius: 16px;
+  color: var(--text-secondary);
+  background: transparent;
+  cursor: pointer;
+  transition: color 150ms ease, background 150ms ease, transform 150ms ease;
+}
+
+.lite-platform-button span {
+  max-width: 62px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.lite-platform-button:hover {
+  color: var(--primary);
+  background: var(--bg-hover);
+  transform: translateY(-1px);
+}
+
+.lite-platform-button.active {
+  color: #fff;
+  background: linear-gradient(135deg, #2563eb, #0ea5a5);
+  box-shadow: 0 8px 16px rgba(37, 99, 235, 0.22);
+}
+
+.lite-platform-spacer {
+  flex: 1 1 auto;
+}
+
+.main-wrapper.lite-main-wrapper {
+  margin-inline-start: 106px;
+  padding: 34px 24px 24px 0;
+  padding-inline-end: 24px;
+  gap: 16px;
+  scrollbar-gutter: stable;
+}
+
+.lite-content-header {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 18px 20px;
+  border: 1px solid var(--border-light);
+  border-radius: 18px;
+  background: color-mix(in srgb, var(--bg-secondary) 96%, transparent);
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.07);
+}
+
+.lite-content-heading {
+  min-width: 210px;
+}
+
+.lite-content-eyebrow {
+  display: block;
+  margin-bottom: 8px;
+  color: var(--text-muted);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.16em;
+}
+
+.lite-content-title-row {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+}
+
+.lite-content-icon {
+  width: 38px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  border-radius: 12px;
+  color: #fff;
+  background: #2563eb;
+}
+
+.lite-content-title-row h1 {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 19px;
+  font-weight: 750;
+  line-height: 1.15;
+  letter-spacing: -0.025em;
+}
+
+.lite-content-title-row p {
+  margin: 3px 0 0;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.lite-content-tabs {
+  margin: 0;
+  padding: 5px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 3px;
+  border: 1px solid var(--border-light);
+  border-radius: 13px;
+  background: var(--bg-tertiary);
+  box-shadow: none;
+}
+
+.lite-content-tabs .filter-tab {
+  min-height: 35px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 9px;
+  color: var(--text-secondary);
+  background: transparent;
+  box-shadow: none;
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.lite-content-tabs .filter-tab:hover {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--bg-secondary) 72%, transparent);
+}
+
+.lite-content-tabs .filter-tab.active {
+  color: #1d4ed8;
+  background: var(--bg-secondary);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08);
+}
+
+.lite-content-tabs .tab-icon {
+  width: 15px;
+  height: 15px;
+}
+
+.cockpit-lite-shell .codex-accounts-page,
+.cockpit-lite-shell .accounts-page,
+.cockpit-lite-shell .instances-page,
+.cockpit-lite-shell .wakeup-page,
+.cockpit-lite-shell .wakeup-verification-page {
+  gap: 14px;
+}
+
+.cockpit-lite-shell .toolbar,
+.cockpit-lite-shell .selection-bar,
+.cockpit-lite-shell .codex-overview-selection-bar {
+  border-color: var(--border-light);
+  border-radius: 15px;
+  background: color-mix(in srgb, var(--bg-secondary) 96%, transparent);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.055);
+}
+
+.cockpit-lite-shell .account-card,
+.cockpit-lite-shell .codex-account-card,
+.cockpit-lite-shell .glass-card {
+  border-color: var(--border-light);
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--bg-secondary) 97%, transparent);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.065);
+}
+
+.cockpit-lite-shell .account-card:hover,
+.cockpit-lite-shell .codex-account-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 14px 30px rgba(15, 23, 42, 0.095);
+}
+
+.lite-loading {
+  min-height: 260px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.lite-settings-page {
+  gap: 14px;
+}
+
+.lite-settings-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 20px 22px;
+  border: 1px solid var(--border-light);
+  border-radius: 18px;
+  background: color-mix(in srgb, var(--bg-secondary) 97%, transparent);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.055);
+}
+
+.lite-settings-heading {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+}
+
+.lite-settings-heading .lite-content-eyebrow {
+  margin-bottom: 4px;
+}
+
+.lite-settings-heading h1,
+.lite-settings-section-title h2 {
+  margin: 0;
+  color: var(--text-primary);
+  letter-spacing: -0.025em;
+}
+
+.lite-settings-heading h1 {
+  font-size: 20px;
+}
+
+.lite-settings-heading p,
+.lite-settings-section-title p {
+  margin: 4px 0 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.lite-settings-save {
+  min-height: 38px;
+  padding: 0 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: 0;
+  border-radius: 11px;
+  color: #fff;
+  background: linear-gradient(135deg, #2563eb, #0ea5a5);
+  box-shadow: 0 8px 18px rgba(37, 99, 235, 0.2);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.lite-settings-save:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.lite-settings-tabs {
+  padding: 5px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+  border: 1px solid var(--border-light);
+  border-radius: 15px;
+  background: var(--bg-tertiary);
+}
+
+.lite-settings-tabs button {
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: 0;
+  border-radius: 10px;
+  color: var(--text-secondary);
+  background: transparent;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.lite-settings-tabs button:hover {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--bg-secondary) 75%, transparent);
+}
+
+.lite-settings-tabs button.active {
+  color: #1d4ed8;
+  background: var(--bg-secondary);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08);
+}
+
+.lite-settings-card {
+  overflow: hidden;
+  border: 1px solid var(--border-light);
+  border-radius: 18px;
+  background: color-mix(in srgb, var(--bg-secondary) 97%, transparent);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.055);
+}
+
+.lite-settings-section-title {
+  padding: 20px 22px 17px;
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  border-bottom: 1px solid var(--border-light);
+}
+
+.lite-settings-section-title > svg {
+  margin-top: 1px;
+  color: #2563eb;
+}
+
+.lite-settings-section-title h2 {
+  font-size: 15px;
+}
+
+.lite-settings-row {
+  min-height: 70px;
+  padding: 14px 22px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 28px;
+  border-bottom: 1px solid var(--border-light);
+}
+
+.lite-settings-row:last-child {
+  border-bottom: 0;
+}
+
+.lite-settings-row > span {
+  min-width: 220px;
+  flex: 1 1 auto;
+}
+
+.lite-settings-row strong,
+.lite-settings-row small {
+  display: block;
+}
+
+.lite-settings-row strong {
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.lite-settings-row small {
+  margin-top: 4px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.lite-settings-row select,
+.lite-settings-row input[type='number'],
+.lite-settings-path input {
+  min-height: 36px;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--text-primary);
+  background: var(--bg-tertiary);
+  outline: none;
+}
+
+.lite-settings-row select {
+  width: 220px;
+  padding: 0 11px;
+}
+
+.lite-settings-number {
+  width: 120px;
+  padding: 0 11px;
+  text-align: right;
+}
+
+.lite-settings-number.wide {
+  width: 220px;
+}
+
+.lite-settings-row input[type='checkbox'] {
+  width: 38px;
+  height: 21px;
+  accent-color: #2563eb;
+  cursor: pointer;
+}
+
+.lite-settings-path {
+  width: min(520px, 55vw);
+  display: flex;
+  gap: 8px;
+}
+
+.lite-settings-path input {
+  min-width: 0;
+  flex: 1 1 auto;
+  padding: 0 11px;
+}
+
+.lite-settings-path button {
+  min-height: 36px;
+  padding: 0 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--text-primary);
+  background: var(--bg-secondary);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.lite-settings-runtime-note {
+  margin: 16px 22px 20px;
+  padding: 13px 15px;
+  border: 1px solid rgba(16, 185, 129, 0.28);
+  border-radius: 12px;
+  color: #047857;
+  background: rgba(16, 185, 129, 0.08);
+  font-size: 12px;
+}
+
+.lite-settings-notice {
+  padding: 11px 14px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: 12px;
+  font-size: 12px;
+}
+
+.lite-settings-notice.success {
+  color: #047857;
+  background: rgba(16, 185, 129, 0.1);
+}
+
+.lite-settings-notice.error {
+  color: #b91c1c;
+  background: rgba(239, 68, 68, 0.1);
+}
+
+.lite-settings-loading {
+  min-height: 260px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+/* Claude giữ nguyên bố cục tab của trang gốc, chỉ khoác lại vỏ thẻ của Lite. */
+/* Antigravity account cards in Lite: prevent tall verification cards from
+   stretching unrelated cards in the same CSS grid row. */
+.cockpit-lite-shell .accounts-page .accounts-grid {
+  align-items: start;
+  gap: 16px;
+}
+
+.cockpit-lite-shell .accounts-page .accounts-grid > .account-card {
+  align-self: start;
+  min-height: 0;
+  height: auto;
+  min-width: 0;
+  padding: 16px;
+  gap: 10px;
+}
+
+.cockpit-lite-shell .accounts-page .account-card .card-top {
+  row-gap: 8px;
+}
+
+.cockpit-lite-shell .accounts-page .account-card .card-quota-grid {
+  min-width: 0;
+  padding: 12px;
+}
+
+.cockpit-lite-shell .accounts-page .account-card .model-label {
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.cockpit-lite-shell .accounts-page .account-card .quota-compact-reset,
+.cockpit-lite-shell .accounts-page .account-card .quota-reset {
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.cockpit-lite-shell .accounts-page .account-card .tier-badge,
+.cockpit-lite-shell .accounts-page .account-card .verification-status-pill {
+  font-size: 10px;
+}
+
+.cockpit-lite-shell .accounts-page .account-card .codex-account-note-chip {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: auto;
+  max-width: 100%;
+  min-height: 27px;
+  padding: 4px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.cockpit-lite-shell .accounts-page .account-card .codex-account-note-chip svg {
+  flex: 0 0 auto;
+}
+
+.cockpit-lite-shell .accounts-page .account-card .codex-account-note-chip:hover {
+  color: var(--primary);
+  border-color: var(--primary);
+  background: var(--primary-light);
+}
+
+.cockpit-lite-shell .accounts-page .account-card .card-footer {
+  min-width: 0;
+  margin-top: 2px;
+  gap: 8px;
+}
+
+.cockpit-lite-shell .accounts-page .account-card .card-actions {
+  max-width: 100%;
+}
+
+/* Claude Lite account cards use Codex grid classes, not .accounts-grid. */
+.cockpit-lite-shell .claude-accounts-page .codex-accounts-grid {
+  align-items: start;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 350px), 1fr));
+  gap: 16px;
+}
+
+.cockpit-lite-shell .claude-accounts-page .codex-accounts-grid > .claude-account-card {
+  align-self: start;
+  min-width: 0;
+  min-height: 0;
+  height: auto;
+  padding: 16px;
+  gap: 11px;
+}
+
+.cockpit-lite-shell .claude-accounts-page .claude-account-card .quota-header {
+  min-width: 0;
+  gap: 7px;
+  font-size: 13px;
+  line-height: 1.35;
+}
+
+.cockpit-lite-shell .claude-accounts-page .claude-account-card .codex-quota-section,
+.cockpit-lite-shell .claude-accounts-page .claude-account-card .quota-item,
+.cockpit-lite-shell .claude-accounts-page .claude-account-card .quota-label {
+  min-width: 0;
+}
+
+.cockpit-lite-shell .claude-accounts-page .claude-account-card .quota-label,
+.cockpit-lite-shell .claude-accounts-page .claude-account-card .quota-reset {
+  overflow-wrap: anywhere;
+}
+
+.cockpit-lite-shell .claude-accounts-page .claude-account-card .quota-bar-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+}
+
+.cockpit-lite-shell .claude-accounts-page .claude-account-card .quota-bar {
+  border-radius: inherit;
+}
+
+.cockpit-lite-shell .claude-accounts-page .claude-account-card .quota-reset {
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.cockpit-lite-shell .claude-accounts-page .claude-account-card .codex-account-note-chip {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: auto;
+  max-width: 100%;
+  height: auto;
+  min-height: 28px;
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.cockpit-lite-shell .claude-accounts-page .claude-account-card .codex-account-note-chip:hover {
+  color: var(--primary);
+  border-color: var(--primary);
+  background: var(--primary-light);
+}
+
+.cockpit-lite-shell .claude-accounts-page .claude-account-card .codex-card-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.cockpit-lite-shell .claude-accounts-page .claude-account-card .card-footer {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: visible;
+  padding-top: 0;
+  border-top: 0;
+  justify-content: flex-end;
+}
+
+.cockpit-lite-shell .claude-accounts-page .claude-account-card .card-actions {
+  max-width: 100%;
+  overflow-x: visible;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.cockpit-lite-runtime .claude-accounts-page .page-top-strip {
+  padding-bottom: 0;
+}
+
+.cockpit-lite-runtime .claude-accounts-page .page-tabs-row {
+  padding: 12px 20px;
+  border: 1px solid var(--border-light);
+  border-radius: 18px;
+  background: color-mix(in srgb, var(--bg-secondary) 96%, transparent);
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.07);
+}
+
+.lite-platform-button .lite-platform-image-icon {
+  border-radius: 6px;
+}
+
+@media (max-width: 760px) {
+  .cockpit-lite-shell {
+    --lite-rail-width: 0px;
+  }
+
+  .lite-platform-rail {
+    inset-inline-start: 50%;
+    top: auto;
+    bottom: 10px;
+    width: auto;
+    flex-direction: row;
+    transform: translateX(-50%);
+    border-radius: 20px;
+  }
+
+  .lite-brand {
+    display: none;
+  }
+
+  .lite-platform-spacer {
+    display: none;
+  }
+
+  .lite-platform-button {
+    min-width: 96px;
+    min-height: 50px;
+    flex-direction: row;
+  }
+
+  .main-wrapper.lite-main-wrapper {
+    margin-inline-start: 12px;
+    padding-inline-end: 12px;
+    padding-bottom: 88px;
+  }
+
+  .lite-content-header {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .lite-settings-header,
+  .lite-settings-row {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .lite-settings-save,
+  .lite-settings-row select,
+  .lite-settings-number,
+  .lite-settings-number.wide,
+  .lite-settings-path {
+    width: 100%;
+  }
+
+  .lite-content-tabs {
+    justify-content: flex-start;
+  }
+}

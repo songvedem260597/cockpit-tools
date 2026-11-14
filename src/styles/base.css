@@ -8,12 +8,17 @@
 
 :root {
   /* Typography */
-  --font-sans: 'Inter', 'Segoe UI', sans-serif;
-  /* Windows has neither JetBrains Mono nor SFMono-Regular by default, so without
-     these fallbacks the stack collapsed to the browser's generic `monospace`,
-     which renders digits like "4" with a missing top-right corner. */
-  --font-mono: 'JetBrains Mono', 'Cascadia Code', 'Cascadia Mono', 'SFMono-Regular', 'Consolas',
-    'DejaVu Sans Mono', monospace;
+  --font-sans: 'Segoe UI Variable', 'Segoe UI', 'Inter', sans-serif;
+  --font-mono: 'Cascadia Mono', 'JetBrains Mono', 'Cascadia Code', 'SFMono-Regular', 'Consolas', monospace;
+  --type-micro: 10px;
+  --type-caption: 11px;
+  --type-control: 12px;
+  --type-body: 13px;
+  --type-label: 14px;
+  --type-section: 16px;
+  --type-title: 20px;
+  --leading-ui: 1.4;
+  --leading-body: 1.55;
 
   /* Brand Colors */
   --primary: #1d4ed8;
@@ -169,11 +174,12 @@
 
 body {
   font-family: var(--font-sans);
+  font-size: var(--type-body);
   background: radial-gradient(circle at 12% 10%, rgba(29, 78, 216, 0.12), transparent 45%),
     radial-gradient(circle at 90% 5%, rgba(14, 165, 165, 0.12), transparent 40%),
     linear-gradient(180deg, #f8f7f4 0%, #eef1f6 100%);
   color: var(--text-primary);
-  line-height: 1.6;
+  line-height: var(--leading-body);
   color-scheme: light;
   -webkit-font-smoothing: antialiased;
 }
