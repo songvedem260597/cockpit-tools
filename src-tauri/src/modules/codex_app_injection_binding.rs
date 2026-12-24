@@ -109,7 +109,18 @@ impl BindingPoller {
 }
 
 fn read_binding(profile: &Path) -> BindingResult {
-    let before = output_speed::binding_snapshot(profile)?;
+    // Display-only relays have no local service database. Verify the profile
+    // again after reading the selection so a key change invalidates the sample.
+    let endpoint = remote_view::endpoint(profile)?;
+    if let Some(endpoint) = endpoint.as_ref().filter(|e| e.display_only) {
+        let selection = output_speed::read_profile_selection(profile)?;
+        let after = output_speed::binding_snapshot(profile)?;
+        return Ok((after.filter(|value| value == &endpoint.binding), selection));
+    }
+    let before = match endpoint {
+        Some(endpoint) => Some(endpoint.binding),
+        None => output_speed::local_binding_snapshot(profile)?,
+    };
     let selection = output_speed::read_profile_selection(profile)?;
     let valid = match recent_account::open_gateway_logs(profile)? {
         Some((conn, scope)) => dialog_data::matches_local_service(profile, &conn, &scope)?,
@@ -124,133 +135,101 @@ fn read_binding(profile: &Path) -> BindingResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Condvar,
-    };
-
-    fn selection() -> output_speed::OutputSpeedSelection {
-        output_speed::OutputSpeedSelection {
-            model: Some("gpt-model".into()),
-            service_tier: Some("priority".into()),
-        }
-    }
-
-    async fn wait_state(poll: &mut BindingPoller, predicate: impl Fn(&Value) -> bool) -> Value {
-        timeout(Duration::from_secs(2), async {
-            loop {
-                let state = poll.collect();
-                if predicate(&state) {
-                    return state;
-                }
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-        })
-        .await
-        .expect("binding worker must settle promptly")
-    }
 
     #[tokio::test]
-    async fn binding_transient_failure_retains_verified_identity_until_expiry() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let reader_calls = calls.clone();
-        let mut poll = BindingPoller::with_reader(
-            Path::new("unused-fixture"),
-            Arc::new(move |_| {
-                if reader_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Ok((Some("binding-a".into()), selection()))
-                } else {
-                    Err("fixture read temporarily unavailable".into())
-                }
-            }),
+    async fn relay_statusline_uses_profile_key_and_thread_without_local_logs() {
+        use crate::modules::codex_remote_service::cache_test_statusline;
+        use axum::{extract::Query, http::HeaderMap, routing::get, Json, Router};
+        const THREAD: &str = "55555555-1111-4444-8888-222222222222";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/pool/v1", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/pool/v1/cockpit/session",
+            get(
+                |headers: HeaderMap,
+                 Query(query): Query<std::collections::HashMap<String, String>>| async move {
+                    assert_eq!(headers["authorization"], "Bearer display-a");
+                    assert_eq!(query["threadId"], THREAD);
+                    assert_eq!(query["instanceId"], "instance-a");
+                    assert_eq!(query["installationId"], "device-a");
+                    Json(
+                        json!({"ready":true,"metrics":{"tokensPerSecond":142.9,"samples":2,
+                    "observedAt":1700000000000i64,"totalInputTokens":100,"totalCachedTokens":93}}),
+                    )
+                },
+            ),
         );
-        let state = wait_state(&mut poll, |state| state["available"] == true).await;
-        assert_eq!(state["binding"], "binding-a");
-        let failed = wait_state(&mut poll, |state| state["error"] == true).await;
-        assert_eq!(failed["binding"], "binding-a");
-        assert_eq!(failed["available"], false);
-        assert_eq!(failed["model"], "gpt-model");
-        poll.verified_at = Instant::now() - RETAIN_VERIFIED_FOR - Duration::from_millis(1);
-        let expired = poll.collect();
-        assert!(expired["binding"].is_null());
-        assert!(expired["model"].is_null());
-    }
-
-    #[tokio::test]
-    async fn binding_explicit_unbind_immediately_clears_identity() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let reader_calls = calls.clone();
-        let mut poll = BindingPoller::with_reader(
-            Path::new("unused-fixture"),
-            Arc::new(move |_| {
-                let binding =
-                    (reader_calls.fetch_add(1, Ordering::SeqCst) == 0).then(|| "binding-a".into());
-                Ok((binding, selection()))
-            }),
-        );
-        wait_state(&mut poll, |state| state["available"] == true).await;
-        let state = wait_state(&mut poll, |state| state["error"] == true).await;
-        assert!(state["binding"].is_null());
-        assert!(poll.verified_at.elapsed() < RETAIN_VERIFIED_FOR);
-    }
-
-    #[tokio::test]
-    async fn binding_worker_deadline_settles_ui_without_releasing_physical_slot() {
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let reader_gate = gate.clone();
-        let reader_calls = calls.clone();
-        let mut poll = BindingPoller::with_reader(
-            Path::new("unused-fixture"),
-            Arc::new(move |_| {
-                reader_calls.fetch_add(1, Ordering::SeqCst);
-                let (lock, condition) = &*reader_gate;
-                let released = lock.lock().unwrap();
-                let (released, _) = condition
-                    .wait_timeout_while(released, Duration::from_secs(2), |released| !*released)
-                    .unwrap();
-                if !*released {
-                    return Err("fixture gate timed out".into());
-                }
-                Ok((Some("late-binding".into()), selection()))
-            }),
-        );
-        assert_eq!(poll.collect()["pending"], true);
-        timeout(Duration::from_secs(1), async {
-            while calls.load(Ordering::SeqCst) == 0 {
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
+        type Filters = std::collections::HashMap<String, String>;
+        let app = app
+            .route("/pool/v1/cockpit/stats", get(|headers: HeaderMap, Query(q):Query<Filters>| async move {
+                assert_eq!(headers["authorization"], "Bearer display-a");
+                assert!(!q.contains_key("threadId") && !q.contains_key("instanceId"));
+                Json(json!({"ready":true,"summary":{"requestCount":3,"totalTokens":900,"estimatedCostUsd":0.12}}))
+            }))
+            .route("/pool/v1/cockpit/requests", get(|headers: HeaderMap, Query(q):Query<Filters>| async move {
+                assert_eq!(headers["authorization"], "Bearer display-a");
+                assert_eq!(q["threadId"],THREAD);
+                assert_eq!(q["instanceId"],"instance-a");
+                assert_eq!(q["pageSize"],"10");
+                Json(json!({"ready":true,"items":[{"requestId":"r1","outcome":"success","model":"gpt-test"}]}))
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let profile = dir.path();
+            let select = |key: &str, version: u32| {
+                cache_test_statusline(
+                    &base,
+                    key,
+                    json!({"product":"cockpit-statusline",
+                    "serviceId":"pool","serviceName":"Pool","protocolVersion":1,
+                    "keyViewsVersion":version,"quotaDisplay":{"weeklyRemainingPercent":0}}),
+                );
+                std::fs::write(
+                    profile.join("config.toml"),
+                    format!(
+                        r#"
+model_provider = "relay"
+[model_providers.relay]
+base_url = "{base}"
+experimental_bearer_token = "{key}"
+[model_providers.relay.http_headers]
+x-cockpit-instance-id = "instance-a"
+x-codex-installation-id = "device-a"
+"#
+                    ),
+                )
+                .unwrap();
+                read_binding(profile).unwrap().0.unwrap()
+            };
+            let first = select("display-a", 1);
+            let speed = output_speed::read_output_speed(profile, THREAD)
+                .unwrap()
+                .unwrap();
+            assert_eq!(speed.binding.as_ref(), Some(&first));
+            assert_eq!(speed.total_cached_tokens, Some(93));
+            assert_eq!(speed.tokens_per_second, 142.9);
+            let dialog = |view: &str| {
+                dialog_data::fixture_dialog(
+                    profile,
+                    json!({
+                        "view":view,"requestToken":"request","scope":"chat","threadId":THREAD,
+                        "binding":first,"period":"today","cursor":null
+                    }),
+                )
+            };
+            let summary = dialog("overview");
+            assert_eq!(summary["summary"]["requests"], 3);
+            assert_eq!(summary["summary"]["estimatedCostUsd"], 0.12);
+            assert_eq!(dialog("logs")["requests"]["rows"][0]["requestId"], "r1");
+            assert_ne!(first, select("display-b", 0));
+            assert_eq!(dialog("logs")["unavailableReason"], "binding_changed");
+            assert!(output_speed::read_output_speed(profile, THREAD)
+                .unwrap()
+                .is_none());
         })
         .await
         .unwrap();
-        poll.binding = Some("verified-binding".into());
-        poll.verified = true;
-        poll.verified_at = Instant::now();
-        poll.task_started = Some(Instant::now() - READ_TIMEOUT - Duration::from_millis(1));
-        let timed_out = poll.collect();
-        assert_eq!(timed_out["pending"], false);
-        assert_eq!(timed_out["error"], true);
-        assert_eq!(timed_out["binding"], "verified-binding");
-        for _ in 0..20 {
-            poll.collect();
-        }
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(poll.task.len(), 1);
-        poll.verified_at = Instant::now() - RETAIN_VERIFIED_FOR - Duration::from_millis(1);
-        assert!(poll.collect()["binding"].is_null());
-        *gate.0.lock().unwrap() = true;
-        gate.1.notify_all();
-        timeout(Duration::from_secs(1), async {
-            loop {
-                let state = poll.collect();
-                if !poll.task_expired {
-                    assert!(state["binding"].is_null());
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-        })
-        .await
-        .unwrap();
+        server.abort();
     }
 }

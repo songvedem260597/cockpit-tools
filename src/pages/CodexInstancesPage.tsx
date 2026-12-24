@@ -1,9 +1,15 @@
+import { CodexAccountAliasEditor } from "../components/codex/CodexAccountAliasEditor";
+import { CODEX_ALIAS_CHANGED } from "../utils/codexAccountAlias";
+import { invoke } from "@tauri-apps/api/core";
+import type { CodexServiceModelScope } from "../utils/codexModelRoutingValue";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { RefreshCw, Settings, X } from "lucide-react";
+import { Play, RefreshCw, Settings, X } from "lucide-react";
 import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
 import { useTranslation } from "react-i18next";
 import { PlatformInstancesContent } from "../components/platform/PlatformInstancesContent";
+import { useCodexInstanceAccountPlans } from "../components/codex/CodexPlatformAccount";
 import { CodexCliLaunchDialog } from "../components/codex/CodexCliLaunchDialog";
+import { CodexSessionResumeDialog } from "../components/codex/CodexSessionResumeDialog";
 import {
   CodexLaunchPreviewModal,
   type CodexLaunchPreviewAction,
@@ -57,6 +63,7 @@ import {
  */
 interface CodexInstancesContentProps {
   accountsForSelect?: CodexAccount[];
+  serviceModelScope?: CodexServiceModelScope;
   resolveLaunchPreviewSummary?: (
     account: CodexAccount,
   ) => CodexLaunchPreviewSummary;
@@ -72,7 +79,8 @@ interface CodexLaunchModalState {
   instanceName: string;
   switchMessage: string;
   baseLaunchCommand: string;
-  launchCommand: string;
+  workingDir?: string | null;
+  accountId?: string;
   preparing: boolean;
   copied: boolean;
   executing: boolean;
@@ -94,20 +102,44 @@ function normalizeCodexApiBaseUrl(rawValue?: string | null): string {
 
 export function CodexInstancesContent({
   accountsForSelect,
+  serviceModelScope,
   resolveLaunchPreviewSummary,
   resolveLaunchPreviewActions,
   localAccessLaunchPreviewSummary,
   localAccessLaunchPreviewActions,
 }: CodexInstancesContentProps = {}) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const instanceStore = useCodexInstanceStore();
+  const [aliasRevision, setAliasRevision] = useState(0);
+  useEffect(() => {
+    const refresh = () => setAliasRevision((value) => value + 1);
+    window.addEventListener(CODEX_ALIAS_CHANGED, refresh);
+    window.addEventListener("storage", refresh);
+    return () => {
+      window.removeEventListener(CODEX_ALIAS_CHANGED, refresh);
+      window.removeEventListener("storage", refresh);
+    };
+  }, []);
   const {
     accounts: storeAccounts,
+    currentAccount,
+    fetchCurrentAccount,
     fetchAccounts,
     updateAccountInstanceAccess,
   } = useCodexAccountStore();
-  const accounts = accountsForSelect ?? storeAccounts;
+  const accounts = useCodexInstanceAccountPlans(accountsForSelect ?? storeAccounts);
   const remoteUsage = useCodexRemoteUsageCache();
+  const [localDisplayId, setLocalDisplayId] = useState<string | null>(null);
+  useEffect(() => { void fetchCurrentAccount(); }, [fetchCurrentAccount]);
+  useEffect(() => {
+    let canceled = false;
+    const read = () => void invoke<string | null>("get_local_codex_display_account_id")
+      .then((id) => { if (!canceled) setLocalDisplayId(id); })
+      .catch(() => { if (!canceled) setLocalDisplayId(null); });
+    read();
+    window.addEventListener("focus", read);
+    return () => { canceled = true; window.removeEventListener("focus", read); };
+  }, [storeAccounts, currentAccount?.id]);
   const isMacOS = usePlatformRuntimeSupport("macos-only");
   const isWindows = usePlatformRuntimeSupport("windows-only");
   const isSupportedPlatform = isMacOS || isWindows;
@@ -129,6 +161,7 @@ export function CodexInstancesContent({
     null,
   );
   const [syncingAllRecords, setSyncingAllRecords] = useState(false);
+  const [showResumeSettings, setShowResumeSettings] = useState(false);
   const [autoSyncUpdating, setAutoSyncUpdating] = useState(false);
   const [showSyncSettingsModal, setShowSyncSettingsModal] = useState(false);
   const [syncRecordsMessage, setSyncRecordsMessage] = useState<{
@@ -136,7 +169,6 @@ export function CodexInstancesContent({
     tone?: "error";
   } | null>(null);
 
-  useEscClose(!!launchModal, () => setLaunchModal(null));
   useEscClose(showSyncSettingsModal, () => setShowSyncSettingsModal(false));
   useEffect(
     () => () => {
@@ -191,6 +223,7 @@ export function CodexInstancesContent({
   const resolvePresentation = useCallback((account: CodexAccount) => {
     // Read planBadgeStyle so style event rebuilds badge classes on instances.
     void planBadgeStyle;
+    void aliasRevision;
     const basePresentation = buildCodexAccountPresentation(account, t);
     if (relayBalanceDisabled && isCodexNewApiAccount(account)) {
       basePresentation.quotaItems = [];
@@ -207,7 +240,7 @@ export function CodexInstancesContent({
         return true;
       }),
     };
-  }, [relayBalanceDisabled, remoteUsage, t, planBadgeStyle, showCodeReviewQuota, showAdditionalQuota]);
+  }, [relayBalanceDisabled, remoteUsage, t, planBadgeStyle, aliasRevision, showCodeReviewQuota, showAdditionalQuota]);
 
   const accountsWithDisplayName = useMemo(
     () =>
@@ -408,13 +441,6 @@ export function CodexInstancesContent({
     const boundAccount = boundAccountId
       ? accountMap.get(boundAccountId)
       : undefined;
-    const accountLabel =
-      instance.bindAccountId === CODEX_API_SERVICE_BIND_ID
-        ? t("codex.localAccess.title", "API 服务")
-        : boundAccount
-          ? resolvePresentation(boundAccount).displayName ||
-            boundAccount.email
-          : null;
     const instanceName = instance.isDefault
       ? t("instances.defaultName", "默认实例")
       : instance.name || t("instances.defaultName", "默认实例");
@@ -422,11 +448,11 @@ export function CodexInstancesContent({
     setLaunchModal({
       instanceId: instance.id,
       instanceName,
-      switchMessage: accountLabel
-        ? t("codex.switched", "已切换至 {{email}}", { email: accountLabel })
-        : t("instances.messages.launchPrepared", "启动命令已准备"),
+      switchMessage: !boundAccount && instance.bindAccountId === CODEX_API_SERVICE_BIND_ID
+        ? t("codex.localAccess.title") : "",
       baseLaunchCommand: launchInfo.launchCommand,
-      launchCommand: launchInfo.terminalCommand,
+      workingDir: instance.workingDir,
+      accountId: boundAccountId ?? undefined,
       preparing: false,
       copied: false,
       executing: false,
@@ -435,12 +461,15 @@ export function CodexInstancesContent({
     });
   };
 
-  const handleCopyLaunchCommand = async () => {
+  const handleCopyLaunchCommand = async (customCommand?: string) => {
     if (!launchModal || launchModal.preparing) return;
     try {
-      await navigator.clipboard.writeText(
-        launchModal.baseLaunchCommand || launchModal.launchCommand,
-      );
+      const command = customCommand?.trim()
+        ? (await codexInstanceService.getCodexInstanceLaunchCommand(
+            launchModal.instanceId, selectedTerminal, customCommand,
+          )).launchCommand
+        : launchModal.baseLaunchCommand;
+      await navigator.clipboard.writeText(command);
       setLaunchModal((prev) => (prev ? { ...prev, copied: true } : prev));
       window.setTimeout(() => {
         setLaunchModal((prev) => (prev ? { ...prev, copied: false } : prev));
@@ -460,7 +489,7 @@ export function CodexInstancesContent({
     }
   };
 
-  const handleExecuteInTerminal = async () => {
+  const handleExecuteInTerminal = async (customCommand?: string) => {
     if (!launchModal || launchModal.preparing || launchModal.executing) return;
     setLaunchModal((prev) =>
       prev
@@ -472,6 +501,7 @@ export function CodexInstancesContent({
         await codexInstanceService.executeCodexInstanceLaunchCommand(
           launchModal.instanceId,
           selectedTerminal,
+          customCommand,
         );
       setLaunchModal((prev) =>
         prev
@@ -519,7 +549,6 @@ export function CodexInstancesContent({
             ? {
                 ...prev,
                 baseLaunchCommand: launchInfo.launchCommand,
-                launchCommand: launchInfo.terminalCommand,
                 preparing: false,
               }
             : prev,
@@ -624,6 +653,13 @@ export function CodexInstancesContent({
 
   const syncAllRecordsSettingsButton = (
     <div className="codex-sync-records-actions">
+      <button type="button" className="btn btn-secondary icon-only"
+        disabled={!instanceStore.instances.length}
+        onClick={() => setShowResumeSettings(true)}
+        title={t("codex.instances.sessionResume.title")}
+        aria-label={t("codex.instances.sessionResume.title")}>
+        <Play size={16} />
+      </button>
       <button
         type="button"
         className="btn btn-secondary icon-only"
@@ -641,6 +677,22 @@ export function CodexInstancesContent({
       </button>
     </div>
   );
+
+  // An unbound default profile still has a local desktop sign-in. Display it
+  // separately from the binding so this never changes launch behavior.
+  const showLocalDefaultAccount = defaultInstance &&
+    (defaultInstance.followLocalAccount || !defaultInstance.bindAccountId);
+  const localDisplayAccount = (localDisplayId
+    ? storeAccounts.find((account) => account.id === localDisplayId)
+    : null) ?? (defaultInstance?.followLocalAccount ? currentAccount : null);
+
+  const cliLaunchAccount = launchModal?.accountId ? accountMap.get(launchModal.accountId) : undefined;
+  const cliLaunchAccountLabel = cliLaunchAccount
+    ? maskSensitiveValue(
+        resolvePresentation(cliLaunchAccount).displayName || cliLaunchAccount.email,
+        isPrivacyModeEnabledByDefault(),
+      )
+    : undefined;
 
   return (
     <>
@@ -661,9 +713,27 @@ export function CodexInstancesContent({
             </button>
           </div>
         )}
+        <div className="codex-alias-toolbar">
+          <CodexAccountAliasEditor accounts={storeAccounts} renderBadge={renderCodexPlanBadge} mask={(value) =>
+            maskSensitiveValue(value, isPrivacyModeEnabledByDefault())
+          } />
+          {localDisplayAccount && showLocalDefaultAccount && (
+            <span>
+              {defaultInstance.followLocalAccount
+                ? (i18n.language.toLowerCase().startsWith('zh') ? '默认实例跟随：' : 'Default instance follows: ')
+                : (i18n.language.toLowerCase().startsWith('zh') ? '本机 Codex 当前登录：' : 'Local Codex sign-in: ')}
+              {(() => {
+                const account = localDisplayAccount;
+                const name = resolvePresentation(account).displayName || account.email;
+                return maskSensitiveValue(name, isPrivacyModeEnabledByDefault() && name.includes("@"));
+              })()}
+            </span>
+          )}
+        </div>
         <PlatformInstancesContent
           instanceStore={instanceStore}
           accounts={accountsWithDisplayName}
+          serviceModelScope={serviceModelScope}
           fetchAccounts={fetchAccounts}
           renderAccountQuotaPreview={renderCodexQuotaPreview}
           renderAccountBadge={renderCodexPlanBadge}
@@ -690,6 +760,10 @@ export function CodexInstancesContent({
           toolbarExtraActions={syncAllRecordsSettingsButton}
         />
       </div>
+
+      {showResumeSettings && (
+        <CodexSessionResumeDialog instances={instanceStore.instances} onClose={() => setShowResumeSettings(false)} />
+      )}
 
       {showSyncSettingsModal && (
         <div className="codex-sync-settings-overlay">
@@ -796,10 +870,15 @@ export function CodexInstancesContent({
           subjectLabel={t("instances.columns.instance", "实例")}
           subjectValue={launchModal.instanceName}
           statusMessage={launchModal.switchMessage}
+          account={cliLaunchAccount && cliLaunchAccountLabel ? {
+            label: cliLaunchAccountLabel,
+            badge: renderCodexPlanBadge(cliLaunchAccount),
+          } : undefined}
+          displayWorkingDir={launchModal.workingDir ?? undefined}
           terminal={selectedTerminal}
           terminalOptions={terminalOptions}
           onTerminalChange={setSelectedTerminal}
-          command={launchModal.launchCommand}
+          command={launchModal.baseLaunchCommand}
           preparing={launchModal.preparing}
           copied={launchModal.copied}
           executing={launchModal.executing}
@@ -807,8 +886,8 @@ export function CodexInstancesContent({
           errorMessage={launchModal.executeError}
           onBack={() => setLaunchModal(null)}
           onClose={() => setLaunchModal(null)}
-          onCopy={() => void handleCopyLaunchCommand()}
-          onExecute={() => void handleExecuteInTerminal()}
+          onCopy={handleCopyLaunchCommand}
+          onExecute={(command) => void handleExecuteInTerminal(command)}
         />
       )}
       {launchPreview && (
@@ -843,6 +922,7 @@ export function CodexInstancesContent({
               : launchPreview.instance.name || launchPreview.instance.id
           }
           mode="instance"
+          serviceModelScope={serviceModelScope}
           onClose={closeLaunchPreview}
           onExecute={executeLaunchPreview}
         />

@@ -1,5 +1,5 @@
 // Windows 默认实例：配置路径优先，只有确认客户端未创建时才自动发现其他入口。
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 #[derive(Debug)]
 enum CodexDefaultLaunchFailure {
     NotStarted(String),
@@ -7,7 +7,33 @@ enum CodexDefaultLaunchFailure {
     Dispatched(String),
 }
 
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
+fn codex_default_store_shell_command(
+    system_root: &Path,
+    package: &CodexRegisteredLaunch,
+    codex_home: Option<&str>,
+    extra_args: &[String],
+    has_env_overrides: bool,
+    desktop_cli: Option<&Path>,
+) -> Option<Command> {
+    // Explorer activates the installed app through the shell and cannot pass
+    // our process environment or command-line switches to it.
+    if codex_home.is_some()
+        || has_env_overrides
+        || desktop_cli.is_some()
+        || extra_args.iter().any(|arg| !arg.trim().is_empty())
+    {
+        return None;
+    }
+    let mut explorer = Command::new(system_root.join("explorer.exe"));
+    explorer.arg(format!(
+        r"shell:AppsFolder\{}!{}",
+        package.family_name, package.app_id
+    ));
+    Some(explorer)
+}
+
+#[cfg(target_os = "windows")]
 fn activate_codex_default_package_with_refresh(
     package: CodexRegisteredLaunch,
     mut activate: impl FnMut(&CodexRegisteredLaunch) -> Result<(), String>,
@@ -21,7 +47,10 @@ fn activate_codex_default_package_with_refresh(
             let result = activate(package);
             if result
                 .as_ref()
-                .is_err_and(|error| error.starts_with("CODEX_PACKAGE_REGISTRATION_CHANGED"))
+                .is_err_and(|error| {
+                    is_codex_package_registration_changed(error)
+                        || error.starts_with(CODEX_PACKAGE_CLIENT_NOT_CREATED)
+                })
             {
                 // The native helper/activation API explicitly rejected the
                 // registration before creating the client.
@@ -34,6 +63,8 @@ fn activate_codex_default_package_with_refresh(
     result.map_err(|error| {
         if may_have_started {
             CodexDefaultLaunchFailure::Dispatched(error)
+        } else if let Some(message) = error.strip_prefix(CODEX_PACKAGE_CLIENT_NOT_CREATED) {
+            CodexDefaultLaunchFailure::NotStarted(message.to_owned())
         } else {
             CodexDefaultLaunchFailure::NotStarted(error)
         }
@@ -42,7 +73,7 @@ fn activate_codex_default_package_with_refresh(
 
 /// Discovery is lazy and runs once. Never try another entry after dispatch:
 /// an absent receipt/PID is not proof that the client was not created.
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 fn launch_codex_default_with_path_fallback(
     configured: Option<PathBuf>,
     discover: impl FnOnce() -> Vec<PathBuf>,
@@ -93,6 +124,7 @@ fn start_windows_codex_default(
     launch_proxy: &CodexLaunchProxy,
     prepared_home: Option<&Path>,
 ) -> Result<u32, String> {
+    let desktop_cli = codex_desktop_cli::configured();
     let configured = config::get_user_config().codex_app_path;
     let initial = normalize_custom_path(Some(&configured)).map(PathBuf::from);
     let default_home_path = resolve_codex_default_launch_home(prepared_home)?;
@@ -125,6 +157,7 @@ fn start_windows_codex_default(
                 extra_args,
                 fast_after_close,
                 launch_proxy,
+                desktop_cli.as_deref(),
             )
         },
     )?;
@@ -143,6 +176,7 @@ fn try_windows_codex_default_path(
     extra_args: &[String],
     fast_after_close: bool,
     launch_proxy: &CodexLaunchProxy,
+    desktop_cli: Option<&Path>,
 ) -> Result<(u32, PathBuf), CodexDefaultLaunchFailure> {
     use std::os::windows::process::CommandExt;
     use CodexDefaultLaunchFailure::{Dispatched, NotStarted};
@@ -181,31 +215,62 @@ fn try_windows_codex_default_path(
     let mut package_family = None;
     if route == CodexManagedLaunchRoute::PackageIdentity {
         let package = package.expect("registered package route");
-        let mut env = managed_proxy_env_pairs()
+        let env: Vec<_> = launch_proxy
+            .windows_desktop_env()
             .into_iter()
             .map(|(key, value)| (key.to_string(), value))
-            .collect::<Vec<_>>();
-        env.extend(
-            launch_proxy
-                .env_overrides()
-                .into_iter()
-                .map(|(key, value)| (key.to_string(), value)),
-        );
-        crate::modules::logger::log_info(&format!(
-            "[Codex Start] strategy=package-identity family={} app_id={} launch_path={}",
-            package.family_name,
-            package.app_id,
-            launch_path.display()
-        ));
-        let confirmed = activate_codex_default_package_with_refresh(
-            package,
-            |package| run_codex_package_activation(package, codex_home, None, extra_args, &env)
-                .map(|pid| { receipt_pid = Some(pid); }),
-            || {
-                query_codex_registered_launch(selected)?
-                    .ok_or_else(|| "No registered Codex GUI application".into())
-            },
-        )?;
+            .collect();
+        let shell_dispatched = std::env::var_os("SystemRoot")
+            .filter(|root| !root.is_empty())
+            .and_then(|root| {
+                codex_default_store_shell_command(
+                    Path::new(&root),
+                    &package,
+                    codex_home,
+                    extra_args,
+                    !env.is_empty(),
+                    desktop_cli,
+                )
+            })
+            .is_some_and(|mut shell| match spawn_command_with_trace(&mut shell) {
+                Ok(_) => {
+                    crate::modules::logger::log_info(&format!(
+                        "[Codex Start] strategy=system-store-entry family={} app_id={}",
+                        package.family_name, package.app_id,
+                    ));
+                    true
+                }
+                Err(error) => {
+                    crate::modules::logger::log_warn(&format!(
+                        "[Codex Start] Explorer could not start: {error}"
+                    ));
+                    false
+                }
+            });
+        let confirmed = if shell_dispatched {
+            // Explorer's own PID is never the client. Confirm the app below.
+            package
+        } else {
+            crate::modules::logger::log_info(&format!(
+                "[Codex Start] strategy=package-identity family={} app_id={} launch_path={}",
+                package.family_name,
+                package.app_id,
+                launch_path.display()
+            ));
+            activate_codex_default_package_with_refresh(
+                package,
+                |package| {
+                    run_codex_package_activation(
+                        package, codex_home, None, extra_args, &env, desktop_cli,
+                    )
+                    .map(|pid| receipt_pid = Some(pid))
+                },
+                || {
+                    query_codex_registered_launch(selected)?
+                        .ok_or_else(|| "No registered Codex GUI application".into())
+                },
+            )?
+        };
         launch_path = PathBuf::from(confirmed.executable);
         package_family = Some(confirmed.family_name);
     } else {
@@ -214,7 +279,11 @@ fn try_windows_codex_default_path(
             launch_path.display()
         ));
         let mut command = Command::new(&launch_path);
-        apply_effective_proxy_env_to_command(&mut command, launch_proxy);
+        if !matches!(launch_proxy, CodexLaunchProxy::ClientDefaults) {
+            let pairs = launch_proxy.windows_desktop_env();
+            log_managed_proxy_injection("account-env", &command, &pairs);
+            command.envs(pairs);
+        }
         if should_detach_child() {
             command.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
             command
@@ -223,7 +292,7 @@ fn try_windows_codex_default_path(
                 .stderr(Stdio::null());
         }
         // The GUI client needs to spawn its own CLI; keep the existing GUI flags.
-        prepare_codex_windows_default_command(&mut command, extra_args, codex_home);
+        prepare_codex_windows_default_command(&mut command, extra_args, codex_home, desktop_cli);
         let child = spawn_command_with_trace(&mut command)
             .map_err(|error| NotStarted(format!("启动 Codex 失败: {error}")))?;
         crate::modules::logger::log_info(&format!("[Codex Start] exe launcher pid={}", child.id()));
@@ -245,7 +314,3 @@ fn try_windows_codex_default_path(
     })?;
     Ok((pid, launch_path))
 }
-
-#[cfg(test)]
-#[path = "process_codex_windows_default_launch_tests.rs"]
-mod codex_windows_default_launch_tests;

@@ -11,6 +11,9 @@ import type { Page } from './types/navigation';
 import { useLiteAutoRefresh } from './hooks/useLiteAutoRefresh';
 import { initWakeupNotificationListener } from './utils/wakeupNotificationListener';
 
+const AntigravityTokenUsagePage = lazy(() =>
+  import('./pages/AntigravityTokenUsagePage').then((module) => ({ default: module.AntigravityTokenUsagePage })),
+);
 const AccountsPage = lazy(() =>
   import('./pages/AccountsPage').then((module) => ({ default: module.AccountsPage })),
 );
@@ -45,7 +48,7 @@ type LiteConfig = { language?: string; theme?: string };
 
 const PLATFORM_STORAGE_KEY = 'cockpit-lite.platform';
 const ANTIGRAVITY_PAGE_STORAGE_KEY = 'cockpit-lite.antigravity-page';
-const ANTIGRAVITY_PAGES: readonly Page[] = ['overview', 'instances', 'wakeup', 'verification'];
+const ANTIGRAVITY_PAGES: readonly Page[] = ['overview', 'instances', 'antigravity-usage', 'wakeup', 'verification'];
 
 const LITE_SECTIONS: readonly LiteSection[] = [
   'codex',
@@ -183,13 +186,16 @@ export default function LiteApp() {
         <Suspense fallback={loading}>
           {section === 'settings' ? <LiteSettingsPage /> : null}
           {section === 'updates' ? <LiteUpdateCenter /> : null}
-          {section === 'codex' ? <CodexAccountsPage /> : null}
+          {section === 'codex' ? <CodexAccountsPage active /> : null}
           {section === 'claude' ? <ClaudeAccountsPage subPlatform="desktop" /> : null}
           {section === 'antigravity' && antigravityPage === 'overview' ? (
             <AccountsPage onNavigate={navigateAntigravity} />
           ) : null}
           {section === 'antigravity' && antigravityPage === 'instances' ? (
             <InstancesPage onNavigate={navigateAntigravity} />
+          ) : null}
+          {section === 'antigravity' && antigravityPage === 'antigravity-usage' ? (
+            <AntigravityTokenUsagePage onNavigate={navigateAntigravity} />
           ) : null}
           {section === 'antigravity' && antigravityPage === 'wakeup' ? (
             <WakeupTasksPage onNavigate={navigateAntigravity} />

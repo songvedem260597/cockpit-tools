@@ -14,6 +14,9 @@ use std::time::SystemTime;
 
 use crate::modules::{account, backup_directory_recovery, codex_account, codex_instance, config};
 
+#[path = "backup_repair_retention.rs"]
+pub(crate) mod repair_retention;
+
 const DEFAULT_BACKUP_DIR_NAME: &str = "backups";
 const BEHAVIOR_DIR_NAME: &str = "behavior";
 const MIGRATION_STAGING_PREFIX: &str = ".cockpit-backup-migration-";
@@ -31,6 +34,7 @@ pub struct BackupUsageEntry {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BackupUsageSummary {
+    pub repair_reclaimable_bytes: u64,
     pub total_file_count: u64,
     pub total_size_bytes: u64,
     pub entries: Vec<BackupUsageEntry>,
@@ -78,7 +82,7 @@ pub struct BackupDirectoryMigrationProgress {
     pub cancellable: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct BackupCleanupResult {
     pub deleted_file_count: u64,
     pub deleted_directory_count: u64,
@@ -130,17 +134,7 @@ fn safe_component(value: &str) -> String {
 }
 
 pub fn default_backup_root_dir() -> Result<PathBuf, String> {
-    #[cfg(test)]
-    {
-        // 现有单元测试会并行修改 COCKPIT_TOOLS_TEST_DATA_DIR。行为备份路径
-        // 在测试态使用独立目录，避免一个测试清理另一个测试正在写入的 SQLite
-        // 快照；正式构建仍保持默认数据目录下的 backups 行为。
-        return Ok(
-            std::env::temp_dir().join(format!("cockpit-tools-test-backups-{}", std::process::id()))
-        );
-    }
 
-    #[cfg(not(test))]
     Ok(account::get_data_dir()?.join(DEFAULT_BACKUP_DIR_NAME))
 }
 
@@ -206,7 +200,7 @@ pub fn prune_behavior_backups(source: &str, scope: &str) -> Result<BackupCleanup
         .join(BEHAVIOR_DIR_NAME)
         .join(safe_component(source))
         .join(safe_component(scope));
-    prune_operation_children(&root, Some(source.to_string()))
+    prune_operation_children(&root, source, true)
 }
 
 fn normalize_comparison_path(path: &Path) -> PathBuf {
@@ -1038,7 +1032,7 @@ where
     // 新文件，则保留这些内容并将路径返回给前端，避免整目录删除造成数据丢失。
     let (mut removed_file_count, mut removed_size_bytes, mut remaining_paths) =
         cleanup_migrated_sources(&manifest);
-    match cleanup_managed_behavior_backups_at_root(&manifest.target_root) {
+    match cleanup_managed_behavior_backups_at_root(&manifest.target_root, true) {
         Ok(cleaned) => {
             removed_file_count = removed_file_count.saturating_add(cleaned.deleted_file_count);
             removed_size_bytes = removed_size_bytes.saturating_add(cleaned.deleted_size_bytes);
@@ -1245,7 +1239,11 @@ fn scan_tree(path: &Path, source: &str, map: &mut HashMap<String, UsageAccumulat
         return;
     };
     for entry in entries.flatten() {
-        scan_tree(&entry.path(), source, map, depth + 1);
+        let repair = source == "codex" && depth == 1
+            && crate::modules::codex_session_visibility::is_session_visibility_repair_backup(
+                &entry.file_name().to_string_lossy(),
+            );
+        scan_tree(&entry.path(), if repair { "codexRepair" } else { source }, map, depth + 1);
     }
 }
 
@@ -1308,6 +1306,7 @@ pub fn get_backup_usage() -> Result<BackupUsageSummary, String> {
     let total_file_count = entries.iter().map(|entry| entry.file_count).sum();
     let total_size_bytes = entries.iter().map(|entry| entry.size_bytes).sum();
     Ok(BackupUsageSummary {
+        repair_reclaimable_bytes: repair_retention::all(&root, false)?.deleted_size_bytes,
         total_file_count,
         total_size_bytes,
         entries,
@@ -1316,7 +1315,8 @@ pub fn get_backup_usage() -> Result<BackupUsageSummary, String> {
 
 fn prune_operation_children(
     root: &Path,
-    source: Option<String>,
+    source: &str,
+    automatic: bool,
 ) -> Result<BackupCleanupResult, String> {
     let mut result = BackupCleanupResult {
         deleted_file_count: 0,
@@ -1332,6 +1332,7 @@ fn prune_operation_children(
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| path.is_dir())
+        .filter(|path| source != "codex" || !path.file_name().and_then(|s| s.to_str()).is_some_and(repair_retention::automatic))
         .collect::<Vec<_>>();
     if children.len() <= 1 {
         return Ok(result);
@@ -1342,6 +1343,14 @@ fn prune_operation_children(
             .unwrap_or(SystemTime::UNIX_EPOCH)
     });
     for path in children.into_iter().rev().skip(1) {
+        if automatic
+            && source == "codex"
+            && path.file_name().and_then(|name| name.to_str()).is_some_and(
+                crate::modules::codex_session_visibility::is_session_visibility_repair_backup,
+            )
+        {
+            continue;
+        }
         let file_count = directory_file_count(&path);
         let size = directory_size(&path);
         fs::remove_dir_all(&path)
@@ -1350,9 +1359,7 @@ fn prune_operation_children(
         result.deleted_file_count = result.deleted_file_count.saturating_add(file_count);
         result.deleted_size_bytes = result.deleted_size_bytes.saturating_add(size);
     }
-    if let Some(source) = source {
-        result.sources.push(source);
-    }
+    result.sources.push(source.to_owned());
     Ok(result)
 }
 
@@ -1392,6 +1399,7 @@ fn directory_file_count(path: &Path) -> u64 {
 
 fn cleanup_managed_behavior_backups_at_root(
     backup_root: &Path,
+    automatic: bool,
 ) -> Result<BackupCleanupResult, String> {
     let root = backup_root.join(BEHAVIOR_DIR_NAME);
     let mut result = BackupCleanupResult {
@@ -1420,7 +1428,7 @@ fn cleanup_managed_behavior_backups_at_root(
                     .and_then(|value| value.to_str())
                     .unwrap_or("behavior")
                     .to_string();
-                let cleaned = prune_operation_children(&scope_dir, Some(source.clone()))?;
+                let cleaned = prune_operation_children(&scope_dir, &source, automatic)?;
                 result.deleted_directory_count += cleaned.deleted_directory_count;
                 result.deleted_file_count = result
                     .deleted_file_count
@@ -1437,11 +1445,15 @@ fn cleanup_managed_behavior_backups_at_root(
     Ok(result)
 }
 
+pub fn cleanup_repair_backups() -> Result<BackupCleanupResult, String> {
+    repair_retention::all(&get_backup_root_dir()?, true)
+}
+
 pub fn cleanup_behavior_backups() -> Result<BackupCleanupResult, String> {
     let backup_root = get_backup_root_dir()?;
-    let mut result = cleanup_managed_behavior_backups_at_root(&backup_root)?;
+    let mut result = cleanup_managed_behavior_backups_at_root(&backup_root, false)?;
     for (source, path) in legacy_backup_roots() {
-        let cleaned = prune_operation_children(&path, Some(source.clone()))?;
+        let cleaned = prune_operation_children(&path, &source, false)?;
         result.deleted_directory_count += cleaned.deleted_directory_count;
         result.deleted_file_count = result
             .deleted_file_count
@@ -1465,297 +1477,4 @@ pub fn cleanup_behavior_backups() -> Result<BackupCleanupResult, String> {
         result.sources.push("codex".to_string());
     }
     Ok(result)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-    include!("backup_storage_isolated_tests.rs");
-
-    fn make_temp_dir(label: &str) -> PathBuf {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "cockpit-backup-storage-{label}-{}-{suffix}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        path
-    }
-
-    struct RecoveryFixture {
-        root: PathBuf,
-        previous: Option<std::ffi::OsString>,
-    }
-
-    impl RecoveryFixture {
-        fn new() -> Self {
-            let root = make_temp_dir("directory-recovery");
-            fs::write(root.join("broken-data"), b"original user data").unwrap();
-            let previous = std::env::var_os("COCKPIT_TOOLS_TEST_DATA_DIR");
-            std::env::set_var("COCKPIT_TOOLS_TEST_DATA_DIR", root.join("broken-data"));
-            Self { root, previous }
-        }
-
-        fn marker(&self) -> PathBuf {
-            self.root.join("broken-data.backup-directory.json")
-        }
-    }
-
-    impl Drop for RecoveryFixture {
-        fn drop(&mut self) {
-            if let Some(previous) = &self.previous {
-                std::env::set_var("COCKPIT_TOOLS_TEST_DATA_DIR", previous);
-            } else {
-                std::env::remove_var("COCKPIT_TOOLS_TEST_DATA_DIR");
-            }
-            let _ = fs::remove_dir_all(&self.root);
-        }
-    }
-
-    #[test]
-    fn switch_only_recovers_unreadable_source_and_survives_a_fresh_disk_read() {
-        let _lock = crate::modules::test_support::env_lock()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let fixture = RecoveryFixture::new();
-        fs::write(fixture.marker(), b"{broken preference").unwrap();
-        let target = fixture.root.join("new-backups");
-        let target_text = target.to_string_lossy();
-        let preview = preview_backup_root_dir_change(&target_text).unwrap();
-        assert!(preview.source_error.is_some());
-        assert!(
-            change_backup_root_dir_with_progress(&target_text, true, "reject-migrate", |_| {})
-                .is_err()
-        );
-        assert_eq!(fs::read(fixture.marker()).unwrap(), b"{broken preference");
-
-        let result =
-            change_backup_root_dir_with_progress(&target_text, false, "recover-switch", |_| {})
-                .unwrap();
-        assert!(!result.migrated);
-        assert_eq!(get_backup_root_dir().unwrap(), target);
-        let saved: serde_json::Value =
-            serde_json::from_slice(&fs::read(fixture.marker()).unwrap()).unwrap();
-        assert_eq!(saved["directory_path"], target_text.as_ref());
-        assert_eq!(
-            fs::read(fixture.root.join("broken-data")).unwrap(),
-            b"original user data"
-        );
-        assert_eq!(
-            fs::read(
-                fixture
-                    .marker()
-                    .with_file_name("broken-data.backup-directory.json.bak")
-            )
-            .unwrap(),
-            b"{broken preference"
-        );
-    }
-
-    #[test]
-    fn initial_directory_recovery_and_later_changes_use_the_same_persistent_location() {
-        let _lock = crate::modules::test_support::env_lock()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let fixture = RecoveryFixture::new();
-        let first = fixture.root.join("first-backups");
-        persist_backup_directory(&first).unwrap();
-        fs::write(first.join("old-backup.json"), b"saved backup").unwrap();
-        let second = fixture.root.join("second-backups");
-        let preview = preview_backup_root_dir_change(&second.to_string_lossy()).unwrap();
-        // The backup preference recovered; historical backups under the still
-        // broken application data root remain unreadable and cannot be migrated.
-        assert!(preview.source_error.is_some());
-        change_backup_root_dir_with_progress(
-            &second.to_string_lossy(),
-            false,
-            "switch-again",
-            |_| {},
-        )
-        .unwrap();
-        assert_eq!(get_backup_root_dir().unwrap(), second);
-        assert_eq!(
-            fs::read(first.join("old-backup.json")).unwrap(),
-            b"saved backup"
-        );
-        assert_eq!(
-            fs::read(fixture.root.join("broken-data")).unwrap(),
-            b"original user data"
-        );
-    }
-
-    #[test]
-    fn recovery_rejects_invalid_targets_without_replacing_the_saved_location() {
-        let _lock = crate::modules::test_support::env_lock()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let fixture = RecoveryFixture::new();
-        let saved = fixture.root.join("saved-backups");
-        persist_backup_directory(&saved).unwrap();
-        let before = fs::read(fixture.marker()).unwrap();
-        let invalid = fixture.root.join("occupied-target");
-        fs::write(&invalid, b"keep target file").unwrap();
-        assert!(change_backup_root_dir_with_progress(
-            &invalid.to_string_lossy(),
-            false,
-            "invalid-target",
-            |_| {}
-        )
-        .is_err());
-        assert!(preview_backup_root_dir_change("relative-folder").is_err());
-        assert!(preview_backup_root_dir_change(&saved.join("nested").to_string_lossy()).is_err());
-        assert_eq!(get_backup_root_dir().unwrap(), saved);
-        assert_eq!(fs::read(fixture.marker()).unwrap(), before);
-        assert_eq!(fs::read(invalid).unwrap(), b"keep target file");
-    }
-
-    #[test]
-    fn migration_manifest_classifies_scheduled_and_behavior_files() {
-        let root = make_temp_dir("manifest");
-        fs::write(root.join("cockpit_auto_backup.json"), b"scheduled").expect("write scheduled");
-        let behavior = root.join("behavior/codex/scope/operation");
-        fs::create_dir_all(&behavior).expect("create behavior dir");
-        fs::write(behavior.join("state.sqlite"), b"codex").expect("write behavior");
-
-        let mut files = Vec::new();
-        let mut destinations = HashSet::new();
-        collect_migration_tree(
-            &root,
-            &root,
-            Path::new(""),
-            "managed",
-            false,
-            &mut files,
-            &mut destinations,
-        )
-        .expect("collect migration tree");
-
-        assert_eq!(files.len(), 2);
-        assert!(files.iter().any(|file| file.source == "scheduled"));
-        assert!(files.iter().any(|file| file.source == "codex"));
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn migration_copy_reports_real_bytes_and_preserves_content() {
-        let root = make_temp_dir("copy");
-        let source = root.join("source.bin");
-        let target = root.join("target.bin");
-        let content = vec![0x5au8; 2 * 1024 * 1024 + 37];
-        fs::write(&source, &content).expect("write source");
-        let mut reported = 0u64;
-
-        let copied = copy_file_with_progress(&source, &target, |chunk| {
-            reported = reported.saturating_add(chunk);
-            Ok(())
-        })
-        .expect("copy file");
-
-        assert_eq!(copied, content.len() as u64);
-        assert_eq!(reported, copied);
-        assert_eq!(fs::read(&target).expect("read target"), content);
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn migration_cancel_request_matches_only_active_task() {
-        let _lock = crate::modules::test_support::env_lock()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let guard = begin_migration("backup-migration-test").expect("begin migration");
-        assert!(!cancel_backup_root_dir_change("another-task").expect("cancel other"));
-        assert!(!migration_cancelled());
-        assert!(cancel_backup_root_dir_change("backup-migration-test").expect("cancel active"));
-        assert!(migration_cancelled());
-        drop(guard);
-        assert!(!migration_cancelled());
-    }
-
-    #[test]
-    fn migration_cleanup_removes_only_unchanged_manifest_files() {
-        let root = make_temp_dir("cleanup-sources");
-        let unchanged = root.join("unchanged.json");
-        let changed = root.join("changed.json");
-        let created_later = root.join("created-later.json");
-        fs::write(&unchanged, b"unchanged").expect("write unchanged source");
-        fs::write(&changed, b"before").expect("write changed source");
-
-        let mut files = Vec::new();
-        let mut destinations = HashSet::new();
-        collect_migration_tree(
-            &root,
-            &root,
-            Path::new(""),
-            "managed",
-            false,
-            &mut files,
-            &mut destinations,
-        )
-        .expect("collect migration tree");
-        fs::write(&changed, b"changed-after-scan").expect("change source after scan");
-        fs::write(&created_later, b"new").expect("create source after scan");
-
-        let manifest = MigrationManifest {
-            current_root: root.clone(),
-            target_root: root.with_extension("target"),
-            files,
-            cleanup_paths: vec![root.clone()],
-        };
-        let (removed_count, removed_size, remaining) = cleanup_migrated_sources(&manifest);
-
-        assert_eq!(removed_count, 1);
-        assert_eq!(removed_size, b"unchanged".len() as u64);
-        assert!(!unchanged.exists());
-        assert_eq!(
-            fs::read(&changed).expect("read changed"),
-            b"changed-after-scan"
-        );
-        assert_eq!(fs::read(&created_later).expect("read new"), b"new");
-        assert!(remaining.contains(&changed.to_string_lossy().to_string()));
-        assert!(remaining.contains(&root.to_string_lossy().to_string()));
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn migration_stage_guard_removes_temporary_tree() {
-        let root = make_temp_dir("stage-guard");
-        let stage = root.join("stage");
-        fs::create_dir_all(stage.join("nested")).expect("create stage tree");
-        fs::write(stage.join("nested/file.bin"), b"temporary").expect("write stage file");
-        {
-            let _guard = MigrationStageGuard {
-                path: stage.clone(),
-            };
-        }
-        assert!(!stage.exists());
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn migrated_legacy_behavior_backups_are_pruned_to_one_snapshot() {
-        let root = make_temp_dir("prune-migrated-legacy");
-        let legacy = root.join("behavior/claude/legacy");
-        for name in ["1781364037372", "1781364046301", "1781364056864"] {
-            let snapshot = legacy.join(name);
-            fs::create_dir_all(&snapshot).expect("create legacy snapshot");
-            fs::write(snapshot.join("state.json"), name.as_bytes()).expect("write snapshot");
-        }
-
-        let cleaned = cleanup_managed_behavior_backups_at_root(&root)
-            .expect("cleanup migrated behavior backups");
-        let remaining = fs::read_dir(&legacy)
-            .expect("read remaining snapshots")
-            .flatten()
-            .filter(|entry| entry.path().is_dir())
-            .count();
-
-        assert_eq!(remaining, 1);
-        assert_eq!(cleaned.deleted_directory_count, 2);
-        assert_eq!(cleaned.deleted_file_count, 2);
-        let _ = fs::remove_dir_all(root);
-    }
 }

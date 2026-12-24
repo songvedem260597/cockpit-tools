@@ -185,11 +185,7 @@ pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, 
         user_data_dir,
         working_dir: params.working_dir,
         extra_args: params.extra_args.trim().to_string(),
-        bind_account_id: if create_empty {
-            None
-        } else {
-            params.bind_account_id
-        },
+        bind_account_id: params.bind_account_id,
         model_routing: None,
         launch_mode: crate::models::InstanceLaunchMode::App,
         app_speed: crate::models::codex::CodexAppSpeed::Standard,
@@ -283,7 +279,7 @@ pub fn update_instance_after_start(instance_id: &str, pid: u32) -> Result<Instan
         }
     }
     let updated = updated.ok_or("实例不存在")?;
-    save_instance_store(&store)?;
+    instance_store::record_process_state(KIRO_INSTANCES_FILE, save_instance_store(&store));
     Ok(updated)
 }
 
@@ -301,7 +297,7 @@ pub fn update_instance_pid(instance_id: &str, pid: Option<u32>) -> Result<Instan
         }
     }
     let updated = updated.ok_or("实例不存在")?;
-    save_instance_store(&store)?;
+    instance_store::record_process_state(KIRO_INSTANCES_FILE, save_instance_store(&store));
     Ok(updated)
 }
 
@@ -312,7 +308,7 @@ pub fn update_default_pid(pid: Option<u32>) -> Result<DefaultInstanceSettings, S
     let mut store = load_instance_store()?;
     store.default_settings.last_pid = pid;
     let updated = store.default_settings.clone();
-    save_instance_store(&store)?;
+    instance_store::record_process_state(KIRO_INSTANCES_FILE, save_instance_store(&store));
     Ok(updated)
 }
 
@@ -539,7 +535,7 @@ fn format_command_preview(command: &Command) -> String {
     modules::process::summarize_text_for_process_log(&preview, 600)
 }
 
-fn spawn_command_with_trace(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+fn spawn_command_with_trace(cmd: &mut Command) -> std::io::Result<u32> {
     let preview = format_command_preview(cmd);
     if command_trace_enabled() {
         modules::logger::log_info(&format!("[CmdTrace][Kiro] EXEC {}", preview));
@@ -562,7 +558,7 @@ fn spawn_command_with_trace(cmd: &mut Command) -> std::io::Result<std::process::
             )),
         }
     }
-    result
+    result.map(modules::process::background_child_pid)
 }
 
 fn collect_running_process_exe_by_pid() -> HashMap<u32, String> {
@@ -862,10 +858,6 @@ fn focus_window_by_pid(pid: u32) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 fn focus_window_by_pid(pid: u32) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-
-    let _spawn_guard = crate::modules::app_lifecycle::acquire_process_spawn_guard("PowerShell")
-        .map_err(|error| error.to_string())?;
     let command = format!(
         r#"$targetPid={pid};$h=[IntPtr]::Zero;for($i=0;$i -lt 20;$i++){{$p=Get-Process -Id $targetPid -ErrorAction Stop;$h=$p.MainWindowHandle;if ($h -ne 0) {{ break }};Start-Sleep -Milliseconds 150}};if ($h -eq 0) {{ throw 'MAIN_WINDOW_HANDLE_EMPTY' }};Add-Type @'
 using System;
@@ -876,11 +868,15 @@ public class Win32 {{
 }}
 '@;[Win32]::ShowWindowAsync($h, 9) | Out-Null;[Win32]::SetForegroundWindow($h) | Out-Null;"#
     );
-    let output = Command::new("powershell")
-        .creation_flags(0x08000000)
-        .args(["-NoProfile", "-NonInteractive", "-Command", &command])
-        .output()
-        .map_err(|e| format!("调用 PowerShell 失败: {}", e))?;
+    let mut probe = crate::modules::process_timeout::build_powershell_command(
+        "powershell",
+        &["-Command", &command],
+    );
+    let output = crate::modules::process_timeout::output_with_timeout(
+        &mut probe,
+        std::time::Duration::from_secs(10),
+    )
+    .map_err(|e| format!("调用 PowerShell 失败: {}", e))?;
     if output.status.success() {
         Ok(())
     } else {
@@ -1146,7 +1142,7 @@ fn spawn_kiro_windows(
     use std::os::windows::process::CommandExt;
 
     let mut cmd = Command::new(launch_path);
-    crate::modules::process::apply_managed_proxy_env_to_command(&mut cmd);
+    crate::modules::process::apply_platform_proxy_env_to_command(&mut cmd, "kiro");
     cmd.creation_flags(0x08000000);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1162,8 +1158,7 @@ fn spawn_kiro_windows(
             cmd.arg(arg.trim());
         }
     }
-    let child = spawn_command_with_trace(&mut cmd).map_err(|e| format!("启动 Kiro 失败: {}", e))?;
-    Ok(child.id())
+    spawn_command_with_trace(&mut cmd).map_err(|e| format!("启动 Kiro 失败: {}", e))
 }
 
 #[cfg(target_os = "macos")]
@@ -1178,7 +1173,7 @@ fn spawn_kiro_macos_open(
 
     let mut cmd = Command::new("open");
     sanitize_macos_gui_launch_env(&mut cmd);
-    crate::modules::process::append_managed_proxy_env_to_open_args(&mut cmd);
+    crate::modules::process::append_platform_proxy_env_to_open_args(&mut cmd, "kiro");
     cmd.arg("-n").arg("-a").arg(&app_root);
     cmd.arg("--args");
     cmd.arg("--user-data-dir").arg(target);
@@ -1193,7 +1188,7 @@ fn spawn_kiro_macos_open(
         }
     }
 
-    let child = spawn_command_with_trace(&mut cmd).map_err(|e| format!("启动 Kiro 失败: {}", e))?;
+    let pid = spawn_command_with_trace(&mut cmd).map_err(|e| format!("启动 Kiro 失败: {}", e))?;
     modules::logger::log_info("Kiro 启动命令已发送（open -n -a）");
     let probe_started = std::time::Instant::now();
     let timeout = std::time::Duration::from_secs(6);
@@ -1205,9 +1200,9 @@ fn spawn_kiro_macos_open(
     }
     modules::logger::log_warn(&format!(
         "[Kiro Start] 启动后 6s 内未匹配到实例 PID，回退 open pid={}",
-        child.id()
+        pid
     ));
-    Ok(child.id())
+    Ok(pid)
 }
 
 #[cfg(target_os = "linux")]
@@ -1218,7 +1213,7 @@ fn spawn_kiro_unix(
     use_new_window: bool,
 ) -> Result<u32, String> {
     let mut cmd = Command::new(launch_path);
-    crate::modules::process::apply_managed_proxy_env_to_command(&mut cmd);
+    crate::modules::process::apply_platform_proxy_env_to_command(&mut cmd, "kiro");
     sanitize_macos_gui_launch_env(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1234,8 +1229,7 @@ fn spawn_kiro_unix(
             cmd.arg(arg.trim());
         }
     }
-    let child = spawn_command_with_trace(&mut cmd).map_err(|e| format!("启动 Kiro 失败: {}", e))?;
-    Ok(child.id())
+    spawn_command_with_trace(&mut cmd).map_err(|e| format!("启动 Kiro 失败: {}", e))
 }
 
 pub fn start_kiro_with_args_with_new_window(
@@ -1248,6 +1242,8 @@ pub fn start_kiro_with_args_with_new_window(
         return Err("实例目录为空，无法启动".to_string());
     }
     let launch_path = resolve_kiro_launch_path()?;
+    let proxy_args = crate::modules::process::platform_electron_launch_args(extra_args, "kiro");
+    let extra_args = proxy_args.as_slice();
 
     #[cfg(target_os = "windows")]
     {
@@ -1524,7 +1520,10 @@ fn resolve_idc_registration_value(
         })
 }
 
-fn write_local_auth_token_file(account: &KiroAccount) -> Result<(), String> {
+fn write_local_auth_token_file(
+    account: &KiroAccount,
+    expected: Option<[u8; 32]>,
+) -> Result<bool, String> {
     let token_path = kiro_account::get_default_kiro_auth_token_path()?;
     if let Some(parent) = token_path.parent() {
         if !parent.exists() {
@@ -1696,8 +1695,88 @@ fn write_local_auth_token_file(account: &KiroAccount) -> Result<(), String> {
         })?;
     }
 
+    if let Some(hash) = expected {
+        return crate::modules::atomic_write::write_secret_string_atomic_if_hash_matches(
+            &token_path,
+            hash,
+            || Ok(content),
+        );
+    }
     crate::modules::atomic_write::write_string_atomic(&token_path, &content)
+        .map(|()| true)
         .map_err(|e| format!("写入本地 token 文件失败({}): {}", token_path.display(), e))
+}
+
+fn refresh_snapshot(path: &Path, previous: &KiroAccount) -> Result<Option<[u8; 32]>, String> {
+    use sha2::{Digest, Sha256};
+    let original = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let raw: Value = serde_json::from_slice(&original).map_err(|e| e.to_string())?;
+    let access = pick_string_by_paths(
+        Some(&raw),
+        &[
+            &["accessToken"],
+            &["access_token"],
+            &["token"],
+            &["accessTokenJwt"],
+        ],
+    );
+    let refresh = pick_string_by_paths(
+        Some(&raw),
+        &[&["refreshToken"], &["refresh_token"], &["refreshTokenJwt"]],
+    );
+    if !super::provider_token_keeper::same_session(
+        &previous.access_token,
+        previous.refresh_token.as_deref(),
+        access.as_deref().unwrap_or_default(),
+        refresh.as_deref(),
+    ) {
+        return Ok(None);
+    }
+    Ok(Some(Sha256::digest(original).into()))
+}
+
+#[test]
+fn keeper_refresh_kiro_does_not_replace_a_switched_or_removed_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("kiro-auth-token.json");
+    let previous: KiroAccount = serde_json::from_value(json!({
+        "id":"one","email":"one@example.test","created_at":1,"last_used":1,
+        "access_token":"first","refresh_token":"refresh"
+    }))
+    .unwrap();
+    assert!(refresh_snapshot(&path, &previous).unwrap().is_none());
+    fs::write(&path, r#"{"accessToken":"first","refreshToken":"refresh"}"#).unwrap();
+    let hash = refresh_snapshot(&path, &previous).unwrap().unwrap();
+    let newer = r#"{"accessToken":"second","refreshToken":"rotated"}"#;
+    fs::write(&path, newer).unwrap();
+    assert!(refresh_snapshot(&path, &previous).unwrap().is_none());
+    assert!(
+        !crate::modules::atomic_write::write_secret_string_atomic_if_hash_matches(
+            &path,
+            hash,
+            || Ok("outdated".into())
+        )
+        .unwrap()
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), newer);
+}
+
+pub(super) fn sync_refreshed_session(previous: &KiroAccount) -> Result<(), String> {
+    let path = kiro_account::get_default_kiro_auth_token_path()?;
+    let Some(hash) = refresh_snapshot(&path, previous)? else {
+        return Ok(());
+    };
+    let account = kiro_account::load_account(&previous.id).ok_or("KIRO_ACCOUNT_REMOVED")?;
+    if write_local_auth_token_file(&account, Some(hash))? {
+        let profile = get_default_kiro_user_data_dir()?;
+        write_profile_file(&profile, &account)?;
+        let _ = write_usage_snapshot_if_exists(&profile, &account);
+    }
+    Ok(())
 }
 
 fn write_profile_file(profile_dir: &Path, account: &KiroAccount) -> Result<(), String> {
@@ -1814,7 +1893,7 @@ pub fn inject_account_to_profile(profile_dir: &Path, account_id: &str) -> Result
     let account = kiro_account::load_account(account_id)
         .ok_or_else(|| format!("绑定账号不存在: {}", account_id))?;
 
-    write_local_auth_token_file(&account)?;
+    write_local_auth_token_file(&account, None)?;
     write_profile_file(profile_dir, &account)?;
     let _ = write_usage_snapshot_if_exists(profile_dir, &account);
     Ok(())

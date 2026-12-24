@@ -1,64 +1,76 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { PACKAGE_CODE as code, type WorkbuddyAccount } from '../types/codebuddy-suite.ts';
-import { getWorkbuddyCredits, readWorkbuddyCreditPackage } from './workbuddyCredits.ts';
+import { PACKAGE_CODE, type WorkbuddyAccount } from '../types/codebuddy-suite';
+import { getWorkbuddyAiCredits, getWorkbuddyAiDailyResetAt, getWorkbuddyCredits } from './workbuddyCredits';
 
-const now = Date.parse('2026-11-05T12:00:00+08:00');
-const active = (PackageCode: string, total: number, left: number, DeductionEndTime = now + 3600000) => ({
-  PackageCode, Status: 0, DeductionEndTime,
-  CycleCapacitySizePrecise: String(total), CycleCapacityRemainPrecise: String(left),
-});
-const account = (resources: object[], resourceSummary?: object) => ({
-  usage_raw: { data: { resources, resourceSummary } },
-}) as WorkbuddyAccount;
+const vip = 'TCACA_code_043_6oIkxT7Z0S';
+const base = { PackageCode: vip, Status: 0, CycleCapacitySizePrecise: '3000', CycleCapacityRemainPrecise: '222' };
+const addon = { PackageCode: PACKAGE_CODE.extra38, Status: 0, CycleCapacitySizePrecise: 100, CycleCapacityRemainPrecise: 44 };
 
-test('WorkBuddy uses official summary and separates plan credits and rewards', () => {
-  const credits = getWorkbuddyCredits(account([
-    active(code.proMon, 500, 400), active(code.freeMon, 500, 500),
-    active(code.activity, 100, 70), active(code.bonus30, 100, 100, now - 1),
-    active(code.bonus28, 200, 180), active(code.extra, 50, 45),
-  ], { Packages: [{ CycleRemainCapacity: '695.5' }] }), now);
-  assert.equal(credits.left, 695.5);
-  assert.deepEqual(credits.groups.map(({ kind, left, used }) => [kind, left, used]), [
-    ['planBase', 400, 100], ['planBonus', 180, 20], ['benefit', 70, 30], ['addon', 45, 5],
-  ]);
-  assert.equal(credits.groups[2].expiring, true);
-});
+function account(packages: unknown[] | undefined, resources: unknown[]): WorkbuddyAccount {
+  return {
+    id: 'wb', email: 'wb@example.test', access_token: 'fixture', created_at: 1, last_used: 1,
+    quota_raw: { userResource: { data: {
+      resourceSummary: { SubscriptionPackageCode: vip, Packages: packages }, resources,
+    } } },
+  };
+}
 
-test('WorkBuddy preserves cached resource data and distinguishes missing quota from zero', () => {
-  const resource = active(code.freeMon, 500, 500);
-  const cached = {
-    quota_raw: { userResource: { Response: { Data: { Accounts: [resource] } } } },
-  } as WorkbuddyAccount;
-  assert.equal(getWorkbuddyCredits(cached, now).left, 500);
-  assert.equal(getWorkbuddyCredits(account([], { Packages: [] }), now).left, 0);
-  assert.equal(getWorkbuddyCredits(account([]), now).left, null);
+test('WorkBuddy uses the selected base and active add-ons when a summary is empty or incomplete', () => {
+  for (const packages of [undefined, [], [{ PackageCode: vip }], [
+    { PackageCode: vip, CycleRemainCapacity: '10' }, { PackageCode: PACKAGE_CODE.extra38, CycleRemainCapacity: '' },
+  ]]) {
+    const fixture = account(packages, [
+      { ...base, PackageCode: PACKAGE_CODE.proMon }, base, addon, { ...addon, Status: 2 },
+    ]);
+    for (const read of [getWorkbuddyCredits, getWorkbuddyAiCredits]) {
+      const credits = read(fixture);
+      assert.equal(credits.left, 266);
+      assert.deepEqual(credits.groups.map(group => group.left), [222, 44]);
+    }
+  }
 });
 
-test('WorkBuddy grant details use lifetime capacity before cycle capacity', () => {
-  const details = readWorkbuddyCreditPackage({
-    ResourceId: 123,
-    PackageName: 'Buddy 加油站签到',
-    CapacitySizePrecise: '100',
-    CapacityUsedPrecise: '12.5',
-    CycleCapacitySizePrecise: '50',
-    CycleCapacityRemainPrecise: '10',
-    ExpiredTime: now,
-  });
-  assert.deepEqual(details, {
-    id: '123', name: 'Buddy 加油站签到', total: 100, used: 12.5, left: 87.5, expireAt: now,
-  });
+test('WorkBuddy trusts complete summaries including explicit zero without adding the same details', () => {
+  for (const amount of [0, '0', '11.25']) {
+    const packages = [{ PackageCode: vip, CycleRemainCapacity: amount }];
+    assert.equal(getWorkbuddyCredits(account(packages, [base])).left, Number(amount));
+  }
+  assert.equal(getWorkbuddyCredits(account([{ CycleRemainCapacity: '222' }, { CycleRemainCapacity: 44 }], [])).left, 266);
 });
 
-test('WorkBuddy expired grants show actual consumed credits and the official grant reason', () => {
-  const details = readWorkbuddyCreditPackage({
-    PackageName: '平台奖励积分',
-    AccountAttributes: [{ Key: 'grantReason', Value: 'Buddy 加油站签到' }],
-    CapacitySizePrecise: '100',
-    CapacityUsedPrecise: '100',
-    ActualCycleCapacityUsed: '0',
-  }, true);
-  assert.equal(details.name, 'Buddy 加油站签到');
-  assert.equal(details.used, 0);
-  assert.equal(details.left, 100);
+test('WorkBuddy does not report zero or a partial balance when both sources are incomplete', () => {
+  for (const packages of [[], [{ PackageCode: vip }], [
+    { PackageCode: vip, CycleTotalCapacity: 3000, CycleRemainCapacity: 222 }, { PackageCode: PACKAGE_CODE.extra38 },
+  ]]) {
+    assert.equal(getWorkbuddyCredits(account(packages, [])).left, null);
+    assert.equal(getWorkbuddyAiCredits(account(packages, [])).left, null);
+  }
+});
+
+test('WorkBuddy AI shows the actual daily period without using a monthly reset or gift expiry', () => {
+  const now = Date.parse('2026-12-22T13:32:00Z');
+  const reset = Date.parse('2026-12-22T16:00:00Z');
+  const end = '2026-12-22T23:59:59+08:00';
+  const monthly = { ...base, CycleEndTime: '2026-12-31T23:59:59Z' };
+  const gift = { ...addon, DeductionEndTime: end };
+  const daily = { ...base, PackageCode: PACKAGE_CODE.free, CycleEndTime: end };
+  const slice = { ...monthly, CapacityType: 4, SlicePeriodUsageDetails: [{
+    SlicePeriodEndTime: end, SlicePeriodCapacityRemainPrecise: '42', SlicePeriodCapacitySizePrecise: '50',
+  }] };
+  assert.equal(getWorkbuddyAiDailyResetAt(account([], [monthly, gift]), now), null);
+  assert.equal(getWorkbuddyAiDailyResetAt(account([], [monthly, daily]), now), reset);
+  assert.equal(getWorkbuddyAiDailyResetAt(account([], [slice]), now), reset);
+  assert.equal(getWorkbuddyAiDailyResetAt(account([], [daily]), reset), null);
+  assert.equal(getWorkbuddyAiDailyResetAt(account([], [{ ...daily, Status: 2 }]), now), null);
+  assert.equal(getWorkbuddyAiDailyResetAt(account([{ ...daily, CycleResetTime: reset + 5000 }], []), now), reset + 5000);
+  assert.equal(getWorkbuddyAiDailyResetAt(account([], [{ ...daily, CycleEndTime: 'unknown' }]), now), null);
+});
+
+test('a summary-only WorkBuddy AI subscription uses its reported refresh, without assuming a daily cycle', () => {
+  const reset = Date.parse('2026-12-31T16:00:00Z');
+  const summary = { PackageCode: vip, CycleTotalCapacity: 500, CycleRemainCapacity: 0, CycleResetTime: reset };
+  const item = account([summary], []);
+  assert.equal(getWorkbuddyAiCredits(item).groups[0].time, reset);
+  assert.equal(getWorkbuddyAiDailyResetAt(item), null);
 });

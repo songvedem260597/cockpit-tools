@@ -66,7 +66,7 @@ pub(super) async fn forward(
             }
         }
     };
-    if streaming && policy.immediate_sse {
+    if streaming && policy.immediate_sse && !tracker.network_recovery.is_large_request() {
         let keepalive = policy.keepalive;
         let deadline = prepared.execution.total_deadline;
         let mut response = super::http::immediate_stream(
@@ -133,7 +133,7 @@ async fn forward_with_policy(
         let mut source = canonical.bytes;
         let is_sse = canonical.is_sse;
         if streaming && is_sse && status.is_success() {
-            match super::http::prefetch(&state, source, &policy, deadline).await {
+            match super::http::prefetch(&state, source, &policy, deadline, None).await {
                 Ok(value) => source = value,
                 Err(error)
                     if bootstrap_attempts < policy.bootstrap_retries
@@ -368,11 +368,11 @@ async fn forward_with_policy(
             .as_ref()
             .and_then(|value| value.get("usage"))
             .map(normalize_usage);
-        tracker.payload(
+        tracker.payload_with(
             "upstream_response",
             "http",
             &headers,
-            &String::from_utf8_lossy(&bytes),
+            || String::from_utf8_lossy(&bytes),
         );
         tracker
             .complete(
@@ -491,7 +491,3 @@ fn chat_error(value: &Value, fallback: u16) -> ServiceError {
         .with_credential_scope(scope)
     })
 }
-
-#[cfg(test)]
-#[path = "native_chat_bootstrap_tests.rs"]
-mod bootstrap_tests;

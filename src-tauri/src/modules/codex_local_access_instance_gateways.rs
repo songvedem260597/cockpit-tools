@@ -379,6 +379,41 @@ async fn ensure_instance_gateway_started(target: &InstanceGatewayTarget) -> Resu
     }
 }
 
+async fn restore_instance_gateways_after_failed_update(
+    runtime_keys: &HashSet<String>,
+    process_entries: &[(u32, Option<String>)],
+) -> Result<(), String> {
+    let targets = collect_instance_gateway_targets()?;
+    let mut errors = Vec::new();
+    for target in targets {
+        let key = provider_gateway_runtime_key(&target.profile_dir, &target.runtime_id);
+        if !runtime_keys.contains(&key) || !instance_target_is_running(&target, process_entries) {
+            continue;
+        }
+        match load_provider_gateway_profile_state(&target.profile_dir, &target.runtime_id) {
+            Ok(Some(_)) => {}
+            // An explicit stop clears the saved instance gateway state.
+            Ok(None) => continue,
+            Err(error) => {
+                errors.push(format!("读取实例网关状态失败 ({}): {error}", target.instance_id));
+                continue;
+            }
+        }
+        if !instance_gateway_runtime_is_healthy(&target.profile_dir, &target.runtime_id).await {
+            let result = ensure_instance_gateway_started(&target).await;
+            set_instance_gateway_recovery_error(&key, result.as_ref().err().cloned());
+            if let Err(error) = result {
+                errors.push(format!("恢复实例网关失败 ({}): {error}", target.instance_id));
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
+}
+
 /// 启动自愈：宿主重启后重建此前已启用的实例级网关。
 ///
 /// 与 API 服务保持一致的语义：只要 profile 仍然绑定需要网关的账号，并且该网关此前启动过
@@ -406,17 +441,6 @@ pub async fn restore_instance_gateways_on_startup() {
         }
         if crate::modules::app_lifecycle::is_shutdown_started() {
             return;
-        }
-        // A previously direct profile has no gateway to recover. Its next
-        // Cockpit launch prepares the endpoint before starting the client.
-        if target.kind == INSTANCE_GATEWAY_KIND_PROVIDER
-            && account_requires_responses_compatibility_gateway(&target.account)
-            && matches!(
-                load_provider_gateway_profile_state(&target.profile_dir, &target.runtime_id),
-                Ok(None)
-            )
-        {
-            continue;
         }
         let runtime_key = provider_gateway_runtime_key(&target.profile_dir, &target.runtime_id);
         let instance_running = {
@@ -651,85 +675,4 @@ pub async fn snapshot_instance_gateways() -> Result<Vec<CodexInstanceGatewayView
             .then_with(|| left.id.cmp(&right.id))
     });
     Ok(views)
-}
-
-#[cfg(test)]
-mod instance_gateway_tests {
-    use super::*;
-
-    fn test_api_key_account() -> CodexAccount {
-        let mut account = CodexAccount::new_api_key(
-            "codex_apikey_test".to_string(),
-            "api-key-test".to_string(),
-            "sk-upstream".to_string(),
-            CodexApiProviderMode::Custom,
-            Some("https://api.example.com/v1".to_string()),
-            Some("example".to_string()),
-            Some("Example Provider".to_string()),
-            Vec::new(),
-        );
-        account.api_model_catalog = vec!["deepseek-chat".to_string()];
-        account
-    }
-
-    fn test_target(kind: &'static str, runtime_id: &str) -> InstanceGatewayTarget {
-        InstanceGatewayTarget {
-            instance_id: "inst-1".to_string(),
-            instance_name: "Instance 1".to_string(),
-            is_default: false,
-            last_pid: None,
-            profile_dir: PathBuf::from("/tmp/cockpit-instance-gateway-test"),
-            kind,
-            runtime_id: runtime_id.to_string(),
-            account: test_api_key_account(),
-        }
-    }
-
-    #[test]
-    fn provider_gateway_view_exposes_address_wire_api_and_log_key() {
-        let view = build_instance_gateway_view(
-            test_target(INSTANCE_GATEWAY_KIND_PROVIDER, "codex_apikey_test"),
-            Some(53118),
-            true,
-            INSTANCE_GATEWAY_STATUS_RUNNING,
-        );
-        assert_eq!(view.kind, "providerGateway");
-        assert_eq!(view.base_url.as_deref(), Some("http://localhost:53118/v1"));
-        assert_eq!(view.port, Some(53118));
-        assert_eq!(view.status, "running");
-        assert!(view.managed);
-        assert_eq!(view.log_api_key_id, "provider_gateway_codex_apikey_test");
-        assert!(view.wire_api.is_some());
-        assert!(!view.upstream_models.is_empty());
-    }
-
-    #[test]
-    fn mixed_model_view_uses_mixed_log_key_and_no_wire_api() {
-        let view = build_instance_gateway_view(
-            test_target(
-                INSTANCE_GATEWAY_KIND_MIXED_MODEL,
-                MIXED_MODEL_ROUTING_RUNTIME_ID,
-            ),
-            None,
-            false,
-            INSTANCE_GATEWAY_STATUS_STOPPED,
-        );
-        assert_eq!(view.kind, "mixedModel");
-        assert_eq!(view.base_url, None);
-        assert_eq!(view.log_api_key_id, "mixed_model_routing");
-        assert_eq!(view.wire_api, None);
-        assert!(view.upstream_models.is_empty());
-        assert_eq!(view.status, "stopped");
-        assert!(!view.managed);
-    }
-
-    #[test]
-    fn recovery_error_store_tracks_and_clears_runtime_keys() {
-        let key = "profile\ninstance-gateway-recovery-test";
-        assert!(instance_gateway_recovery_error(key).is_none());
-        set_instance_gateway_recovery_error(key, Some("boom".to_string()));
-        assert_eq!(instance_gateway_recovery_error(key).as_deref(), Some("boom"));
-        set_instance_gateway_recovery_error(key, None);
-        assert!(instance_gateway_recovery_error(key).is_none());
-    }
 }

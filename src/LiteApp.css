@@ -12,6 +12,9 @@
   top: 50%;
   z-index: 1050;
   width: 74px;
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 10px 8px;
   display: flex;
   flex-direction: column;
@@ -25,6 +28,8 @@
   backdrop-filter: blur(14px);
   -webkit-app-region: no-drag;
 }
+
+.lite-platform-rail > * { flex-shrink: 0; }
 
 .lite-brand {
   width: 38px;
@@ -149,6 +154,7 @@
 }
 
 .lite-content-tabs {
+  min-width: 0;
   margin: 0;
   padding: 5px;
   display: flex;

@@ -1,9 +1,15 @@
 // Process 模块：Managed process close/restart lifecycle and graceful shutdown。
 // 通过 include! 保持原 modules::process 作用域和平台分支行为。
+pub enum AntigravityCloseMode {
+    Restart,
+    Stop,
+}
+
 /// 关闭受管 Antigravity IDE 实例（按 user-data-dir 匹配，包含默认实例目录）
 pub fn close_antigravity_instances(
     user_data_dirs: &[String],
     timeout_secs: u64,
+    mode: AntigravityCloseMode,
 ) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let _ = timeout_secs;
@@ -22,6 +28,7 @@ pub fn close_antigravity_instances(
     let collect_default_dir = default_dir.clone();
     let remaining_dirs = user_data_dirs.to_vec();
     let remaining_default_dir = default_dir.clone();
+    let graceful = matches!(mode, AntigravityCloseMode::Stop);
     close_managed_instances_common(
         "AG Close",
         "正在关闭受管 Antigravity IDE 实例...",
@@ -33,26 +40,26 @@ pub fn close_antigravity_instances(
         timeout_secs,
         close_pids,
         move || {
-            collect_antigravity_process_entries_for_managed_dirs(
+            Ok(collect_antigravity_process_entries_for_managed_dirs(
                 &collect_dirs,
                 collect_default_dir.as_deref(),
-            )
+            ))
         },
         |entries, target_dirs| {
             select_main_pids_by_target_dirs(entries, target_dirs, default_dir.as_deref())
         },
         |target_dirs| {
-            filter_entries_by_target_dirs(
+            Ok(filter_entries_by_target_dirs(
                 collect_antigravity_process_entries_for_managed_dirs(
                     &remaining_dirs,
                     remaining_default_dir.as_deref(),
                 ),
                 target_dirs,
                 default_dir.as_deref(),
-            )
+            ))
         },
-        Some(request_antigravity_graceful_close as fn(u32)),
-        Some(2),
+        graceful.then_some(request_antigravity_graceful_close as fn(u32)),
+        graceful.then_some(2),
         #[cfg(target_os = "windows")]
         Some(log_antigravity_process_details_for_pids as fn(&[u32])),
         #[cfg(not(target_os = "windows"))]
@@ -64,6 +71,34 @@ pub fn close_antigravity_legacy_instances(
     user_data_dirs: &[String],
     default_user_data_dir: &str,
     timeout_secs: u64,
+    mode: AntigravityCloseMode,
+) -> Result<(), String> {
+    close_antigravity_legacy_instances_with_probe(
+        user_data_dirs,
+        default_user_data_dir,
+        timeout_secs,
+        mode,
+        || Ok(collect_antigravity_legacy_process_entries()),
+    )
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn close_antigravity_legacy_for_shared_switch(default_user_data_dir: &str) -> Result<(), String> {
+    close_antigravity_legacy_instances_with_probe(
+        &[default_user_data_dir.to_owned()],
+        default_user_data_dir,
+        20,
+        AntigravityCloseMode::Restart,
+        try_collect_antigravity_legacy_process_entries,
+    )
+}
+
+fn close_antigravity_legacy_instances_with_probe(
+    user_data_dirs: &[String],
+    default_user_data_dir: &str,
+    timeout_secs: u64,
+    mode: AntigravityCloseMode,
+    probe: impl Fn() -> Result<Vec<(u32, Option<String>)>, String>,
 ) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let _ = timeout_secs;
@@ -76,6 +111,7 @@ pub fn close_antigravity_legacy_instances(
             .map(|value| summarize_text_for_process_log(value, 96))
             .unwrap_or_else(|| "-".to_string())
     ));
+    let graceful = matches!(mode, AntigravityCloseMode::Stop);
     close_managed_instances_common(
         "AG Legacy Close",
         "正在关闭受管 Antigravity 实例...",
@@ -86,19 +122,19 @@ pub fn close_antigravity_legacy_instances(
         user_data_dirs,
         timeout_secs,
         close_pids,
-        collect_antigravity_legacy_process_entries,
+        &probe,
         |entries, target_dirs| {
             select_main_pids_by_target_dirs(entries, target_dirs, default_dir.as_deref())
         },
         |target_dirs| {
-            filter_entries_by_target_dirs(
-                collect_antigravity_legacy_process_entries(),
+            Ok(filter_entries_by_target_dirs(
+                probe()?,
                 target_dirs,
                 default_dir.as_deref(),
-            )
+            ))
         },
-        Some(request_antigravity_graceful_close as fn(u32)),
-        Some(2),
+        graceful.then_some(request_antigravity_graceful_close as fn(u32)),
+        graceful.then_some(2),
         #[cfg(target_os = "windows")]
         Some(log_antigravity_process_details_for_pids as fn(&[u32])),
         #[cfg(not(target_os = "windows"))]
@@ -133,12 +169,16 @@ fn close_user_data_dir_scoped_instances(
         user_data_dirs,
         timeout_secs,
         close_pids,
-        collect_entries,
+        || Ok(collect_entries()),
         |entries, target_dirs| {
             select_main_pids_by_target_dirs(entries, target_dirs, default_dir.as_deref())
         },
         |target_dirs| {
-            filter_entries_by_target_dirs(collect_entries(), target_dirs, default_dir.as_deref())
+            Ok(filter_entries_by_target_dirs(
+                collect_entries(),
+                target_dirs,
+                default_dir.as_deref(),
+            ))
         },
         None,
         None,
@@ -195,6 +235,19 @@ pub fn close_qoder_instances(user_data_dirs: &[String], timeout_secs: u64) -> Re
         default_dir,
         collect_qoder_process_entries,
     )
+}
+
+/// Closes the CN desktop client so its credential files can be replaced. The
+/// pid list comes from `qoder_native`, which scopes the match to the CN install
+/// directory instead of taking every process that shares the launcher name.
+pub(crate) fn close_qoder_cn_client(pids: &[u32], timeout_secs: u64) -> Result<(), String> {
+    if pids.is_empty() {
+        return Ok(());
+    }
+    crate::modules::logger::log_info(&format!(
+        "[Qoder CN Close] closing selected client pids={pids:?}"
+    ));
+    close_pids(pids, timeout_secs)
 }
 
 pub fn close_trae_instances(user_data_dirs: &[String], timeout_secs: u64) -> Result<(), String> {
@@ -324,8 +377,7 @@ fn launch_trae_macos_with_verification(
             }
         }
         match spawn_detached_unix(&mut cmd) {
-            Ok(child) => {
-                let direct_pid = child.id();
+            Ok(direct_pid) => {
                 crate::modules::logger::log_info(&format!(
                     "[Trae Start] platform={} 直启 Electron 已发送 pid={} path={}",
                     platform.provider_key(),
@@ -456,16 +508,16 @@ pub fn close_trae_platform_instances(
         user_data_dirs,
         timeout_secs,
         close_pids,
-        || collect_trae_process_entries_for_platform(platform),
+        || Ok(collect_trae_process_entries_for_platform(platform)),
         |entries, target_dirs| {
             select_main_pids_by_target_dirs(entries, target_dirs, default_dir.as_deref())
         },
         |target_dirs| {
-            filter_entries_by_target_dirs(
+            Ok(filter_entries_by_target_dirs(
                 collect_trae_process_entries_for_platform(platform),
                 target_dirs,
                 default_dir.as_deref(),
-            )
+            ))
         },
         None,
         None,
@@ -510,6 +562,12 @@ pub fn close_minimax_code_instances(
     let entries = collect_minimax_code_process_entries();
     let target_pids = minimax_code_pids_for_user_data_dirs(&entries, &normalized);
     if target_pids.is_empty() {
+        if entries.is_empty() && !minimax_code_client_confirmed_stopped() {
+            crate::modules::logger::log_warn(
+                "[MiniMax Code Close] 精确路径未匹配到进程，但系统仍检测到 MiniMax Code 运行或进程探测不可信，拒绝静默跳过关闭",
+            );
+            return Err("检测到 MiniMax Code 仍在运行，但未能匹配其进程路径。请先完全退出 MiniMax Code（含托盘图标）或在设置中核对启动路径后再切号".to_string());
+        }
         crate::modules::logger::log_info(
             "[MiniMax Code Close] 未匹配到目标实例的 Electron userData 目录，无需关闭",
         );
@@ -557,6 +615,28 @@ fn minimax_code_pids_for_user_data_dirs(
     pids
 }
 
+fn filter_workbuddy_close_entries(
+    entries: Vec<(u32, Option<String>)>,
+) -> Vec<(u32, Option<String>)> {
+    // WorkBuddy 5.12+ 的托管实例显式携带 `--user-data-dir`。当存在任一带明确目录的进程时，
+    // 剔除 dir=None 的子进程/残留条目以避免默认目录兜底误杀其它多开窗口；若全部进程均无
+    // 明确目录（如单实例用户手工快捷方式启动的默认实例），则保留它们以便切号时正常关闭。
+    let has_explicit_dir = entries.iter().any(|(_, dir)| {
+        dir.as_ref()
+            .is_some_and(|value| !normalize_path_for_compare(value).is_empty())
+    });
+    if !has_explicit_dir {
+        return entries;
+    }
+    entries
+        .into_iter()
+        .filter(|(_, dir)| {
+            dir.as_ref()
+                .is_some_and(|value| !normalize_path_for_compare(value).is_empty())
+        })
+        .collect()
+}
+
 pub fn close_workbuddy_instances(
     user_data_dirs: &[String],
     timeout_secs: u64,
@@ -578,6 +658,9 @@ pub fn close_workbuddy_instances(
                 .or_else(|| Some(trimmed.to_string()))
         })
         .collect();
+    let collect_workbuddy_with_dir = || {
+        filter_workbuddy_close_entries(collect_workbuddy_process_entries())
+    };
     close_user_data_dir_scoped_instances(
         "WorkBuddy Close",
         "WorkBuddy",
@@ -585,7 +668,7 @@ pub fn close_workbuddy_instances(
         &normalized,
         timeout_secs,
         default_dir,
-        collect_workbuddy_process_entries,
+        collect_workbuddy_with_dir,
     )
 }
 
@@ -696,6 +779,96 @@ pub fn close_pid(pid: u32, timeout_secs: u64) -> Result<(), String> {
             true,
             true,
         ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn request_desktop_graceful_close(pid: u32, log_prefix: &str) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    let Ok(native_pid) = i32::try_from(pid) else {
+        crate::modules::logger::log_warn(&format!(
+            "[{log_prefix}] graceful native terminate invalid pid={}",
+            pid
+        ));
+        return false;
+    };
+    if !is_pid_running(pid) {
+        return true;
+    }
+
+    objc2::rc::autoreleasepool(|_| {
+        let Some(application) =
+            objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(
+                native_pid,
+            )
+        else {
+            crate::modules::logger::log_warn(&format!(
+                "[{log_prefix}] graceful native terminate application unavailable pid={}",
+                pid
+            ));
+            return false;
+        };
+        // Send a normal quit request to this PID only. The caller still waits for
+        // actual process exit and falls back to its precise process cleanup.
+        let requested = application.terminate();
+        if requested {
+            crate::modules::logger::log_info(&format!(
+                "[{log_prefix}] graceful native terminate requested pid={}",
+                pid
+            ));
+        } else {
+            crate::modules::logger::log_warn(&format!(
+                "[{log_prefix}] graceful native terminate rejected pid={}",
+                pid
+            ));
+        }
+        requested
+    })
+}
+
+/// Request a normal Windows app shutdown before falling back to force close.
+#[cfg(target_os = "windows")]
+fn request_desktop_graceful_close(pid: u32, log_prefix: &str) -> bool {
+    if pid == 0 || !is_pid_running(pid) {
+        return true;
+    }
+
+    use crate::modules::windows_operation::{taskkill_accepted_or_targets_exited, taskkill_args};
+
+    crate::modules::logger::log_info(&format!(
+        "[{log_prefix}] graceful taskkill start pid={}",
+        pid
+    ));
+    let output = crate::modules::process_timeout::output_with_timeout(
+        Command::new("taskkill").args(taskkill_args(&[pid], false, false)),
+        Duration::from_secs(10),
+    );
+    match output {
+        Ok(value) => {
+            if taskkill_accepted_or_targets_exited(value.status.success(), || is_pid_running(pid)) {
+                crate::modules::logger::log_info(&format!(
+                    "[{log_prefix}] graceful taskkill success pid={} status={}",
+                    pid, value.status
+                ));
+                true
+            } else {
+                crate::modules::logger::log_warn(&format!(
+                    "[{log_prefix}] graceful taskkill failed pid={} status={}",
+                    pid, value.status
+                ));
+                false
+            }
+        }
+        Err(_) if !is_pid_running(pid) => true,
+        Err(err) => {
+            crate::modules::logger::log_warn(&format!(
+                "[{log_prefix}] graceful taskkill error pid={} err={}",
+                pid, err
+            ));
+            false
+        }
     }
 }
 
@@ -1168,93 +1341,6 @@ pub fn close_processes_by_exact_exe_paths(
 }
 
 #[cfg(target_os = "windows")]
-fn try_launch_via_shortcut(shortcut_pattern: &str) -> Result<Option<u32>, String> {
-    use std::fs;
-    let Some(config_dir) = dirs::config_dir() else {
-        return Ok(None);
-    };
-
-    let taskbar_dir =
-        config_dir.join("Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar");
-    if taskbar_dir.exists() {
-        if let Ok(entries) = fs::read_dir(taskbar_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() {
-                    let name = path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
-                    let name_lower = name.to_lowercase();
-                    let matches_pattern = if shortcut_pattern == "antigravity" {
-                        name_lower.contains("antigravity")
-                            && !name_lower.contains("antigravity ide")
-                    } else {
-                        name_lower.contains(shortcut_pattern)
-                    };
-                    if matches_pattern && name_lower.ends_with(".lnk") {
-                        crate::modules::logger::log_info(&format!(
-                            "[Shortcut Launch] 找到任务栏快捷方式: {}, 尝试通过快捷方式启动",
-                            name
-                        ));
-                        let mut cmd = std::process::Command::new("cmd");
-                        cmd.arg("/C");
-                        cmd.arg("start");
-                        cmd.arg("");
-                        cmd.arg(&path);
-
-                        use std::os::windows::process::CommandExt;
-                        cmd.creation_flags(CREATE_NO_WINDOW)
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null());
-                        match cmd.spawn() {
-                            Ok(child) => {
-                                crate::modules::logger::log_info(
-                                    "[Shortcut Launch] 快捷方式启动命令已执行",
-                                );
-                                return Ok(Some(resolve_antigravity_pid_after_shortcut_launch(
-                                    child.id(),
-                                )));
-                            }
-                            Err(e) => {
-                                crate::modules::logger::log_warn(&format!(
-                                    "[Shortcut Launch] 快捷方式启动失败: {}",
-                                    e
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(None)
-}
-
-#[cfg(target_os = "windows")]
-fn resolve_antigravity_pid_after_shortcut_launch(command_pid: u32) -> u32 {
-    let probe_started = Instant::now();
-    let timeout = Duration::from_secs(6);
-    while probe_started.elapsed() < timeout {
-        if let Some(resolved_pid) = resolve_antigravity_pid(None, None) {
-            crate::modules::logger::log_info(&format!(
-                "[Shortcut Launch] 已解析 Antigravity PID: command_pid={}, resolved_pid={}",
-                command_pid, resolved_pid
-            ));
-            return resolved_pid;
-        }
-        thread::sleep(Duration::from_millis(200));
-    }
-    crate::modules::logger::log_warn(&format!(
-        "[Shortcut Launch] 启动后 6s 内未匹配到 Antigravity PID，回退 cmd pid={}",
-        command_pid
-    ));
-    command_pid
-}
-
-#[cfg(target_os = "windows")]
 pub fn normalize_actual_path_case(path: &std::path::Path) -> std::path::PathBuf {
     use std::fs;
     if let Ok(canonical) = fs::canonicalize(path) {
@@ -1282,9 +1368,20 @@ pub fn start_antigravity_with_args(
     user_data_dir: &str,
     extra_args: &[String],
 ) -> Result<u32, String> {
+    start_antigravity_with_args_proxy(user_data_dir, extra_args, &AntigravityLaunchProxy::Follow)
+}
+
+/// 启动 Antigravity IDE，应用账号代理的 Electron 参数和环境变量。
+pub(crate) fn start_antigravity_with_args_proxy(
+    user_data_dir: &str,
+    extra_args: &[String],
+    proxy: &AntigravityLaunchProxy,
+) -> Result<u32, String> {
     crate::modules::logger::log_info("正在启动 Antigravity IDE...");
 
     let launch_path = resolve_antigravity_launch_path()?;
+    let launch_args = antigravity_desktop_launch_args(extra_args, proxy);
+    let extra_args = launch_args.as_slice();
 
     #[cfg(target_os = "macos")]
     {
@@ -1302,7 +1399,8 @@ pub fn start_antigravity_with_args(
                 args.push(arg.to_string());
             }
         }
-        let pid = spawn_open_app_with_options(&app_root, &args, true)
+        let spawn_result = spawn_open_app_with_antigravity_proxy(&app_root, &args, true, proxy);
+        let pid = spawn_result
             .map_err(|e| format!("启动 Antigravity IDE 失败: {}", e))?;
         crate::modules::logger::log_info("Antigravity IDE 启动命令已发送（open -n -a）");
         if !user_data_dir_trimmed.is_empty() {
@@ -1328,25 +1426,17 @@ pub fn start_antigravity_with_args(
     {
         use std::os::windows::process::CommandExt;
 
-        if user_data_dir.trim().is_empty() && extra_args.is_empty() {
-            if let Ok(Some(pid)) = try_launch_via_shortcut("antigravity ide") {
-                return Ok(pid);
-            }
-        }
-
         let launch_path = normalize_actual_path_case(&launch_path);
         let mut cmd = Command::new(&launch_path);
         if let Some(parent) = launch_path.parent() {
             cmd.current_dir(parent);
         }
-        apply_managed_proxy_env_to_command(&mut cmd);
+        apply_antigravity_proxy_env_to_command(&mut cmd, proxy);
         if should_detach_child() {
-            cmd.creation_flags(0x08000000 | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS); // CREATE_NO_WINDOW | detached
+            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-        } else {
-            cmd.creation_flags(0x08000000);
         }
         if !user_data_dir.trim().is_empty() {
             cmd.arg("--user-data-dir");
@@ -1370,7 +1460,7 @@ pub fn start_antigravity_with_args(
     #[cfg(target_os = "linux")]
     {
         let mut cmd = Command::new(&launch_path);
-        apply_managed_proxy_env_to_command(&mut cmd);
+        apply_antigravity_proxy_env_to_command(&mut cmd, proxy);
         if should_detach_child() {
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1386,31 +1476,116 @@ pub fn start_antigravity_with_args(
                 cmd.arg(arg);
             }
         }
-        let child = spawn_detached_unix(&mut cmd)
+        let pid = spawn_detached_unix(&mut cmd)
             .map_err(|e| format!("启动 Antigravity IDE 失败: {}", e))?;
         crate::modules::logger::log_info(&format!(
             "Antigravity IDE 已启动: {}",
             launch_path.to_string_lossy()
         ));
-        return Ok(child.id());
+        return Ok(pid);
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     Err("不支持的操作系统".to_string())
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn start_managed_antigravity_on_macos(
+    user_data_dir: &str,
+    extra_args: &[String],
+) -> Result<u32, String> {
+    start_managed_antigravity_on_macos_for_account(user_data_dir, extra_args, &AntigravityLaunchProxy::Follow)
+}
+
+/// 启动受管 Antigravity 实例，应用账号代理的 Electron 参数和环境变量。
+#[cfg(target_os = "macos")]
+pub(crate) fn start_managed_antigravity_on_macos_for_account(
+    user_data_dir: &str,
+    extra_args: &[String],
+    proxy: &AntigravityLaunchProxy,
+) -> Result<u32, String> {
+    crate::modules::antigravity_composer_status::launch(user_data_dir, extra_args, |args| {
+        start_managed_antigravity_process(user_data_dir, args, proxy)
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn start_managed_antigravity_process(
+    user_data_dir: &str,
+    extra_args: &[String],
+    proxy: &AntigravityLaunchProxy,
+) -> Result<u32, String> {
+    let executable = resolve_antigravity_legacy_launch_path()?;
+    let launch_args = antigravity_desktop_launch_args(extra_args, proxy);
+    let extra_args = launch_args.as_slice();
+    let mut cmd = Command::new(executable);
+    sanitize_macos_gui_launch_env(&mut cmd);
+    apply_antigravity_proxy_env_to_command(&mut cmd, proxy);
+    cmd.env_remove("JETSKI_OAUTH_TOKEN");
+    let positional_start = extra_args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(extra_args.len());
+    cmd.args(&extra_args[..positional_start]);
+    cmd.arg(format!("--user-data-dir={}", user_data_dir.trim()));
+    cmd.args(&extra_args[positional_start..]);
+    spawn_detached_unix(&mut cmd)
+}
+
 pub fn start_antigravity_legacy_with_args(
     user_data_dir: &str,
     extra_args: &[String],
 ) -> Result<u32, String> {
+    start_antigravity_legacy_with_args_proxy(user_data_dir, extra_args, &AntigravityLaunchProxy::Follow)
+}
+
+/// 启动 Antigravity 桌面端，应用账号代理的 Electron 参数和环境变量。
+pub(crate) fn start_antigravity_legacy_with_args_proxy(
+    user_data_dir: &str,
+    extra_args: &[String],
+    proxy: &AntigravityLaunchProxy,
+) -> Result<u32, String> {
+    crate::modules::antigravity_composer_status::launch(user_data_dir, extra_args, |args| {
+        start_antigravity_legacy_process(user_data_dir, args, proxy)
+    })
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn start_named_antigravity_legacy_windows(
+    launch_path: &std::path::Path,
+    user_data_dir: &str,
+    extra_args: &[String],
+    proxy: &AntigravityLaunchProxy,
+    isolated: Option<&crate::modules::antigravity_desktop_isolation::IsolatedDesktop>,
+    expected_email: Option<&str>,
+) -> Result<u32, String> {
+    let launch_args = antigravity_desktop_launch_args(extra_args, proxy);
+    crate::modules::antigravity_composer_status::launch_with_readiness(user_data_dir, &launch_args, expected_email, |args| {
+        spawn_antigravity_legacy_windows(
+            launch_path,
+            user_data_dir,
+            args,
+            proxy,
+            isolated,
+        )
+    })
+}
+
+fn start_antigravity_legacy_process(
+    user_data_dir: &str,
+    extra_args: &[String],
+    proxy: &AntigravityLaunchProxy,
+) -> Result<u32, String> {
     crate::modules::logger::log_info("正在启动 Antigravity...");
 
     let launch_path = resolve_antigravity_legacy_launch_path()?;
+    let launch_args = antigravity_desktop_launch_args(extra_args, proxy);
+    let extra_args = launch_args.as_slice();
 
     #[cfg(target_os = "macos")]
     {
         let app_root = normalize_macos_app_root(&launch_path)
-            .ok_or_else(|| app_path_missing_error("antigravity"))?;
+            .ok_or_else(|| app_path_missing_error("antigravity_legacy"))?;
         let user_data_dir_trimmed = user_data_dir.trim();
         let mut args: Vec<String> = Vec::new();
         if !user_data_dir_trimmed.is_empty() {
@@ -1422,7 +1597,8 @@ pub fn start_antigravity_legacy_with_args(
                 args.push(arg.to_string());
             }
         }
-        let pid = spawn_open_app_with_options(&app_root, &args, true)
+        let spawn_result = spawn_open_app_with_antigravity_proxy(&app_root, &args, true, proxy);
+        let pid = spawn_result
             .map_err(|e| format!("启动 Antigravity 失败: {}", e))?;
         crate::modules::logger::log_info("Antigravity 启动命令已发送（open -n -a）");
         if !user_data_dir_trimmed.is_empty() {
@@ -1446,51 +1622,19 @@ pub fn start_antigravity_legacy_with_args(
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-
-        if user_data_dir.trim().is_empty() && extra_args.is_empty() {
-            if let Ok(Some(pid)) = try_launch_via_shortcut("antigravity") {
-                return Ok(pid);
-            }
-        }
-
-        let launch_path = normalize_actual_path_case(&launch_path);
-        let mut cmd = Command::new(&launch_path);
-        if let Some(parent) = launch_path.parent() {
-            cmd.current_dir(parent);
-        }
-        apply_managed_proxy_env_to_command(&mut cmd);
-        if should_detach_child() {
-            cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-        } else {
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        if !user_data_dir.trim().is_empty() {
-            cmd.arg("--user-data-dir");
-            cmd.arg(user_data_dir.trim());
-        }
-        cmd.arg("--reuse-window");
-        for arg in extra_args {
-            if !arg.trim().is_empty() {
-                cmd.arg(arg);
-            }
-        }
-        let child = spawn_command_with_trace(&mut cmd)
-            .map_err(|e| format!("启动 Antigravity 失败: {}", e))?;
-        crate::modules::logger::log_info(&format!(
-            "Antigravity 已启动: {}",
-            launch_path.to_string_lossy()
-        ));
-        return Ok(child.id());
+        return spawn_antigravity_legacy_windows(
+            &launch_path,
+            user_data_dir,
+            extra_args,
+            proxy,
+            None,
+        );
     }
 
     #[cfg(target_os = "linux")]
     {
         let mut cmd = Command::new(&launch_path);
-        apply_managed_proxy_env_to_command(&mut cmd);
+        apply_antigravity_proxy_env_to_command(&mut cmd, proxy);
         if should_detach_child() {
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1506,17 +1650,131 @@ pub fn start_antigravity_legacy_with_args(
                 cmd.arg(arg);
             }
         }
-        let child =
+        let pid =
             spawn_detached_unix(&mut cmd).map_err(|e| format!("启动 Antigravity 失败: {}", e))?;
         crate::modules::logger::log_info(&format!(
             "Antigravity 已启动: {}",
             launch_path.to_string_lossy()
         ));
-        return Ok(child.id());
+        return Ok(pid);
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     Err("不支持的操作系统".to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_antigravity_legacy_windows(
+    launch_path: &std::path::Path,
+    user_data_dir: &str,
+    extra_args: &[String],
+    proxy: &AntigravityLaunchProxy,
+    isolated: Option<&crate::modules::antigravity_desktop_isolation::IsolatedDesktop>,
+) -> Result<u32, String> {
+    use std::os::windows::process::CommandExt;
+
+    let launch_path = normalize_actual_path_case(launch_path);
+    let mut cmd = Command::new(&launch_path);
+    if let Some(parent) = launch_path.parent() {
+        cmd.current_dir(parent);
+    }
+    apply_antigravity_proxy_env_to_command(&mut cmd, proxy);
+    if let Some(isolated) = isolated {
+        isolated.configure(&mut cmd);
+        // Chromium can stall loading the local Hub from a persistent secondary profile.
+        cmd.arg("--disable-http-cache");
+    }
+    if should_detach_child() {
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+    } else {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    if user_data_dir.trim().is_empty() {
+        cmd.arg("--reuse-window").args(extra_args);
+    } else {
+        // Sidecars must resolve DevToolsActivePort from this instance's profile.
+        cmd.env("ANTIGRAVITY_USER_DATA_DIR", user_data_dir.trim());
+        let positional_start = extra_args
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(extra_args.len());
+        cmd.args(&extra_args[..positional_start])
+            .arg(format!("--user-data-dir={}", user_data_dir.trim()))
+            .args(&extra_args[positional_start..]);
+    }
+    let mut child = spawn_command_with_trace(&mut cmd)
+        .map_err(|e| format!("启动 Antigravity 失败: {}", e))?;
+    let pid = child.id();
+    if crate::modules::antigravity_window_identity::should_assign_default_desktop_app_user_model_id(
+        user_data_dir,
+        isolated.is_some(),
+    ) && !antigravity_restart::has_profile_override(extra_args)
+        && !std::env::var_os("ANTIGRAVITY_USER_DATA_DIR").is_some_and(|dir| !dir.is_empty())
+    {
+        crate::modules::antigravity_window_identity::schedule_default_desktop_window_aumid(pid);
+    }
+    if user_data_dir.trim().is_empty() {
+        return Ok(pid);
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("检查 Antigravity 启动状态失败: {e}"))?
+        {
+            // A launcher can hand off to an existing window for this profile.
+            if status.success() {
+                let profile = (!user_data_dir.trim().is_empty()).then_some(user_data_dir.trim());
+                if let Some(existing_pid) = resolve_antigravity_legacy_pid(None, profile)
+                    .filter(|pid| antigravity_legacy_has_visible_window(*pid))
+                {
+                    return Ok(existing_pid);
+                }
+            }
+            return Err(format!("Antigravity 未打开窗口就退出了 ({status})"));
+        }
+        if antigravity_legacy_has_visible_window(pid) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("Antigravity 已创建进程，但 15 秒内未打开窗口 (PID {pid})"));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    crate::modules::logger::log_info(&format!(
+        "Antigravity 窗口已打开: pid={pid}, path={}",
+        launch_path.to_string_lossy()
+    ));
+    Ok(pid)
+}
+
+#[cfg(target_os = "windows")]
+fn antigravity_legacy_has_visible_window(pid: u32) -> bool {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+    };
+
+    struct WindowSearch {
+        pid: u32,
+        found: bool,
+    }
+
+    unsafe extern "system" fn visit(window: HWND, search: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(search.0 as *mut WindowSearch) };
+        let mut owner_pid = 0;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut owner_pid)) };
+        search.found = owner_pid == search.pid && unsafe { IsWindowVisible(window).as_bool() };
+        BOOL::from(!search.found)
+    }
+
+    let mut search = WindowSearch { pid, found: false };
+    // The callback intentionally stops enumeration as soon as it finds the window.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&mut search as *mut WindowSearch as isize)) };
+    search.found
 }
 
 #[cfg(target_os = "macos")]
@@ -1573,6 +1831,11 @@ pub fn collect_codex_process_entries() -> Vec<(u32, Option<String>)> {
     pids.sort();
     pids.dedup();
 
+    // 受管实例的 `--user-data-dir` 一定在 `ps` 里，`CODEX_HOME` 未必。
+    // 已知实例目录用于按哈希反查，但只在真的需要时才读实例存储：
+    // 这个函数在启动确认的 200ms 轮询里会被反复调用。
+    let mut known_codex_homes: Option<Vec<String>> = None;
+
     for pid in pids {
         let output = Command::new("ps")
             .args(["-Eww", "-p", &pid.to_string(), "-o", "command="])
@@ -1588,51 +1851,20 @@ pub fn collect_codex_process_entries() -> Vec<(u32, Option<String>)> {
         if cmdline.is_empty() {
             continue;
         }
-        let lower = cmdline.to_lowercase();
-        if !is_codex_macos_main_process_command_line(&lower) {
+        let Some(hint) = codex_macos_profile_hint(&cmdline) else {
             continue;
-        }
-        let tokens = split_command_tokens(&cmdline);
-        let mut args: Vec<String> = Vec::new();
-        let mut env_tokens: Vec<String> = Vec::new();
-        let mut saw_env = false;
-        for (idx, token) in tokens.into_iter().enumerate() {
-            if idx == 0 {
-                args.push(token);
-                continue;
-            }
-            if !saw_env && is_env_token(&token) {
-                saw_env = true;
-                env_tokens.push(token);
-                continue;
-            }
-            if saw_env {
-                env_tokens.push(token);
-            } else {
-                args.push(token);
-            }
-        }
-        let args_lower = args.join(" ").to_lowercase();
-        let is_helper = args_lower.contains("--type=")
-            || args_lower.contains("helper")
-            || args_lower.contains("renderer")
-            || args_lower.contains("gpu")
-            || args_lower.contains("crashpad")
-            || args_lower.contains("utility")
-            || args_lower.contains("audio")
-            || args_lower.contains("sandbox");
-        if is_helper {
+        };
+        // 环境变量缺失时，用 `--user-data-dir` 的哈希反查实例目录。
+        let codex_home = hint.codex_home.or_else(|| {
+            let hash = hint.app_data_hash.as_deref()?;
+            let known = known_codex_homes
+                .get_or_insert_with(known_managed_codex_homes_for_match);
+            resolve_codex_home_from_app_data_hash(hash, known)
+        });
+        // Unknown managed directories include temporary OAuth instances. They
+        // must never be returned as an unmanaged default desktop.
+        if codex_home.is_none() && hint.app_data_hash.is_some() {
             continue;
-        }
-        let mut codex_home = extract_env_value_from_tokens(&env_tokens, "CODEX_HOME");
-        if codex_home.is_none() {
-            codex_home = env_tokens
-                .iter()
-                .find_map(|token| token.strip_prefix("CODEX_HOME="))
-                .map(|value| value.to_string());
-        }
-        if codex_home.is_none() {
-            codex_home = extract_env_value(&cmdline, "CODEX_HOME");
         }
         if let Some(ref home) = codex_home {
             crate::modules::logger::log_info(&format!(
@@ -1646,6 +1878,94 @@ pub fn collect_codex_process_entries() -> Vec<(u32, Option<String>)> {
         .into_iter()
         .filter(|(pid, _)| is_pid_running(*pid))
         .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn codex_macos_process_home(cmdline: &str) -> Option<Option<String>> {
+    codex_macos_profile_hint(cmdline).map(|hint| hint.codex_home)
+}
+
+/// 找出以指定 `--user-data-dir` 启动的 Codex 主进程。
+///
+/// 用于启动确认超时后的自清理：此时无法靠 `CODEX_HOME` 匹配到进程，
+/// 但本次启动用的 user-data-dir 是确定的。
+#[cfg(target_os = "macos")]
+fn codex_pids_for_app_data_dir(user_data_dir: &str) -> Vec<u32> {
+    let target = user_data_dir.trim();
+    if target.is_empty() {
+        return Vec::new();
+    }
+    let target_hash = codex_app_data_hash_from_user_data_dir(target);
+    let output = Command::new("ps")
+        .args(["-Eww", "-o", "pid=,command="])
+        .output();
+    let output = match output {
+        Ok(value) => value,
+        Err(_) => return Vec::new(),
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let mut pids = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(2, |ch: char| ch.is_whitespace());
+        let pid = match parts.next().and_then(|value| value.trim().parse::<u32>().ok()) {
+            Some(pid) => pid,
+            None => continue,
+        };
+        let cmdline = parts.next().unwrap_or("").trim();
+        if cmdline.is_empty() {
+            continue;
+        }
+        let Some(hint) = codex_macos_profile_hint(cmdline) else {
+            continue;
+        };
+        let Some(hash) = hint.app_data_hash else {
+            continue;
+        };
+        if Some(&hash) == target_hash.as_ref() {
+            pids.push(pid);
+        }
+    }
+    pids.sort();
+    pids.dedup();
+    pids
+}
+
+/// 用 `--user-data-dir` 里的哈希把 `CODEX_HOME` 还原出来。
+///
+/// `open --env` 注入的 `CODEX_HOME` 在 `ps -Eww` 里往往看不到，但
+/// `--user-data-dir=.../instances/codex-app-data/<md5(实例目录)>` 一定可见。
+/// 已知的受管实例目录都能按同一规则算出哈希，命中即可确认归属。
+#[cfg(any(target_os = "macos", test))]
+fn resolve_codex_home_from_app_data_hash(
+    app_data_hash: &str,
+    known_codex_homes: &[String],
+) -> Option<String> {
+    let wanted = app_data_hash.trim().to_ascii_lowercase();
+    if wanted.is_empty() {
+        return None;
+    }
+    known_codex_homes.iter().find_map(|home| {
+        let candidate = codex_app_data_hash_for_home(home)?;
+        (candidate == wanted).then(|| home.clone())
+    })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn codex_app_server_diagnostic_keeps_native_default_main_process() {
+    let native = "/Fixture/ChatGPT.app/Contents/MacOS/ChatGPT";
+    assert_eq!(codex_macos_process_home(native), Some(None));
+    assert_eq!(
+        codex_macos_process_home(&format!("{native} CODEX_HOME=/tmp/managed")),
+        Some(Some("/tmp/managed".into()))
+    );
+    assert_eq!(codex_macos_process_home(&format!("{native} --type=renderer")), None);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1681,7 +2001,7 @@ fn collect_codex_process_tree_entries() -> Result<Vec<CodexProcessTreeEntry>, St
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn collect_codex_direct_app_server_pids_for_roots(root_pids: &[u32]) -> Result<Vec<u32>, String> {
+fn codex_direct_app_server_executable() -> Result<String, String> {
     #[cfg(target_os = "macos")]
     let Some(app_root) = resolve_codex_launch_path()
         .ok()
@@ -1708,49 +2028,116 @@ fn collect_codex_direct_app_server_pids_for_roots(root_pids: &[u32]) -> Result<V
     }) else {
         return Err("CODEX_PROCESS_SCAN_FAILED".into());
     };
+    Ok(expected_resource_executable)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn collect_codex_direct_app_server_pids_for_roots(root_pids: &[u32]) -> Result<Vec<u32>, String> {
+    let executable = codex_direct_app_server_executable()?;
     Ok(select_codex_direct_app_server_descendants(
         &collect_codex_process_tree_entries()?,
         root_pids,
-        &expected_resource_executable,
+        &executable,
     ))
 }
 
-/// 查找指定 Codex profile 对应的官方 direct `app-server` 子进程。
-///
-/// 官方桌面端负责启动 app-server，Cockpit 无法接管它的 stdio；这里提供只读的
-/// 进程归属查询，供认证诊断记录 PID、网络连接和实例关系。
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub fn collect_codex_app_server_pids_for_profile(profile_dir: &Path) -> Vec<u32> {
-    let profile_key = normalize_path_for_compare(&profile_dir.to_string_lossy());
-    let default_profile_key = dirs::home_dir()
-        .map(|home| home.join(".codex"))
-        .map(|path| normalize_path_for_compare(&path.to_string_lossy()));
-    let root_pids = collect_codex_process_entries()
-        .into_iter()
-        .filter_map(|(pid, codex_home)| {
-            let matches_profile = codex_home
-                .as_deref()
-                .map(normalize_path_for_compare)
-                .is_some_and(|home| home == profile_key)
-                || (codex_home.is_none()
-                    && default_profile_key.as_deref() == Some(profile_key.as_str()));
-            matches_profile.then_some(pid)
+#[cfg(target_os = "macos")]
+fn codex_macos_diagnostic_roots(
+    processes: &[CodexProcessTreeEntry],
+) -> Result<Vec<(u32, Option<String>)>, String> {
+    let Some(expected) = resolve_expected_codex_launch_path_for_match() else {
+        return Ok(Vec::new());
+    };
+    let expected_app_root = normalize_macos_app_root(Path::new(&expected))
+        .map(|root| normalize_path_for_compare(&root))
+        .filter(|root| !root.is_empty());
+    let mut candidates: Vec<_> = processes
+        .iter()
+        .filter(|entry| {
+            is_codex_macos_main_process_command_line(&entry.command_line.to_lowercase())
         })
-        .collect::<Vec<_>>();
-    if root_pids.is_empty() {
-        return Vec::new();
+        .filter_map(|entry| {
+            let path = extract_macos_exe_from_cmdline(&entry.command_line)?;
+            let actual = normalize_path_for_compare(&path);
+            let same_installation = actual == expected
+                || expected_app_root.as_ref().is_some_and(|root| {
+                    normalize_macos_app_root(Path::new(&actual)).is_some_and(|installation| {
+                        normalize_path_for_compare(&installation) == *root
+                    })
+                });
+            same_installation.then_some(entry.pid)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(Vec::new());
     }
-    collect_codex_direct_app_server_pids_for_roots(&root_pids).unwrap_or_else(|error| {
-        crate::modules::logger::log_warn(&format!(
-            "[Codex Diagnostic] app-server scan failed: {error}"
-        ));
-        Vec::new()
-    })
+    candidates.sort_unstable();
+    candidates.dedup();
+    // Only inspect the environments of known desktop processes. A second
+    // machine-wide process listing and one ps invocation per instance are unnecessary.
+    let pids = candidates
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let output = crate::modules::process_timeout::output_with_timeout(
+        Command::new("ps").args(["-Eww", "-p", &pids, "-o", "pid=,command="]),
+        Duration::from_secs(1),
+    )
+    .map_err(|_| "CODEX_PROCESS_SCAN_FAILED")?;
+    if !output.status.success() {
+        return Err("CODEX_PROCESS_SCAN_FAILED".into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (pid, command) = line.trim().split_once(char::is_whitespace)?;
+            let pid = pid.parse::<u32>().ok()?;
+            candidates.binary_search(&pid).ok()?;
+            let home = codex_macos_process_home(command.trim_start())?;
+            Some((pid, home))
+        })
+        .collect())
+}
+
+/// Capture one process tree and attribute each official app-server to the nearest
+/// registered desktop parent. A desktop parent without CODEX_HOME identifies the
+/// default profile, following the official launcher.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn collect_codex_app_server_pids_by_profile() -> Result<HashMap<String, Vec<u32>>, String>
+{
+    let default = dirs::home_dir().map(|home| home.join(".codex"));
+    #[cfg(target_os = "macos")]
+    let processes = collect_codex_process_tree_entries()?;
+    #[cfg(target_os = "macos")]
+    let entries = codex_macos_diagnostic_roots(&processes)?;
+    #[cfg(target_os = "linux")]
+    let entries = collect_codex_process_entries();
+
+    let roots = entries
+        .into_iter()
+        .filter_map(|(pid, home)| {
+            let profile = home.as_deref().map(Path::new).or(default.as_deref())?;
+            Some((pid, codex_diagnostic_profile_key(profile)))
+        })
+        .collect::<HashMap<_, _>>();
+    if roots.is_empty() {
+        return Ok(HashMap::new());
+    }
+    #[cfg(target_os = "linux")]
+    let processes = collect_codex_process_tree_entries()?;
+    let executable = codex_direct_app_server_executable()?;
+    Ok(codex_app_server_owners(&processes, &roots, &executable))
+}
+
+pub(crate) fn codex_diagnostic_profile_key(path: &Path) -> String {
+    normalize_path_for_compare(&path.to_string_lossy())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub fn collect_codex_app_server_pids_for_profile(_profile_dir: &Path) -> Vec<u32> {
-    Vec::new()
+pub(crate) fn collect_codex_app_server_pids_by_profile() -> Result<HashMap<String, Vec<u32>>, String>
+{
+    Ok(HashMap::new())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1820,10 +2207,6 @@ fn close_captured_codex_direct_app_servers(
     ))
 }
 
-#[cfg(all(test, target_os = "macos"))]
-#[path = "process_codex_app_server_close_tests.rs"]
-mod codex_app_server_close_tests;
-
 #[cfg(target_os = "windows")]
 fn collect_codex_process_entries_from_powershell(
     expected_exe_path: &str,
@@ -1832,13 +2215,10 @@ fn collect_codex_process_entries_from_powershell(
 }
 
 #[cfg(target_os = "windows")]
-fn try_collect_codex_process_entries_from_powershell(
-    expected_exe_path: &str,
-) -> Option<Vec<(u32, Option<String>)>> {
-    let mut entries: Vec<(u32, Option<String>)> = Vec::new();
+fn codex_process_probe_script(expected_exe_path: &str) -> String {
     let expected = escape_powershell_single_quoted(expected_exe_path);
-    let script = format!(
-        r#"$processNames=@('ChatGPT.exe');
+    format!(
+        r#"$ErrorActionPreference = 'Stop';
 $expectedRaw='{expected}';
 function Normalize-ExePath([string]$path) {{
   if ([string]::IsNullOrWhiteSpace($path)) {{ return $null }}
@@ -1872,7 +2252,7 @@ function Get-ExePathFromCmdLine([string]$cmdline) {{
   return $value
 }}
 $expected = Normalize-ExePath $expectedRaw
-if ([string]::IsNullOrWhiteSpace($expected)) {{ exit 0 }}
+if ([string]::IsNullOrWhiteSpace($expected)) {{ throw 'Invalid Codex executable path' }}
 function Get-WindowsAppsFamily([string]$path) {{
   if (-not $path) {{ return $null }}
   $lower = $path.ToLowerInvariant()
@@ -1897,34 +2277,54 @@ function Test-CodexExeMatch([string]$exe, [string]$expected) {{
   if (-not $exeFile) {{ return $false }}
   return ($exeFile.ToLowerInvariant() -eq $expectedFile.ToLowerInvariant())
 }}
-Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" |
-  Where-Object {{
-    if (-not ($processNames -contains $_.Name)) {{
-      $false
-    }} else {{
-      $exe = Normalize-ExePath $_.ExecutablePath
-      if (-not $exe) {{ $exe = Normalize-ExePath (Get-ExePathFromCmdLine $_.CommandLine) }}
-      Test-CodexExeMatch $exe $expected
+$rows = foreach ($process in (Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'")) {{
+  $path = $process.ExecutablePath
+  if (-not $path) {{ $path = Get-ExePathFromCmdLine $process.CommandLine }}
+  if (-not $path -or $path -notmatch '^(?:[a-z]:[\\/]|[\\/]{{2}})') {{
+    $reason = 'Could not identify a potential Codex process'
+  }} else {{
+    $exe = Normalize-ExePath $path
+    if (-not (Test-CodexExeMatch $exe $expected)) {{ continue }}
+    if (-not [string]::IsNullOrWhiteSpace($process.CommandLine)) {{
+      "$($process.ProcessId)|$($process.ParentProcessId)|$($process.CommandLine)"
+      continue
     }}
-  }} |
-  ForEach-Object {{ "$($_.ProcessId)|$($_.ParentProcessId)|$($_.CommandLine)" }}"#
-    );
+    $reason = 'Could not read the command line of a Codex process'
+  }}
+  # CIM may capture a process as it exits, after its identity becomes unreadable.
+  # A failed query or a process still present remains an incomplete probe.
+  if (Get-CimInstance Win32_Process -Filter "ProcessId=$($process.ProcessId)") {{
+    if ($reason -eq 'Could not identify a potential Codex process' -and (Get-WindowsAppsFamily $expected)) {{
+      "unidentified|$($process.ProcessId)"
+      continue
+    }}
+    throw $reason
+  }}
+}}
+$bytes = [System.Text.Encoding]::UTF8.GetBytes(($rows -join "`n"))
+[Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length)"#
+    )
+}
 
+#[cfg(target_os = "windows")]
+fn try_collect_codex_process_entries_from_powershell(
+    expected_exe_path: &str,
+) -> Result<Vec<(u32, Option<String>)>, String> {
+    let mut entries: Vec<(u32, Option<String>)> = Vec::new();
+    let script = codex_process_probe_script(expected_exe_path);
     let output = match powershell_output_with_timeout(
         &["-NoProfile", "-Command", &script],
         WINDOWS_PROCESS_PROBE_TIMEOUT,
     ) {
         Ok(value) => value,
         Err(err) => {
-            if err.kind() == std::io::ErrorKind::TimedOut {
-                crate::modules::logger::log_warn("[Codex Probe] PowerShell 进程探测超时（5s）");
+            let reason = if err.kind() == std::io::ErrorKind::TimedOut {
+                "PowerShell 进程探测超时（5 秒）".to_string()
             } else {
-                crate::modules::logger::log_warn(&format!(
-                    "[Codex Probe] PowerShell 进程探测失败: {}",
-                    err
-                ));
-            }
-            return None;
+                format!("无法运行 PowerShell 进程探测: {err}")
+            };
+            crate::modules::logger::log_warn(&format!("[Codex Probe] {reason}"));
+            return Err(reason);
         }
     };
     if !output.status.success() {
@@ -1934,10 +2334,11 @@ Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" |
             output.status,
             stderr.trim()
         ));
-        return None;
+        return Err(format!("PowerShell 无法读取 Windows 进程列表（{}）", output.status));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = std::str::from_utf8(&output.stdout)
+        .map_err(|error| format!("Windows 进程探测输出编码错误: {error}"))?;
     let mut main_entries: Vec<(u32, Option<String>)> = Vec::new();
     let mut child_user_data_by_parent: HashMap<u32, String> = HashMap::new();
     for line in stdout.lines() {
@@ -1945,24 +2346,27 @@ Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" |
         if line.is_empty() {
             continue;
         }
+        if let Some(pid) = line.strip_prefix("unidentified|") {
+            let pid = pid.parse::<u32>().map_err(|_| "Windows 进程探测返回不完整的记录")?;
+            if windows_pid_is_other_packaged_app(pid, expected_exe_path) {
+                continue;
+            }
+            return Err("Windows 进程探测返回不完整的记录".into());
+        }
         let mut parts = line.splitn(3, '|');
-        let pid_str = parts.next().unwrap_or("").trim();
-        let parent_pid_str = parts.next().unwrap_or("").trim();
-        let cmdline = parts.next().unwrap_or("").trim();
-        let pid = match pid_str.parse::<u32>() {
-            Ok(value) => value,
-            Err(_) => continue,
+        let pid = parts.next().and_then(|part| part.trim().parse::<u32>().ok());
+        let parent_pid = parts.next().and_then(|part| part.trim().parse::<u32>().ok());
+        let cmdline = parts.next().map(str::trim);
+        let (Some(pid), Some(parent_pid), Some(cmdline)) = (pid, parent_pid, cmdline) else {
+            return Err("Windows 进程探测返回不完整的记录".into());
         };
-        let parent_pid = parent_pid_str.parse::<u32>().ok();
-        let lower = cmdline.to_lowercase();
-        if lower.trim().is_empty() {
-            continue;
+        let tokens = split_command_tokens(cmdline);
+        if tokens.is_empty() {
+            return Err("Windows 进程探测返回空命令行".into());
         }
         let dir = extract_user_data_dir_from_command_line(cmdline);
-        if !lower.is_empty()
-            && (is_helper_command_line(&lower) || lower.contains("crashpad_handler"))
-        {
-            if let (Some(parent_pid), Some(dir)) = (parent_pid, dir) {
+        if is_windows_codex_helper(expected_exe_path, tokens.iter().skip(1).map(String::as_str)) {
+            if let Some(dir) = dir {
                 child_user_data_by_parent.entry(parent_pid).or_insert(dir);
             }
             continue;
@@ -1977,11 +2381,11 @@ Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" |
 
     entries.sort_by_key(|(pid, _)| *pid);
     entries.dedup_by(|a, b| a.0 == b.0);
-    Some(entries)
+    Ok(entries)
 }
 
 /// 把 Windows 路径统一成小写反斜杠形式，便于跨写法比较（`/` 与 `\` 都接受）。
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 fn normalized_windows_exe_text(path: &str) -> String {
     path.trim().replace('/', "\\").to_ascii_lowercase()
 }
@@ -1990,7 +2394,7 @@ fn normalized_windows_exe_text(path: &str) -> String {
 ///
 /// `C:\Program Files\WindowsApps\OpenAI.Codex_26.908.4834.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe`
 /// 会得到 `openai.codex`；非商店路径返回 `None`。
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 fn windowsapps_package_family(path: &str) -> Option<String> {
     let lower = normalized_windows_exe_text(path);
     let after = lower.split(r"\windowsapps\").nth(1)?;
@@ -2002,6 +2406,36 @@ fn windowsapps_package_family(path: &str) -> Option<String> {
     Some(family.to_string())
 }
 
+#[cfg(target_os = "windows")]
+fn is_other_windows_package(expected_exe: &str, observed_family: &str) -> bool {
+    let Some(expected) = windowsapps_package_family(expected_exe) else {
+        return false;
+    };
+    observed_family
+        .rsplit_once('_')
+        .is_some_and(|(name, publisher)| {
+            !name.is_empty() && !publisher.is_empty() && !name.eq_ignore_ascii_case(&expected)
+        })
+}
+
+#[cfg(target_os = "windows")]
+fn windows_pid_is_other_packaged_app(pid: u32, expected_exe: &str) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    if windowsapps_package_family(expected_exe).is_none() {
+        return false;
+    }
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let family = read_windows_process_package_family(handle, pid);
+        let _ = CloseHandle(handle);
+        family.is_ok_and(|family| is_other_windows_package(expected_exe, &family))
+    }
+}
+
 /// 判断进程实际可执行路径是否匹配期望的 Codex 启动路径。
 ///
 /// 商店版 Codex 更新后会换新的包目录，客户端也可能自行从新目录重启，此时「配置路径」
@@ -2010,7 +2444,7 @@ fn windowsapps_package_family(path: &str) -> Option<String> {
 /// spawn 出来的壳进程），官方登录流程更会因此直接判定登录失败。
 ///
 /// 因此商店包路径额外放宽为：**同一个包族 + 同一个可执行文件名**。非商店路径仍要求完全一致。
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 fn is_matching_codex_windows_exe(actual: &str, expected: &str) -> bool {
     if actual.is_empty() || expected.is_empty() {
         return false;
@@ -2083,27 +2517,20 @@ fn collect_codex_process_snapshot_from_sysinfo(
         let (resolved_exe, _) = resolve_windows_process_exe_for_match(process);
         let resolved_exe = resolved_exe.unwrap_or_default();
         if resolved_exe.is_empty() {
-            complete = false;
+            complete &= windows_pid_is_other_packaged_app(pid_u32, &expected);
             continue;
         }
         if !is_matching_codex_windows_exe(&resolved_exe, &expected) {
             continue;
         }
 
-        let args_line = process
-            .cmd()
-            .iter()
-            .map(|arg| arg.to_string_lossy().to_lowercase())
-            .collect::<Vec<String>>()
-            .join(" ");
-        if args_line.trim().is_empty() {
+        let args = process.cmd();
+        if args.is_empty() {
             complete = false;
             continue;
         }
-        let dir = extract_user_data_dir(process.cmd());
-        if !args_line.is_empty()
-            && (is_helper_command_line(&args_line) || args_line.contains("crashpad_handler"))
-        {
+        let dir = extract_user_data_dir(args);
+        if is_windows_codex_helper(&resolved_exe, args.iter().skip(1).filter_map(|arg| arg.to_str())) {
             if let (Some(parent_pid), Some(dir)) = (process.parent(), dir) {
                 child_user_data_by_parent
                     .entry(parent_pid.as_u32())
@@ -2159,19 +2586,9 @@ fn collect_codex_main_process_entries_from_sysinfo_fast(
             continue;
         }
 
-        let args_line = process
-            .cmd()
-            .iter()
-            .map(|arg| arg.to_string_lossy().to_ascii_lowercase())
-            .collect::<Vec<String>>()
-            .join(" ");
-        if args_line.trim().is_empty() {
-            continue;
-        }
-        if !args_line.is_empty()
-            && (is_helper_command_line(&args_line)
-                || args_line.contains("crashpad_handler")
-                || is_codex_windows_resource_process_command_line(&args_line))
+        let args = process.cmd();
+        if args.is_empty()
+            || is_windows_codex_helper(&resolved_exe, args.iter().skip(1).filter_map(|arg| arg.to_str()))
         {
             continue;
         }
@@ -2195,7 +2612,7 @@ fn codex_process_started_at_or_after(pid: u32, min_epoch_secs: u64) -> Option<bo
     Some(process.start_time() >= min_epoch_secs)
 }
 
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 fn merge_codex_process_entries(
     primary: Vec<(u32, Option<String>)>,
     fallback: Vec<(u32, Option<String>)>,
@@ -2218,7 +2635,7 @@ fn merge_codex_process_entries(
     entries
 }
 
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 fn complete_native_codex_entries_or_probe(
     native_entries: Vec<(u32, Option<String>)>,
     complete: bool,
@@ -2239,16 +2656,16 @@ fn collect_codex_process_entries_complete() -> Vec<(u32, Option<String>)> {
     })
 }
 
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 fn fresh_codex_entries_or_probe(
     native_entries: Vec<(u32, Option<String>)>,
     complete: bool,
-    probe: impl FnOnce() -> Option<Vec<(u32, Option<String>)>>,
+    probe: impl FnOnce() -> Result<Vec<(u32, Option<String>)>, String>,
 ) -> Result<Vec<(u32, Option<String>)>, String> {
     if complete {
         return Ok(native_entries);
     }
-    let entries = probe().ok_or_else(|| "CODEX_PROCESS_PROBE_FAILED".to_string())?;
+    let entries = probe().map_err(|reason| format!("CODEX_PROCESS_PROBE_FAILED: {reason}"))?;
     Ok(merge_codex_process_entries(entries, native_entries))
 }
 
@@ -2287,7 +2704,7 @@ pub fn collect_codex_process_entries() -> Vec<(u32, Option<String>)> {
         std::sync::LazyLock::new(codex_probe_cache::StatusProbeCache::default);
     complete_native_codex_entries_or_probe(native_entries, complete, || {
         STATUS_CACHE.get_or_probe(&expected, || {
-            try_collect_codex_process_entries_from_powershell(&expected)
+            try_collect_codex_process_entries_from_powershell(&expected).ok()
         })
     })
 }
@@ -2417,10 +2834,13 @@ pub fn start_codex_with_args_and_env_and_egress(
         // CODEX_HOME 与独立 Electron user-data-dir 都可以随启动请求传入。
         if !codex_home_trimmed.is_empty() {
             if resolve_codex_launch_path().is_ok() {
+                // The Codex executor validates the spelling of writable roots
+                // derived from CODEX_HOME before using Seatbelt.
+                let launch_home = std::fs::canonicalize(codex_home_trimmed)
+                    .map_err(|error| format!("无法解析 Codex 实例目录: {error}"))?;
+                let codex_home_trimmed = launch_home.to_string_lossy();
                 let app_user_data_dir =
-                    crate::modules::codex_instance::get_macos_app_user_data_dir(Path::new(
-                        codex_home_trimmed,
-                    ))?;
+                    crate::modules::codex_instance::get_macos_app_user_data_dir(&launch_home)?;
                 std::fs::create_dir_all(&app_user_data_dir).map_err(|e| {
                     format!(
                         "创建 Codex macOS 实例运行目录失败 ({}): {}",
@@ -2455,7 +2875,7 @@ pub fn start_codex_with_args_and_env_and_egress(
                 crate::modules::logger::log_info(&format!(
                     "[Codex Start] macOS managed instance using open -n -a with --env and --user-data-dir; launcher_pid={} codex_home={} electron_user_data={} app_root={}",
                     open_pid,
-                    summarize_text_for_process_log(codex_home_trimmed, 96),
+                    summarize_text_for_process_log(&codex_home_trimmed, 96),
                     app_user_data_dir_string,
                     app_root
                 ));
@@ -2463,11 +2883,26 @@ pub fn start_codex_with_args_and_env_and_egress(
                 let probe_started = Instant::now();
                 let timeout = Duration::from_secs(6);
                 while probe_started.elapsed() < timeout {
-                    if let Some(resolved_pid) = resolve_codex_pid(None, Some(codex_home_trimmed)) {
+                    if let Some(resolved_pid) = resolve_codex_pid(None, Some(&codex_home_trimmed)) {
                         return Ok(resolved_pid);
+                    }
+                    // `CODEX_HOME` 经 `open --env` 注入后在 `ps -Eww` 里通常看不到，
+                    // 临时登录（`codex-temp-login/<uuid>`）也不在实例存储里，
+                    // 哈希反查匹配不到。这里直接用本次启动的 user-data-dir 定向查找。
+                    if let Some(pid) = codex_pids_for_app_data_dir(&app_user_data_dir_string)
+                        .into_iter()
+                        .next()
+                    {
+                        crate::modules::logger::log_info(&format!(
+                            "[Codex Start] 按 user-data-dir 匹配到主进程 pid={}",
+                            pid
+                        ));
+                        return Ok(pid);
                     }
                     thread::sleep(Duration::from_millis(200));
                 }
+                // A matching profile alone does not establish ownership of a
+                // late process. Leave it running when launch is unconfirmed.
                 return Err(format!(
                     "Codex 实例启动超时，未找到真实主进程（open launcher pid={}）",
                     open_pid
@@ -2521,7 +2956,7 @@ pub fn start_codex_with_args_and_env_and_egress(
         })?;
         let mut effective_extra_env: Vec<(String, String)> = extra_env.to_vec();
         effective_extra_env.extend(
-            launch_proxy.env_overrides()
+            launch_proxy.windows_desktop_env()
                 .into_iter()
                 .map(|(key, value)| (key.to_string(), value)),
         );
@@ -2577,9 +3012,8 @@ pub fn start_codex_with_args_and_env_and_egress(
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
         }
-        let child = spawn_detached_unix(&mut command)
+        let spawned_pid = spawn_detached_unix(&mut command)
             .map_err(|error| format!("启动 Codex 失败: {}", error))?;
-        let spawned_pid = child.id();
         crate::modules::logger::log_info(&format!(
             "[Codex Start] Linux managed desktop instance launched: launch_path={} codex_home={} electron_user_data={} pid={}",
             launch_path.display(),
@@ -2628,7 +3062,7 @@ fn build_windows_codex_instance_command(
     for (key, value) in extra_env {
         cmd.env(key, value);
     }
-    cmd.env_remove("CODEX_CLI_PATH");
+    codex_desktop_cli::apply(&mut cmd, None);
     cmd.env("CODEX_HOME", codex_home);
     cmd.env("CODEX_ELECTRON_USER_DATA_PATH", app_user_data_dir);
     if should_detach_child() {

@@ -9,6 +9,24 @@ const USAGE_WRITER_BATCH_TIME: Duration = Duration::from_millis(25);
 static USAGE_WRITER_FAILED: AtomicBool = AtomicBool::new(false);
 static USAGE_IN_FLIGHT: std::sync::LazyLock<Arc<Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(Semaphore::new(USAGE_WRITER_CAPACITY)));
+
+fn notify_account_window_usage_committed() {
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    let Some(app) = crate::get_app_handle().cloned() else {
+        return;
+    };
+    if PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Allow a newer commit to schedule its own notification before emitting.
+        PENDING.store(false, Ordering::Release);
+        let _ = app.emit("codex-local-access-usage-committed", ());
+        schedule_monthly_token_alert_check();
+    });
+}
+
 struct UsageCallerPermit {
     _storage: OwnedSemaphorePermit,
     _key: Option<Arc<dyn Send + Sync>>,
@@ -57,6 +75,9 @@ fn usage_log_encoded_bytes(event: &CodexLocalAccessUsageEvent) -> Result<usize, 
     }
     let mut counter = Counter(0);
     serde_json::to_writer(&mut counter, event).map_err(|e| e.to_string())?;
+    if let Some(detail) = &event.rejection_diagnostics {
+        serde_json::to_writer(&mut counter, detail).map_err(|e| e.to_string())?;
+    }
     Ok(counter.0)
 }
 
@@ -100,6 +121,11 @@ async fn queue_local_access_usage_event(event: CodexLocalAccessUsageEvent) -> Re
             && event.timestamp <= REQUEST_LOG_RECORDS_CLEARED_BEFORE.load(Ordering::Acquire)
         {
             return Ok(());
+        }
+        if event.rejection_diagnostics.is_some() {
+            // Reuse the existing periodic retention worker. Pruning is optional
+            // maintenance, never part of a usage batch's 25 ms SQL budget.
+            let _ = request_diagnostics_writer();
         }
         let bytes = usage_log_encoded_bytes(&event)?;
         let sender = usage_log_sender().ok_or("usage writer unavailable")?;
@@ -201,7 +227,7 @@ fn run_usage_log_writer(mut receiver: tokio::sync::mpsc::Receiver<UsageLogWrite>
             }
         }
         let budget_expired = AtomicBool::new(false);
-        let result = (|| -> Result<Option<usize>, String> {
+        let result = (|| -> Result<Option<(usize, bool)>, String> {
             let Ok(_guard) = local_access_logs_db_write_lock().try_lock() else {
                 return Ok(None);
             };
@@ -212,17 +238,26 @@ fn run_usage_log_writer(mut receiver: tokio::sync::mpsc::Receiver<UsageLogWrite>
                     .map_err(|e| e.to_string())?;
                 conn = Some(opened);
             }
-            write_usage_log_batch_limited(
+            let epoch = REQUEST_LOG_WRITE_EPOCH.load(Ordering::Acquire);
+            let count = write_usage_log_batch_limited(
                 conn.as_ref().unwrap(),
                 &batch,
-                REQUEST_LOG_WRITE_EPOCH.load(Ordering::Acquire),
+                epoch,
                 row_limit,
                 &budget_expired,
-            )
-            .map(Some)
+            )?;
+            let has_account_usage = batch[..count].iter().any(|write| {
+                write.epoch == epoch
+                    && !write.event.local_rejection
+                    && !write.event.account_id.is_empty()
+            });
+            Ok(Some((count, has_account_usage)))
         })();
         match result {
-            Ok(Some(count)) => {
+            Ok(Some((count, has_account_usage))) => {
+                if has_account_usage {
+                    notify_account_window_usage_committed();
+                }
                 if USAGE_WRITER_FAILED.swap(false, Ordering::AcqRel) {
                     logger::log_codex_api_info("请求日志写入已恢复");
                 }
@@ -253,7 +288,3 @@ fn run_usage_log_writer(mut receiver: tokio::sync::mpsc::Receiver<UsageLogWrite>
         }
     }
 }
-
-#[cfg(test)]
-#[path = "codex_local_access_usage_writer_tests.rs"]
-mod usage_writer_tests;

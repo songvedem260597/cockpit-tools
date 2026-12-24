@@ -9,6 +9,9 @@ struct OfficialBackgroundAuthorization {
 async fn prepare_official_background_authorization(
     account_id: &str,
 ) -> Result<Option<OfficialBackgroundAuthorization>, String> {
+    if !crate::modules::chatgpt_plan::AUTHORIZATION_ENABLED {
+        return Ok(None);
+    }
     timeout(Duration::from_secs(90), async {
         let mut registrations = crate::modules::chatgpt_plan::list_accounts()
             .await?
@@ -110,7 +113,7 @@ async fn run_official_background_chat(
     instructions: &str,
     purpose: &str,
     on_delta: impl Fn(String),
-) -> Result<PelicanChatOutput, String> {
+) -> Result<(PelicanChatOutput, u16), String> {
     timeout(PELICAN_TOTAL_TIMEOUT, async {
         let (token, authorization_revision) =
             crate::modules::chatgpt_plan::inference_snapshot_for_source(
@@ -120,7 +123,7 @@ async fn run_official_background_chat(
             )
             .await?;
         let url = crate::modules::chatgpt_plan::inference_url("/responses");
-        let client = official_background_http_client(authorization, &url, &token).await?;
+        let client = Box::pin(official_background_http_client(authorization, &url, &token)).await?;
         crate::modules::chatgpt_plan::validate_source_binding(
             &authorization.registration_id,
             &authorization.account.id,
@@ -184,7 +187,7 @@ async fn run_official_background_chat(
             .map_err(|error| error.replace(&token, "[redacted]"))?;
         output.uses_official_authorization = true;
         output.quota = None;
-        Ok(output)
+        Ok((output, status.as_u16()))
     })
     .await
     .map_err(|_| "CHATGPT_PLAN_TIMEOUT".to_string())?
@@ -205,8 +208,8 @@ async fn run_bound_official_wakeup(
         .filter(|value| !value.is_empty())
         .unwrap_or("medium");
     let started_at = Instant::now();
-    let output =
-        run_official_background_chat(&authorization, model, effort, prompt, "", "wakeup", |_| {})
+    let (output, http_status) =
+        Box::pin(run_official_background_chat(&authorization, model, effort, prompt, "", "wakeup", |_| {}))
             .await?;
     if output.reply.trim().is_empty() {
         return Err("CHATGPT_PLAN_STREAM_INCOMPLETE".into());
@@ -215,5 +218,67 @@ async fn run_bound_official_wakeup(
         account: authorization.account,
         reply: output.reply,
         duration_ms: started_at.elapsed().as_millis() as u64,
+        http_status,
     })
+}
+
+// Fingerprinting has an independent wire contract. Revalidate the same pinned
+// grant on each send, including the trailing tokenizer baseline.
+async fn official_fingerprint_request(
+    authorization: &OfficialBackgroundAuthorization,
+    body: &Value,
+) -> Result<(reqwest::Response, std::time::Instant), String> {
+    let (token, authorization_revision) =
+        crate::modules::chatgpt_plan::inference_snapshot_for_source(
+            &authorization.registration_id,
+            &authorization.account.id,
+            false,
+        )
+        .await?;
+    let url = crate::modules::chatgpt_plan::inference_url("/responses");
+    let client = Box::pin(official_background_http_client(authorization, &url, &token)).await?;
+    crate::modules::chatgpt_plan::validate_source_binding(
+        &authorization.registration_id,
+        &authorization.account.id,
+    )
+    .await?;
+    let snapshot = authorization.snapshot.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::modules::chatgpt_plan::validate_source_association_snapshot_for_commit(&snapshot)
+    })
+    .await
+    .map_err(|_| "CHATGPT_PLAN_STORAGE")??;
+    if !crate::modules::chatgpt_plan::authorization_epoch_matches(
+        &authorization.registration_id,
+        Some(&authorization.account.id),
+        &authorization_revision,
+    )
+    .await
+    {
+        return Err("CHATGPT_PLAN_REGISTRATION_CHANGED".into());
+    }
+
+    let request = client
+        .post(url)
+        .bearer_auth(&token)
+        .header(ACCEPT, "text/event-stream")
+        .json(body);
+    let start = std::time::Instant::now();
+    let response = request.send().await.map_err(|_| "CHATGPT_PLAN_NETWORK")?;
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let raw = pelican_read_error_body(response).await?;
+        let value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        let error = crate::modules::chatgpt_plan::inference_error(status, &value);
+        crate::modules::chatgpt_plan::observe_inference_result(
+            &authorization.registration_id,
+            &authorization_revision,
+            &crate::modules::chatgpt_plan::token_fingerprint(&token),
+            status,
+            Some(&error),
+        )
+        .await;
+        return Err(error.replace(&token, "[REDACTED]"));
+    }
+    Ok((response, start))
 }

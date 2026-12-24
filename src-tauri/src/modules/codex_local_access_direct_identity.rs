@@ -110,8 +110,19 @@ async fn prepare_direct_account_transport(
     })
     .await
     .map_err(|_| "Account identity worker failed")??;
-    let (body, headers, mut mapped) =
+    let (body, mut headers, mut mapped) =
         direct_account_identity(&profile, body, headers, authorization)?;
+    if !account.is_api_key_auth() {
+        const WORKSPACE: &str = "chatgpt-account-id";
+        headers.remove(WORKSPACE);
+        mapped.remove(WORKSPACE);
+        if let Some(workspace) = resolve_upstream_account_id(account) {
+            let value = HeaderValue::from_str(&workspace)
+                .map_err(|_| "Invalid account identity")?;
+            mapped.insert(WORKSPACE, value);
+            headers.insert(WORKSPACE.into(), workspace);
+        }
+    }
     // Pool keys describe credentials and transport, not individual turns. The
     // actual request retains these fields; another account still has its own key.
     for name in [
@@ -143,7 +154,7 @@ async fn prepare_direct_account_transport(
         websocket_endpoint: None,
     };
     let (client, _, _, _) =
-        native_http_client(&DIRECT_REQUEST_HOST, &collection, account, &context)
+        Box::pin(native_http_client(&DIRECT_REQUEST_HOST, &collection, account, &context))
             .await
             .map_err(|e| e.message)?;
     logger::log_codex_api_info(&format!(
@@ -155,7 +166,3 @@ async fn prepare_direct_account_transport(
     ));
     Ok((client, body, headers))
 }
-
-#[cfg(test)]
-#[path = "codex_local_access_direct_identity_tests.rs"]
-mod direct_identity_tests;

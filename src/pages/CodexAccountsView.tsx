@@ -1,3 +1,6 @@
+import { hasGuideRequest } from '../components/account-guide/model';
+import { codexServiceModelScope } from "../utils/codexModelRoutingValue";
+import { openProxyManagement } from '../utils/proxyManagementNavigation';
 import { CodexDeviceRestrictions } from "../components/codex/CodexDeviceRestrictions";
 import { resolveCodexAccountDisplayName } from "../utils/codexAccountDisplayName";
 import { useEffect, useMemo, useState } from "react";
@@ -26,21 +29,21 @@ import type { useCodexAccountsPageController } from "./CodexAccountsPage";
 import { CodexOAuthBindingModal } from "./CodexOAuthBindingModal";
 import { CodexAccountsOverviewPanel } from "./CodexAccountsOverviewPanel";
 import { CodexTopLayoutPage } from "../components/codex/CodexTopLayoutPage";
-import { CodexEgressProxyPage } from "../components/codex/CodexEgressProxyPage";
 import { CodexQuotaHistoryPage } from "../components/codex/CodexQuotaHistoryPage";
-import { CODEX_API_SERVICE_PROXY_TARGET, apiServiceProxyAccount } from "../services/codexProxyTargetService";
-import { CodexAccountProxyPreview } from "../components/codex/CodexAccountProxyPreview";
-import { CODEX_OPEN_PROXY_EVENT, canUseCodexAccountProxy } from "../utils/codexAccountProxy";
 import {
   normalizeCodexTopLayout,
 } from "../utils/codexTopLayoutPreferences";
 
 
 import { useCodexTopLayoutPreference } from "../hooks/useCodexTopLayoutPreference";
+import {
+  LOCAL_ENVIRONMENT_ID,
+  useRemoteEnvironmentStore,
+} from "../stores/useRemoteEnvironmentStore";
 
 import { codexPageRegistry } from '../components/codex/codexPageRegistry';
 
-export type CodexAccountsViewProps = ReturnType<typeof useCodexAccountsPageController>;
+export type CodexAccountsViewProps = ReturnType<typeof useCodexAccountsPageController> & { active: boolean };
 
 /** 渲染 CodexAccountsPage 的界面；业务状态与动作统一由 Controller 提供。 */
 export function CodexAccountsView(props: CodexAccountsViewProps) {
@@ -137,11 +140,19 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
     updateCodexCliWorkingDir,
     wakeupPresetManagerSignal,
   } = props;
+  const serviceModelScope = useMemo(() => codexServiceModelScope(localAccessCollection), [localAccessCollection]);
+  const [sessionUsageRequested, setSessionUsageRequested] = useState(false);
+  useEffect(() => {
+    if (activeTab !== "sessions") setSessionUsageRequested(false);
+  }, [activeTab]);
   const { layout: savedTopLayout, changeLayout: setTopLayout, storageError, retry } = useCodexTopLayoutPreference();
   const pageRegistry = useMemo(() => codexPageRegistry(t), [t]);
   const topLayout = useMemo(() => normalizeCodexTopLayout(savedTopLayout, pageRegistry.map(page => page.id)), [savedTopLayout, pageRegistry]);
   useEffect(() => {
-    if (!pageRegistry.some(page => page.id === activeTab)) setActiveTab('overview');
+    if (activeTab === 'proxy') {
+      openProxyManagement({ section: 'accounts', platform: 'codex' });
+      setActiveTab('overview');
+    } else if (!pageRegistry.some(page => page.id === activeTab)) setActiveTab('overview');
   }, [activeTab, pageRegistry, setActiveTab]);
   useEffect(() => {
     const openPage = (event: Event) => {
@@ -151,25 +162,6 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
     window.addEventListener('codex:open-builtin-page', openPage);
     return () => window.removeEventListener('codex:open-builtin-page', openPage);
   }, [pageRegistry, setActiveTab]);
-  const [proxyAccountId, setProxyAccountId] = useState<string | null>(null);
-  const [proxyPreviewId, setProxyPreviewId] = useState<string | null>(null);
-  // The shortcut opens a read-only summary; only its explicit action leaves for the page.
-  const proxyPreviewAccount = proxyPreviewId === CODEX_API_SERVICE_PROXY_TARGET ? apiServiceProxyAccount(t("codex.localAccess.title")) : accounts.find(
-    (account) => account.id === proxyPreviewId && canUseCodexAccountProxy(account),
-  );
-  useEffect(() => {
-    const openProxy = (event: Event) => {
-      const accountId: unknown = (event as CustomEvent).detail;
-      if (typeof accountId !== 'string' || (accountId !== CODEX_API_SERVICE_PROXY_TARGET && !accounts.some((account) =>
-        account.id === accountId && canUseCodexAccountProxy(account)))) return;
-      // Card and table shortcuts open the account's proxy preview without leaving the list.
-      setProxyPreviewId(accountId);
-    };
-    window.addEventListener(CODEX_OPEN_PROXY_EVENT, openProxy);
-    return () => window.removeEventListener(CODEX_OPEN_PROXY_EVENT, openProxy);
-  }, [accounts]);
-
-
   /** 启动预览里的 OAuth 绑定信息（仅 API Key 账号展示）。 */
   const launchPreviewOAuthBindingAccount =
     activeLaunchPreviewAccount && isCodexApiKeyAccount(activeLaunchPreviewAccount)
@@ -224,17 +216,37 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
     }
   };
 
+  const cliLaunchAccount = cliLaunchModal?.target === "account"
+    ? accounts.find((entry) => entry.id === cliLaunchModal.accountId)
+    : undefined;
+  const activeEnvironmentId = useRemoteEnvironmentStore((s) => s.activeEnvironmentId);
+  const isRemoteEnvironment = activeEnvironmentId !== LOCAL_ENVIRONMENT_ID;
+
+  useEffect(() => {
+    if (isRemoteEnvironment && activeTab !== "overview") {
+      setActiveTab("overview");
+    }
+  }, [isRemoteEnvironment, activeTab, setActiveTab]);
+
+  useEffect(() => {
+    if (props.active && hasGuideRequest('codex')) setActiveTab('overview');
+  }, [props.active, setActiveTab]);
+
+  const cliLaunchPlan = cliLaunchAccount ? buildCodexAccountPresentation(cliLaunchAccount, t) : null;
+
   return (
     <div
       className={`codex-accounts-page codex-accounts-page--${overviewLayoutMode}`}
     >
-      <CodexOverviewTabsHeader
-        pageRegistry={pageRegistry}
-        active={activeTab}
-        onTabChange={setActiveTab}
-        tabs={topLayout.order}
-        tabPlacement={topLayout.placement}
-      />
+      {!isRemoteEnvironment && (
+        <CodexOverviewTabsHeader
+          pageRegistry={pageRegistry}
+          active={activeTab}
+          onTabChange={(tab) => tab === 'proxy' ? openProxyManagement({ section: 'accounts', platform: 'codex' }) : setActiveTab(tab)}
+          tabs={topLayout.order}
+          tabPlacement={topLayout.placement}
+        />
+      )}
 
       {activeTab === "overview" && <CodexDeviceRestrictions accounts={accounts} maskAccountText={maskAccountText} />}
 
@@ -252,15 +264,8 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
         onChange={setTopLayout}
         onBack={() => setActiveTab("overview")}
       />}
-      {activeTab === "proxy" && <CodexEgressProxyPage
-        accounts={accounts}
-        accountId={proxyAccountId}
-        resolveDisplayName={(account) =>
-          maskAccountText(resolveCodexAccountDisplayName(account, t("common.apiKeyAccount")))
-        }
-        onBack={() => setActiveTab("overview")}
-      />}
       {activeTab === "quota-history" && <CodexQuotaHistoryPage
+        poolIds={localAccessCollection?.accountIds}
         accounts={accounts}
         resolveDisplayName={(account) =>
           maskAccountText(resolveCodexAccountDisplayName(account, t("common.apiKeyAccount")))
@@ -954,15 +959,27 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
       {renderApiKeyUsageDetailModal()}
       {renderQuotaErrorDetailModal()}
 
-      {activeTab === "overview" && <CodexAccountsOverviewPanel {...props} />}
+      {activeTab === "overview" && (
+        <CodexAccountsOverviewPanel
+          {...props}
+          onOpenSessionUsage={() => {
+            setSessionUsageRequested(true);
+            setActiveTab("sessions");
+          }}
+        />
+      )}
 
       {cliLaunchModal && (
         <CodexCliLaunchDialog
           subjectLabel={t("common.shared.columns.account", "账号")}
           subjectValue={cliLaunchModal.accountLabel}
+          subjectBadge={cliLaunchPlan && <span className={`tier-badge codex-account-plan-badge ${cliLaunchPlan.planClass}`}>
+            {cliLaunchPlan.planLabel}
+          </span>}
           workingDir={{
             value: cliLaunchModal.workingDir,
             error: cliLaunchModal.workingDirError,
+            hint: t("instances.launchDialog.rememberDirectory"),
             onChange: updateCodexCliWorkingDir,
             onBlur: () => {
               if (
@@ -979,7 +996,7 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
           terminal={selectedTerminal}
           terminalOptions={terminalOptions}
           onTerminalChange={setSelectedTerminal}
-          command={cliLaunchModal.terminalCommand}
+          command={cliLaunchModal.launchCommand}
           commandPlaceholder={
             cliLaunchModal.preparing
               ? t("common.loading", "加载中...")
@@ -991,8 +1008,8 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
           successMessage={cliLaunchModal.executeMessage}
           errorMessage={cliLaunchModal.executeError}
           onClose={closeCliLaunchModal}
-          onCopy={() => void handleCopyCodexCliCommand()}
-          onExecute={() => void handleExecuteCodexCli()}
+          onCopy={handleCopyCodexCliCommand}
+          onExecute={(command) => void handleExecuteCodexCli(command)}
           showCancelButton
         />
       )}
@@ -1033,6 +1050,7 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
           instanceOptions={launchPreviewInstanceOptions}
           onInstanceChange={handleLaunchPreviewInstanceChange}
           mode="apiService"
+          serviceModelScope={serviceModelScope}
           oauthBinding={localAccessLaunchPreviewOAuthBinding}
           onBindOAuth={() => openLocalAccessOAuthBindingModal()}
           onReauthorizeOAuth={
@@ -1055,6 +1073,7 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
       {activeTab === "instances" && (
         <CodexInstancesContent
           accountsForSelect={sortedAccountsForInstances}
+          serviceModelScope={serviceModelScope}
           resolveLaunchPreviewSummary={buildAccountLaunchPreviewSummary}
           resolveLaunchPreviewActions={buildAccountLaunchPreviewActions}
           localAccessLaunchPreviewSummary={
@@ -1070,7 +1089,9 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
         />
       )}
 
-      {activeTab === "sessions" && <CodexSessionManager />}
+      {activeTab === "sessions" && (
+        <CodexSessionManager initialView={sessionUsageRequested ? "usage" : "list"} />
+      )}
 
       {apiKeyEditorRead.status !== 'ready' && <AccountFormReadDialog title={t('common.apiKeyAccount')}
         status={apiKeyEditorRead.status} error={apiKeyEditorReadError} onRetry={apiKeyEditorRead.retry} onClose={closeApiKeyCredentialsModal} />}
@@ -1115,21 +1136,6 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
         />
       )}
 
-      {proxyPreviewAccount && (
-        <CodexAccountProxyPreview
-          key={`${proxyPreviewAccount.id}:${JSON.stringify(proxyPreviewAccount.egress_proxy)}`}
-          account={proxyPreviewAccount}
-          displayName={proxyPreviewAccount.id === CODEX_API_SERVICE_PROXY_TARGET ? t("codex.localAccess.title") : maskAccountText(
-            resolveCodexAccountDisplayName(proxyPreviewAccount, t("common.apiKeyAccount")),
-          )}
-          onClose={() => setProxyPreviewId(null)}
-          onManage={() => {
-            setProxyAccountId(proxyPreviewAccount.id);
-            setProxyPreviewId(null);
-            setActiveTab("proxy");
-          }}
-        />
-      )}
     </div>
   );
 }

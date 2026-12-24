@@ -5,10 +5,7 @@ use crate::models::codex::{
     CodexApiProviderMode, CodexAppSpeed, CodexAuthFile, CodexAuthMode, CodexAuthTokens,
     CodexExperimentalModelDefinition, CodexJwtPayload, CodexQuickConfig, CodexTokens,
 };
-use crate::modules::apikey_fun_links::{
-    normalize_legacy_apikey_fun_url, APIKEY_FUN_LEGACY_PROVIDER_BASE_URL,
-    APIKEY_FUN_PROVIDER_BASE_URL,
-};
+use crate::modules::apikey_fun_links::normalize_legacy_apikey_fun_url;
 use crate::modules::{account, codex_oauth, logger};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ed25519_dalek::pkcs8::DecodePrivateKey;
@@ -152,7 +149,7 @@ const DEEPSEEK_CODEX_MODELS_JSON: &str = include_str!(concat!(
 const CODEX_CONTEXT_WINDOW_1M_VALUE: i64 = 1_000_000;
 const CODEX_AUTO_COMPACT_DEFAULT_LIMIT: i64 = 900_000;
 #[cfg(target_os = "macos")]
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(target_os = "macos")]
 const CODEX_KEYCHAIN_SERVICE: &str = "Codex Auth";
 const CODEX_AUTO_SWITCH_ACCOUNT_SCOPE_ALL: &str = "all_accounts";
 const CODEX_AUTO_SWITCH_ACCOUNT_SCOPE_SELECTED: &str = "selected_accounts";
@@ -236,7 +233,7 @@ fn normalize_api_base_url_for_match(raw: Option<&str>) -> Option<String> {
     Some(format!("{}://{}{}{}", parsed.scheme(), host, port, path).to_ascii_lowercase())
 }
 
-fn is_cockpit_api_base_url(raw: Option<&str>) -> bool {
+pub(super) fn is_cockpit_api_base_url(raw: Option<&str>) -> bool {
     let Some(actual) = normalize_api_base_url_for_match(raw) else {
         return false;
     };
@@ -336,6 +333,10 @@ fn derive_api_provider_id(
         })
 }
 
+pub(crate) fn is_saved_codex_model_provider_id(id: &str) -> bool {
+    id.starts_with("cmp_") || id.starts_with("preset_")
+}
+
 fn resolve_api_provider_config(
     api_base_url: Option<&str>,
     api_provider_mode: Option<CodexApiProviderMode>,
@@ -352,12 +353,18 @@ fn resolve_api_provider_config(
     });
 
     match mode {
-        CodexApiProviderMode::OpenaiBuiltin => Ok(ApiProviderConfig {
-            mode,
-            base_url: normalized_base_url.filter(|base_url| !is_default_openai_base_url(base_url)),
-            provider_id: None,
-            provider_name: None,
-        }),
+        CodexApiProviderMode::OpenaiBuiltin => {
+            let provider_id = api_provider_id
+                .and_then(sanitize_api_provider_id)
+                .filter(|id| is_saved_codex_model_provider_id(id));
+            let provider_name = provider_id.as_ref().and_then(|_| normalize_api_provider_name(api_provider_name));
+            Ok(ApiProviderConfig {
+                mode,
+                base_url: normalized_base_url.filter(|base_url| !is_default_openai_base_url(base_url)),
+                provider_id,
+                provider_name,
+            })
+        }
         CodexApiProviderMode::Custom => {
             let base_url = normalized_base_url.ok_or("自定义供应商缺少 Base URL")?;
             let provider_name = normalize_api_provider_name(api_provider_name)
@@ -408,6 +415,14 @@ fn should_preserve_account_provider_identity(
     if config_provider.provider_id.as_deref() == Some(CODEX_RUNTIME_MODEL_PROVIDER_ID) {
         return true;
     }
+    if account_provider.mode == CodexApiProviderMode::OpenaiBuiltin
+        && config_provider.mode == CodexApiProviderMode::OpenaiBuiltin
+        && account_provider.provider_id.as_deref().is_some_and(is_saved_codex_model_provider_id)
+        && canonical_openai_base_url_for_match(local_base_url)
+            == canonical_openai_base_url_for_match(account_provider.base_url.as_deref())
+    {
+        return true;
+    }
     if config_provider.provider_id.is_some()
         && config_provider.provider_id.as_deref() != Some(CODEX_OPENAI_PROVIDER_ID)
     {
@@ -433,6 +448,38 @@ fn is_http_like_url(raw: &str) -> bool {
     }
     let lower = trimmed.to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+#[cfg(test)]
+mod managed_model_provider_tests {
+    use super::*;
+
+    #[test]
+    fn openai_managed_model_provider_binding_survives_builtin_profile_sync() {
+        let provider = resolve_api_provider_config(
+            Some("https://api.openai.com/v1"),
+            Some(CodexApiProviderMode::OpenaiBuiltin),
+            Some("cmp_1_2"),
+            Some("Selected OpenAI Key"),
+        ).unwrap();
+        let official = resolve_api_provider_config(None, Some(CodexApiProviderMode::OpenaiBuiltin), None, None).unwrap();
+        assert_eq!(provider.provider_id.as_deref(), Some("cmp_1_2"));
+        assert_eq!(provider.provider_name.as_deref(), Some("Selected OpenAI Key"));
+        assert!(should_preserve_account_provider_identity(&provider, &official, None));
+        assert!(!should_preserve_account_provider_identity(&provider, &official, Some("https://relay.example.test/v1")));
+    }
+
+    #[test]
+    fn deepseek_normalization_keeps_the_selected_managed_model_provider() {
+        let mut account = CodexAccount::new_api_key(
+            "account".into(), "fixture@example.test".into(), "fixture-key".into(),
+            CodexApiProviderMode::Custom, Some(DEEPSEEK_API_BASE_URL.into()),
+            Some("cmp_1_3".into()), Some("Selected DeepSeek Key".into()), vec![],
+        );
+        normalize_deepseek_account(&mut account);
+        assert_eq!(account.api_provider_id.as_deref(), Some("cmp_1_3"));
+        assert_eq!(account.api_provider_name.as_deref(), Some("Selected DeepSeek Key"));
+    }
 }
 
 fn validate_api_key_credentials(
@@ -612,20 +659,7 @@ fn normalize_api_wire_api(value: Option<String>) -> Option<String> {
         .filter(|item| item == "responses" || item == "chat_completions" || item == "anthropic")
 }
 
-fn is_apikey_fun_base_url(raw: Option<&str>) -> bool {
-    let Some(actual) = normalize_api_base_url_for_match(raw) else {
-        return false;
-    };
-    [
-        APIKEY_FUN_PROVIDER_BASE_URL,
-        APIKEY_FUN_LEGACY_PROVIDER_BASE_URL,
-    ]
-    .iter()
-    .filter_map(|candidate| normalize_api_base_url_for_match(Some(*candidate)))
-    .any(|expected| actual == expected)
-}
-
-fn migrate_apikey_fun_base_url(account: &mut CodexAccount) -> bool {
+fn migrate_apikey_fun_account(account: &mut CodexAccount) -> bool {
     if !account.is_api_key_auth() {
         return false;
     }
@@ -640,23 +674,6 @@ fn migrate_apikey_fun_base_url(account: &mut CodexAccount) -> bool {
     }
     account.api_base_url = Some(next);
     true
-}
-
-fn migrate_apikey_fun_wire_api(account: &mut CodexAccount) -> bool {
-    if !account.is_api_key_auth() || !is_apikey_fun_base_url(account.api_base_url.as_deref()) {
-        return false;
-    }
-    if account.api_wire_api.as_deref() != Some("chat_completions") {
-        return false;
-    }
-    account.api_wire_api = Some("responses".to_string());
-    true
-}
-
-fn migrate_apikey_fun_account(account: &mut CodexAccount) -> bool {
-    let migrated_base_url = migrate_apikey_fun_base_url(account);
-    let migrated_wire_api = migrate_apikey_fun_wire_api(account);
-    migrated_base_url || migrated_wire_api
 }
 
 pub(crate) fn sync_sponsor_base_urls(
@@ -747,13 +764,15 @@ fn normalize_deepseek_account(account: &mut CodexAccount) -> bool {
         account.api_provider_mode = CodexApiProviderMode::Custom;
         changed = true;
     }
-    if account.api_provider_id.as_deref() != Some(DEEPSEEK_PROVIDER_ID) {
-        account.api_provider_id = Some(DEEPSEEK_PROVIDER_ID.to_string());
-        changed = true;
-    }
-    if account.api_provider_name.as_deref() != Some("DeepSeek") {
-        account.api_provider_name = Some("DeepSeek".to_string());
-        changed = true;
+    if !account.api_provider_id.as_deref().is_some_and(is_saved_codex_model_provider_id) {
+        if account.api_provider_id.as_deref() != Some(DEEPSEEK_PROVIDER_ID) {
+            account.api_provider_id = Some(DEEPSEEK_PROVIDER_ID.to_string());
+            changed = true;
+        }
+        if account.api_provider_name.as_deref() != Some("DeepSeek") {
+            account.api_provider_name = Some("DeepSeek".to_string());
+            changed = true;
+        }
     }
 
     if account.api_wire_api.as_deref() != Some(CODEX_PROVIDER_WIRE_API) {
@@ -1502,7 +1521,7 @@ const DEEPSEEK_OWNED_TOP_LEVEL_KEYS: &[&str] = &["preferred_auth_method"];
 /// 它们由本应用的「上下文管理」按账号写入，属于用户显式设置，切号不覆盖。
 const DEEPSEEK_CONFLICT_TOP_LEVEL_KEYS: &[&str] = &[
     "base_instructions",
-    "model_instructions_file",
+    CODEX_MODEL_INSTRUCTIONS_FILE_KEY,
     "compact_prompt",
     "experimental_compact_prompt_file",
     "model_verbosity",
@@ -2394,6 +2413,9 @@ fn normalize_optional_json_scalar(value: Option<&serde_json::Value>) -> Option<S
     })
 }
 
+const ACCOUNT_CHECK_ID_KEYS: &[&str] = &["account_id", "id", "chatgpt_account_id", "workspace_id"];
+const ACCOUNT_CHECK_ORG_KEYS: &[&str] = &["organization_id", "org_id", "workspace_id"];
+
 fn extract_account_record_field(
     record: &serde_json::Map<String, serde_json::Value>,
     keys: &[&str],
@@ -2406,45 +2428,102 @@ fn extract_account_record_field(
     None
 }
 
-fn collect_account_records(payload: &serde_json::Value) -> Vec<serde_json::Value> {
-    let mut records = Vec::new();
+fn extract_account_check_record_field(
+    item: &crate::modules::codex_quota::AccountCheckRecord,
+    keys: &[&str],
+) -> Option<String> {
+    let outer = item.node.as_object()?;
+    let inner = crate::modules::codex_quota::account_check_record_parts(item)
+        .map(|(account_record, _)| account_record);
+    inner
+        .and_then(|record| extract_account_record_field(record, keys))
+        .or_else(|| extract_account_record_field(outer, keys))
+}
 
-    if let Some(accounts_value) = payload.get("accounts") {
-        if let Some(array) = accounts_value.as_array() {
-            for item in array {
-                if item.is_object() {
-                    records.push(item.clone());
-                }
-            }
-        } else if let Some(object) = accounts_value.as_object() {
-            for value in object.values() {
-                if value.is_object() {
-                    records.push(value.clone());
-                }
-            }
-        }
-    }
+fn record_key_equals(item: &crate::modules::codex_quota::AccountCheckRecord, expected: &str) -> bool {
+    normalize_optional_ref(item.key.as_deref()).as_deref() == Some(expected)
+}
 
-    if records.is_empty() {
-        if let Some(array) = payload.as_array() {
-            for item in array {
-                if item.is_object() {
-                    records.push(item.clone());
-                }
-            }
-        }
-    }
+fn find_account_check_record_by_account_id<'a>(
+    records: &'a [crate::modules::codex_quota::AccountCheckRecord],
+    expected_id: &str,
+) -> Option<&'a crate::modules::codex_quota::AccountCheckRecord> {
+    records
+        .iter()
+        .find(|item| {
+            record_key_equals(item, expected_id)
+                && extract_account_check_record_field(item, ACCOUNT_CHECK_ID_KEYS)
+                    .as_deref()
+                    .is_none_or(|candidate| candidate == expected_id)
+        })
+        .or_else(|| {
+            records.iter().find(|item| {
+                extract_account_check_record_field(item, ACCOUNT_CHECK_ID_KEYS).as_deref()
+                    == Some(expected_id)
+            })
+        })
+}
+
+fn key_looks_like_explicit_workspace_id(key: &str) -> bool {
+    key.starts_with("account-")
+        || key.starts_with("acct_")
+        || uuid::Uuid::parse_str(key).is_ok()
+}
+
+fn find_account_check_record_by_org_id<'a>(
+    records: &'a [crate::modules::codex_quota::AccountCheckRecord],
+    expected_org_id: &str,
+    expected_account_id: Option<&str>,
+) -> Option<&'a crate::modules::codex_quota::AccountCheckRecord> {
+    let compatible_with_expected_account = |item: &crate::modules::codex_quota::AccountCheckRecord| {
+        let Some(expected_id) = expected_account_id else {
+            return true;
+        };
+        let candidate_compatible = extract_account_check_record_field(item, ACCOUNT_CHECK_ID_KEYS)
+            .as_deref()
+            .is_none_or(|candidate| candidate == expected_id);
+        let key_compatible = normalize_optional_ref(item.key.as_deref())
+            .as_deref()
+            .is_none_or(|key| {
+                !key_looks_like_explicit_workspace_id(key)
+                    || key == expected_id
+                    || key == expected_org_id
+            });
+        candidate_compatible && key_compatible
+    };
 
     records
+        .iter()
+        .find(|item| {
+            record_key_equals(item, expected_org_id) && compatible_with_expected_account(item)
+        })
+        .or_else(|| {
+            records.iter().find(|item| {
+                compatible_with_expected_account(item)
+                    && extract_account_check_record_field(item, ACCOUNT_CHECK_ORG_KEYS).as_deref()
+                        == Some(expected_org_id)
+            })
+        })
+}
+
+fn collect_account_records(
+    payload: &serde_json::Value,
+) -> Vec<crate::modules::codex_quota::AccountCheckRecord> {
+    crate::modules::codex_quota::collect_subscription_account_records(payload)
+}
+
+fn resolve_account_check_target_account_id(account: &CodexAccount) -> Option<String> {
+    normalize_optional_ref(account.account_id.as_deref())
+        .or_else(|| extract_chatgpt_account_id_from_access_token(account.tokens.access_token.trim()))
 }
 
 fn parse_account_profile_from_check_response(
     payload: &serde_json::Value,
     account: &CodexAccount,
-) -> (Option<String>, Option<String>, Option<String>) {
+) -> Result<(Option<String>, Option<String>, Option<String>), String> {
     let records = collect_account_records(payload);
     if records.is_empty() {
-        return (None, None, None);
+        return Err("官方账号检查响应中未包含可用工作区记录".to_string());
     }
 
     let ordering_first_id = payload
@@ -2453,72 +2532,44 @@ fn parse_account_profile_from_check_response(
         .and_then(|items| items.first())
         .and_then(|value| value.as_str())
         .and_then(|value| normalize_optional_ref(Some(value)));
-    let expected_account_id =
-        extract_chatgpt_account_id_from_access_token(&account.tokens.access_token)
-            .or_else(|| normalize_optional_ref(account.account_id.as_deref()));
+    let expected_account_id = resolve_account_check_target_account_id(account);
     let expected_org_id = normalize_optional_ref(account.organization_id.as_deref());
 
-    let mut selected_record: Option<serde_json::Value> = None;
-
-    if let Some(expected_id) = expected_account_id.as_deref() {
-        selected_record = records
-            .iter()
-            .find(|item| {
-                let Some(record) = item.as_object() else {
-                    return false;
-                };
-                let candidate_id = extract_account_record_field(
-                    record,
-                    &["id", "account_id", "chatgpt_account_id", "workspace_id"],
-                );
-                normalize_optional_ref(candidate_id.as_deref()) == Some(expected_id.to_string())
+    let selected = if expected_account_id.is_some() || expected_org_id.is_some() {
+        let by_account = expected_account_id
+            .as_deref()
+            .and_then(|expected_id| find_account_check_record_by_account_id(&records, expected_id));
+        let by_org = if by_account.is_none() {
+            expected_org_id.as_deref().and_then(|org_id| {
+                find_account_check_record_by_org_id(
+                    &records,
+                    org_id,
+                    expected_account_id.as_deref(),
+                )
             })
-            .cloned();
-    }
-
-    if selected_record.is_none() {
-        if let Some(ordering_id) = ordering_first_id.as_deref() {
-            selected_record = records
-                .iter()
-                .find(|item| {
-                    let Some(record) = item.as_object() else {
-                        return false;
-                    };
-                    let candidate_id = extract_account_record_field(
-                        record,
-                        &["id", "account_id", "chatgpt_account_id", "workspace_id"],
-                    );
-                    normalize_optional_ref(candidate_id.as_deref()) == Some(ordering_id.to_string())
-                })
-                .cloned();
+        } else {
+            None
+        };
+        match by_account.or(by_org) {
+            Some(record) => record,
+            None => {
+                return Err("官方账号检查响应中未找到目标工作区资料".to_string());
+            }
         }
-    }
-
-    if selected_record.is_none() {
-        if let Some(org_id) = expected_org_id.as_deref() {
-            selected_record = records
-                .iter()
-                .find(|item| {
-                    let Some(record) = item.as_object() else {
-                        return false;
-                    };
-                    let candidate_org = extract_account_record_field(
-                        record,
-                        &["organization_id", "org_id", "workspace_id"],
-                    );
-                    normalize_optional_ref(candidate_org.as_deref()) == Some(org_id.to_string())
-                })
-                .cloned();
-        }
-    }
-
-    let selected = selected_record.unwrap_or_else(|| records[0].clone());
-    let Some(record) = selected.as_object() else {
-        return (None, None, None);
+    } else {
+        ordering_first_id
+            .as_deref()
+            .and_then(|ordering_id| find_account_check_record_by_account_id(&records, ordering_id))
+            .or_else(|| {
+                records
+                    .iter()
+                    .find(|item| crate::modules::codex_quota::account_check_record_is_default(item))
+            })
+            .unwrap_or(&records[0])
     };
 
-    let account_name = extract_account_record_field(
-        record,
+    let account_name = extract_account_check_record_field(
+        selected,
         &[
             "name",
             "display_name",
@@ -2528,8 +2579,8 @@ fn parse_account_profile_from_check_response(
             "title",
         ],
     );
-    let account_structure = extract_account_record_field(
-        record,
+    let account_structure = extract_account_check_record_field(
+        selected,
         &[
             "structure",
             "account_structure",
@@ -2538,10 +2589,24 @@ fn parse_account_profile_from_check_response(
             "account_type",
         ],
     );
-    let account_id = extract_account_record_field(
-        record,
-        &["id", "account_id", "chatgpt_account_id", "workspace_id"],
-    );
+    let account_id = extract_account_check_record_field(selected, ACCOUNT_CHECK_ID_KEYS);
 
-    (account_name, account_structure, account_id)
+    if account_name.is_none() && account_structure.is_none() && account_id.is_none() {
+        return Err("官方账号检查响应缺少目标工作区资料".to_string());
+    }
+
+    if account_name.is_none() {
+        let is_personal_structure = account_structure
+            .as_deref()
+            .is_some_and(|value| value.to_ascii_lowercase().contains("personal"));
+        let remote_plan = crate::modules::codex_quota::account_check_record_plan_type(selected);
+        let effective_plan = remote_plan.as_deref().or(account.plan_type.as_deref());
+        let requires_workspace_name =
+            !is_personal_structure && crate::modules::codex_wakeup::is_team_like_plan(effective_plan);
+        if requires_workspace_name {
+            return Err("官方账号检查响应缺少 Team/Business 工作区名称".to_string());
+        }
+    }
+
+    Ok((account_name, account_structure, account_id))
 }

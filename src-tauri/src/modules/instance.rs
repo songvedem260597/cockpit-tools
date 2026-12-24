@@ -3,11 +3,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::Utc;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::models::{Account, DefaultInstanceSettings, InstanceProfile, InstanceStore};
 use crate::modules;
+use crate::modules::antigravity_paths::profile_state_db;
 use crate::modules::instance_store;
 
 pub use crate::modules::instance_store::{CreateInstanceParams, UpdateInstanceParams};
@@ -76,6 +78,25 @@ pub fn update_default_settings(
     Ok(updated)
 }
 
+/// Update `default_settings.bind_account_id` only if follow-local is still disabled
+/// and another account is currently bound (checked atomically under `INSTANCE_STORE_LOCK`).
+pub(crate) fn update_default_bind_if_other(account_id: &str) -> Result<bool, String> {
+    let _lock = INSTANCE_STORE_LOCK.lock().map_err(|_| "无法获取实例锁")?;
+    let mut store = load_instance_store()?;
+    let settings = &mut store.default_settings;
+    if settings.follow_local_account
+        || !settings
+            .bind_account_id
+            .as_deref()
+            .is_some_and(|bound| bound != account_id)
+    {
+        return Ok(false);
+    }
+    settings.bind_account_id = Some(account_id.to_string());
+    save_instance_store(&store)?;
+    Ok(true)
+}
+
 pub fn get_default_user_data_dir() -> Result<PathBuf, String> {
     modules::antigravity_paths::default_user_data_dir()
 }
@@ -131,27 +152,66 @@ fn ensure_profile_global_storage(profile_dir: &Path) -> Result<PathBuf, String> 
     Ok(global_storage)
 }
 
+pub(crate) const IDE_INITIALIZATION_REQUIRED: &str = "ANTIGRAVITY_IDE_INITIALIZATION_REQUIRED";
+
+fn ide_state_db_ready(profile_dir: &Path) -> Result<Option<bool>, String> {
+    let path = profile_state_db(profile_dir);
+    if !path.try_exists().map_err(|error| error.to_string())? {
+        return Ok(None);
+    }
+    // An IDE starting for the first time may create the file before its schema.
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| error.to_string())?;
+    db.busy_timeout(std::time::Duration::from_millis(250))
+        .map_err(|error| error.to_string())?;
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ItemTable')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )
+    .map(Some)
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) fn ide_profile_needs_initialization(
+    profile_dir: &Path,
+    copy_source: Option<&Path>,
+) -> Result<bool, String> {
+    if let Some(ready) = ide_state_db_ready(profile_dir)? {
+        return Ok(!ready);
+    }
+    match copy_source {
+        Some(source) => Ok(ide_state_db_ready(source)? != Some(true)),
+        None => Ok(true),
+    }
+}
+
+pub(crate) fn require_ide_switch_database(
+    profile_dir: &Path,
+    copy_source: Option<&Path>,
+) -> Result<(), String> {
+    if ide_profile_needs_initialization(profile_dir, copy_source)? {
+        Err(IDE_INITIALIZATION_REQUIRED.to_string())
+    } else {
+        Ok(())
+    }
+}
+
 fn ensure_state_db_for_injection(profile_dir: &Path) -> Result<PathBuf, String> {
-    let db_path = profile_dir
-        .join("User")
-        .join("globalStorage")
-        .join("state.vscdb");
+    let db_path = profile_state_db(profile_dir);
     if db_path.exists() {
         return Ok(db_path);
     }
 
     let default_dir = get_default_user_data_dir()?;
-    let default_db = default_dir
-        .join("User")
-        .join("globalStorage")
-        .join("state.vscdb");
+    let default_db = profile_state_db(&default_dir);
     if default_db.exists() {
         let _ = ensure_profile_global_storage(profile_dir)?;
         fs::copy(&default_db, &db_path).map_err(|e| format!("复制 state.vscdb 失败: {}", e))?;
     }
 
     if !db_path.exists() {
-        return Err("未找到 state.vscdb，请先勾选复制当前登录状态或先启动实例一次".to_string());
+        return Err(IDE_INITIALIZATION_REQUIRED.to_string());
     }
 
     let default_storage = default_dir
@@ -178,8 +238,8 @@ pub fn inject_account_to_profile_with_account(
     profile_dir: &Path,
     account: &Account,
 ) -> Result<(), String> {
-    let db_path = ensure_state_db_for_injection(profile_dir)?;
-    modules::db::inject_account_token_to_path(&db_path, account).map(|_| ())
+    ensure_state_db_for_injection(profile_dir)?;
+    modules::db::inject_ide_account_to_profile(profile_dir, account, || Ok(()))
 }
 
 pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, String> {
@@ -268,11 +328,7 @@ pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, 
         user_data_dir,
         working_dir: params.working_dir,
         extra_args: params.extra_args.trim().to_string(),
-        bind_account_id: if create_empty {
-            None
-        } else {
-            params.bind_account_id
-        },
+        bind_account_id: params.bind_account_id,
         model_routing: None,
         launch_mode: crate::models::InstanceLaunchMode::App,
         app_speed: crate::models::codex::CodexAppSpeed::Standard,
@@ -383,7 +439,7 @@ pub fn update_instance_after_start(instance_id: &str, pid: u32) -> Result<Instan
         }
     }
     let updated = updated.ok_or("实例不存在")?;
-    save_instance_store(&store)?;
+    instance_store::record_process_state(INSTANCES_FILE, save_instance_store(&store));
     Ok(updated)
 }
 
@@ -399,7 +455,7 @@ pub fn update_instance_pid(instance_id: &str, pid: Option<u32>) -> Result<Instan
         }
     }
     let updated = updated.ok_or("实例不存在")?;
-    save_instance_store(&store)?;
+    instance_store::record_process_state(INSTANCES_FILE, save_instance_store(&store));
     Ok(updated)
 }
 
@@ -408,7 +464,7 @@ pub fn update_default_pid(pid: Option<u32>) -> Result<DefaultInstanceSettings, S
     let mut store = load_instance_store()?;
     store.default_settings.last_pid = pid;
     let updated = store.default_settings.clone();
-    save_instance_store(&store)?;
+    instance_store::record_process_state(INSTANCES_FILE, save_instance_store(&store));
     Ok(updated)
 }
 

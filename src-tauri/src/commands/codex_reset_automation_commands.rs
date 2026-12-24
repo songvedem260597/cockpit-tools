@@ -1,4 +1,21 @@
-use crate::modules::codex_reset_automation::{self as reset_automation, AccountRule, Rule, View};
+use crate::modules::codex_reset_automation as reset_automation;
+
+#[tauri::command]
+pub async fn get_codex_reset_credit_confirmation(
+    account_id: String,
+) -> Result<reset_automation::ResetCreditConfirmation, String> {
+    tokio::time::timeout(Duration::from_secs(60), reset_automation::confirmation(&account_id))
+        .await
+        .map_err(|_| reset_automation::message("confirmationTimeout"))?
+}
+
+#[tauri::command]
+pub async fn consume_codex_reset_credit(
+    account_id: String,
+    credit_id: String,
+) -> Result<reset_automation::ManualRedemptionOutcome, String> {
+    reset_automation::consume_manual(&account_id, &credit_id).await
+}
 
 #[tauri::command]
 pub async fn get_codex_reset_credit_history(
@@ -16,36 +33,4 @@ pub async fn get_codex_reset_usage_history(
 ) -> Result<reset_automation::UsagePage, String> {
     tauri::async_runtime::spawn_blocking(move || reset_automation::usage_history(&account_id, cursor))
         .await.map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-pub async fn get_codex_reset_automation() -> Result<View, String> {
-    tauri::async_runtime::spawn_blocking(reset_automation::view)
-        .await
-        .map_err(|e| e.to_string())?
-}
-#[tauri::command]
-pub async fn save_codex_reset_public_rule(
-    rule: Rule,
-    expected: Rule,
-    apply_to_all: bool,
-    expected_accounts: Option<std::collections::HashMap<String, AccountRule>>,
-) -> Result<View, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        reset_automation::save_public(rule, expected, apply_to_all, expected_accounts)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-#[tauri::command]
-pub async fn save_codex_reset_account_rule(
-    account_id: String,
-    rule: AccountRule,
-    expected: AccountRule,
-) -> Result<View, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        reset_automation::save_account(&account_id, rule, expected)
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }

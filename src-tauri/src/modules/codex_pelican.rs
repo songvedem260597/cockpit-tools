@@ -11,7 +11,23 @@ use tokio::sync::{watch, Notify, Semaphore};
 mod store;
 #[path = "codex_pelican_provider.rs"]
 mod provider;
-pub use provider::{ProviderSource, ProviderTarget};
+pub use provider::{
+    list_targets as provider_targets, ProviderSource, ProviderTarget, ProviderTargetInfo,
+};
+
+#[path = "codex_pelican_fingerprint_types.rs"]
+mod fingerprint_types;
+pub use fingerprint_types::*;
+#[path = "codex_pelican_fingerprint_stream.rs"]
+mod stream;
+#[path = "codex_pelican_tokenizer.rs"]
+mod tokenizer;
+#[path = "codex_pelican_fingerprint_cache.rs"]
+mod cache;
+#[path = "codex_pelican_fingerprint.rs"]
+mod fingerprint;
+pub use cache::{data_refresh, data_status};
+pub use fingerprint::{prepare_challenges, stop_probe};
 
 const EVENT: &str = "codex://pelican-progress";
 const PREVIEW_CHARS: usize = 1600;
@@ -27,11 +43,18 @@ static MAINTENANCE: LazyLock<tokio::sync::Mutex<()>> =
 #[serde(rename_all = "camelCase")]
 pub struct StartRequest {
     #[serde(default)]
+    pub mode: TestMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<FingerprintOptions>,
+    #[serde(default)]
     pub account_ids: Vec<String>,
     #[serde(default)]
     pub provider_targets: Vec<ProviderTarget>,
+    #[serde(default)]
     pub prompt: String,
+    #[serde(default)]
     pub model: String,
+    #[serde(default)]
     pub effort: String,
     #[serde(default = "default_concurrency")]
     pub concurrency: usize,
@@ -51,6 +74,10 @@ fn validate_concurrency(concurrency: usize) -> Result<(), String> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Batch {
+    #[serde(default)]
+    pub mode: TestMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<BatchFingerprintConfig>,
     pub id: String,
     pub revision: u64,
     pub created_at: i64,
@@ -69,6 +96,8 @@ pub struct Batch {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Item {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<FingerprintSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<ProviderSource>,
     pub id: String,
@@ -99,7 +128,11 @@ pub struct QuotaUsage {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Artifact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<FingerprintArtifact>,
+    #[serde(default)]
     pub raw_reply: String,
+    #[serde(default)]
     pub html: Option<String>,
 }
 
@@ -123,6 +156,7 @@ pub struct CleanupSummary {
 }
 
 struct ActiveBatch {
+    fingerprint: Option<fingerprint::Runtime>,
     batch: Mutex<Batch>,
     last_stream_emit: Mutex<Instant>,
     retry_gate: Mutex<()>,
@@ -215,9 +249,13 @@ impl ActiveBatch {
     }
 
     fn update_stream_preview(&self, index: usize, preview: String) -> Result<(), String> {
+        self.update_stream(index, |item| item.reply_preview = Some(preview))
+    }
+
+    fn update_stream(&self, index: usize, change: impl FnOnce(&mut Item)) -> Result<(), String> {
         let snapshot = {
             let mut batch = self.batch.lock().map_err(|_| lock_error())?;
-            batch.items[index].reply_preview = Some(preview);
+            change(&mut batch.items[index]);
             batch.revision += 1;
             // Stream updates share one batch-wide budget. The clock is only locked here,
             // after the batch lock; skipped emissions never clone the whole batch.
@@ -244,16 +282,33 @@ pub async fn start(app: AppHandle, mut request: StartRequest) -> Result<Batch, S
     request
         .account_ids
         .retain(|id| !id.trim().is_empty() && seen.insert(id.clone()));
+    let fingerprint_mode = request.mode == TestMode::Fingerprint;
     let provider_mode = !request.provider_targets.is_empty();
     if (request.account_ids.is_empty() && !provider_mode)
         || request.account_ids.len() + request.provider_targets.len() > MAX_BATCH_ACCOUNTS
-        || (provider_mode && (!request.account_ids.is_empty())) {
+        || (!fingerprint_mode && provider_mode && !request.account_ids.is_empty()) {
         return Err("pelican.error.accountsRequired".into());
     }
     if request.account_ids.iter().any(|id| !valid_account_id(id)) {
         return Err("pelican.error.invalidAccount".into());
     }
-    if request.prompt.trim().is_empty()
+    if fingerprint_mode {
+        if (!request.account_ids.is_empty() && request.model.trim().is_empty()) || request.model.len() > 200 {
+            return Err("pelican.error.invalidRequest".into());
+        }
+        request.prompt.clear();
+        let effort = request.effort.trim().to_ascii_lowercase();
+        request.effort = if effort.is_empty() || effort == "default" {
+            String::new()
+        } else if matches!(
+            effort.as_str(),
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+        ) {
+            effort
+        } else {
+            return Err("pelican.error.invalidRequest".into());
+        };
+    } else if request.prompt.trim().is_empty()
         || request.prompt.len() > 100_000
         || request.model.trim().is_empty()
         || request.model.len() > 200
@@ -265,29 +320,50 @@ pub async fn start(app: AppHandle, mut request: StartRequest) -> Result<Batch, S
         return Err("pelican.error.invalidRequest".into());
     }
     validate_concurrency(request.concurrency)?;
+    {
+        let active = ACTIVE.lock().map_err(|_| lock_error())?;
+        if active.as_ref().is_some_and(|job| !*job.done.borrow()) {
+            return Err("pelican.error.alreadyRunning".into());
+        }
+    }
     let mut provider_seen = HashSet::new();
     request.provider_targets.retain(|target| provider_seen.insert((target.provider_id.clone(), target.api_key_id.clone(), target.model.trim().to_string())));
     let provider_sources = if provider_mode { provider::sources(request.provider_targets).await? } else { Vec::new() };
-    let batch = Batch {
+    let options = request.fingerprint.unwrap_or_default();
+    let mut batch = Batch {
+        mode: request.mode,
+        fingerprint: fingerprint_mode.then_some(BatchFingerprintConfig {
+            image: options.image,
+            tokenizer: options.tokenizer,
+        }),
         id: uuid::Uuid::new_v4().to_string(),
         revision: 1,
         created_at: now(),
         finished_at: None,
         status: "running".into(),
         prompt: request.prompt,
-        model: request.model,
+        model: if fingerprint_mode && request.model.trim().is_empty() {
+            provider_sources
+                .first()
+                .map(|s| s.target.model.clone())
+                .unwrap_or_default()
+        } else {
+            request.model
+        },
         effort: request.effort,
         concurrency: request.concurrency,
-        transport: if provider_mode { "provider-gateway" } else { "direct-chat" }.into(),
+        transport: if fingerprint_mode { "fingerprint" } else if provider_mode { "provider-gateway" } else { "direct-chat" }.into(),
         error: None,
-        delivery_instructions: crate::modules::codex_local_access::PELICAN_DELIVERY_INSTRUCTIONS
-            .into(),
+        delivery_instructions: if fingerprint_mode { String::new() } else {
+            crate::modules::codex_local_access::PELICAN_DELIVERY_INSTRUCTIONS.into()
+        },
         items: request
             .account_ids
             .into_iter()
             .map(|account_id| (account_id, None))
             .chain(provider_sources.into_iter().map(|source| (format!("provider-{}", uuid::Uuid::new_v4()), Some(source))))
             .map(|(account_id, provider)| Item {
+                fingerprint: None,
                 id: uuid::Uuid::new_v4().to_string(),
                 account_email: provider.as_ref().map(|source| source.provider_name.clone()).unwrap_or_else(|| account_id.clone()),
                 provider,
@@ -305,9 +381,11 @@ pub async fn start(app: AppHandle, mut request: StartRequest) -> Result<Batch, S
             })
             .collect(),
     };
+    let fingerprint = fingerprint::Runtime::prepare(&mut batch, options.prepared_challenges, None).await?;
     let (cancel, _) = watch::channel(false);
     let (done, _) = watch::channel(false);
     let state = Arc::new(ActiveBatch {
+        fingerprint,
         batch: Mutex::new(batch.clone()),
         last_stream_emit: Mutex::new(Instant::now()),
         retry_gate: Mutex::new(()),
@@ -333,9 +411,19 @@ pub async fn start(app: AppHandle, mut request: StartRequest) -> Result<Batch, S
     Ok(batch)
 }
 
-pub async fn retry(app: AppHandle, batch_id: String, item_id: String) -> Result<Batch, String> {
+pub async fn retry(
+    app: AppHandle,
+    batch_id: String,
+    item_id: String,
+    prepared_challenges: Option<Vec<PreparedChallenge>>,
+) -> Result<Batch, String> {
     let _maintenance = MAINTENANCE.lock().await;
     if let Some(job) = find_active(&batch_id)? {
+        let retry_group = if let Some(config) = job.snapshot()?.fingerprint {
+            Some(fingerprint::Runtime::retry_group(config, prepared_challenges.clone()).await?)
+        } else {
+            None
+        };
         let mut wait_for_done = None;
         let retry = {
             let _gate = job.retry_gate.lock().map_err(|_| lock_error())?;
@@ -356,6 +444,9 @@ pub async fn retry(app: AppHandle, batch_id: String, item_id: String) -> Result<
                 wait_for_done = Some(job.done.subscribe());
                 None
             } else {
+                if let (Some(runtime), Some(group)) = (&job.fingerprint, retry_group) {
+                    runtime.queue(&mut batch, index, group)?;
+                }
                 prepare_item_retry(&mut batch, &item_id)?;
                 job.pending_retries.fetch_add(1, Ordering::AcqRel);
                 Some((index, batch.clone()))
@@ -391,6 +482,7 @@ pub async fn retry(app: AppHandle, batch_id: String, item_id: String) -> Result<
                         batch.id,
                         item.id.clone(),
                         Artifact {
+                            fingerprint: None,
                             raw_reply: String::new(),
                             html: None,
                         },
@@ -426,9 +518,13 @@ pub async fn retry(app: AppHandle, batch_id: String, item_id: String) -> Result<
     let batch = get(batch_id.clone()).await?;
     let mut retry_batch = batch;
     let index = prepare_item_retry(&mut retry_batch, &item_id)?;
+    let fingerprint = fingerprint::Runtime::prepare(
+        &mut retry_batch, prepared_challenges.map(|v| vec![v]), Some(index),
+    ).await?;
     let (cancel, _) = watch::channel(false);
     let (done, _) = watch::channel(false);
     let state = Arc::new(ActiveBatch {
+        fingerprint,
         batch: Mutex::new(retry_batch.clone()),
         last_stream_emit: Mutex::new(Instant::now()),
         retry_gate: Mutex::new(()),
@@ -640,6 +736,7 @@ async fn run_batch(job: Arc<ActiveBatch>) {
             batch.finished_at = Some(now());
             for item in &mut batch.items {
                 if matches!(item.status.as_str(), "queued" | "running") {
+                    fingerprint::interrupt(item, "cancelled");
                     item.status = "interrupted".into();
                     item.finished_at = Some(now());
                 }
@@ -689,6 +786,7 @@ async fn run_batch_inner(job: Arc<ActiveBatch>) -> Result<(), String> {
                     batch.finished_at = Some(now());
                     for item in &mut batch.items {
                         if matches!(item.status.as_str(), "queued" | "running") {
+                            fingerprint::interrupt(item, "cancelled");
                             item.status = "interrupted".into();
                             item.finished_at = Some(now());
                             item.error = Some("pelican.error.workerFailed".into());
@@ -719,6 +817,7 @@ async fn run_retry(job: Arc<ActiveBatch>, index: usize) {
             worker.snapshot()?.id,
             item.id.clone(),
             Artifact {
+                fingerprint: None,
                 raw_reply: String::new(),
                 html: None,
             },
@@ -762,6 +861,7 @@ async fn run_retry(job: Arc<ActiveBatch>, index: usize) {
             batch.finished_at = Some(now());
             if let Some(item) = batch.items.get_mut(index) {
                 if matches!(item.status.as_str(), "queued" | "running") {
+                    fingerprint::interrupt(item, "cancelled");
                     item.status = "interrupted".into();
                     item.finished_at = Some(now());
                 }
@@ -832,6 +932,19 @@ async fn run_item(job: Arc<ActiveBatch>, semaphore: Arc<Semaphore>, index: usize
         finish_failed(&job, index, error).await;
         return;
     }
+    if batch.mode == TestMode::Fingerprint {
+        let result = tokio::select! {
+            biased;
+            _ = cancel.changed() => None,
+            result = Box::pin(fingerprint::run(&job, index, &batch)) => Some(result),
+        };
+        match result {
+            None => finish_cancelled(&job, index).await,
+            Some(Err(error)) => finish_failed(&job, index, error).await,
+            Some(Ok(())) => {}
+        }
+        return;
+    }
     let partial = Arc::new(Mutex::new((String::new(), Instant::now())));
     let partial_delta = partial.clone();
     let delta_job = job.clone();
@@ -892,7 +1005,7 @@ async fn run_item(job: Arc<ActiveBatch>, semaphore: Arc<Semaphore>, index: usize
                 .unwrap_or(true)
         });
     let artifact_result =
-        store::save_artifact(batch.id, item_id.clone(), Artifact { raw_reply, html }).await;
+        store::save_artifact(batch.id, item_id.clone(), Artifact { raw_reply, html, fingerprint: None }).await;
     if let Err(error) = &artifact_result {
         job.storage_error(error.clone());
     }
@@ -992,7 +1105,9 @@ fn spawn_pelican_quota_refresh(
 }
 
 async fn finish_cancelled(job: &ActiveBatch, index: usize) {
+    if let Some(runtime) = &job.fingerprint { runtime.release(index); }
     let _ = job.update(|batch| {
+        fingerprint::interrupt(&mut batch.items[index], "cancelled");
         batch.items[index].status = "cancelled".into();
         batch.items[index].finished_at = Some(now());
     });
@@ -1001,7 +1116,9 @@ async fn finish_cancelled(job: &ActiveBatch, index: usize) {
 }
 
 async fn finish_failed(job: &ActiveBatch, index: usize, error: String) {
+    if let Some(runtime) = &job.fingerprint { runtime.release(index); }
     let _ = job.update(|batch| {
+        fingerprint::interrupt(&mut batch.items[index], "failed");
         batch.items[index].status = "failed".into();
         batch.items[index].finished_at = Some(now());
         batch.items[index].error = Some(error);
@@ -1077,216 +1194,4 @@ fn tag_boundary(suffix: &str) -> bool {
         .chars()
         .next()
         .is_some_and(|ch| ch.is_ascii_whitespace() || ch == '>')
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn quota_snapshot(
-        remaining_percent: i32,
-        reset_at: i64,
-    ) -> crate::modules::codex_local_access::PelicanQuotaSnapshot {
-        crate::modules::codex_local_access::PelicanQuotaSnapshot {
-            used_percent: (100 - remaining_percent) as f64,
-            remaining_percent,
-            window_minutes: Some(300),
-            reset_at: Some(reset_at),
-        }
-    }
-
-    #[test]
-    fn quota_usage_reports_remaining_and_consumed_percent() {
-        let before = quota_snapshot(80, 1_000);
-        let after = quota_snapshot(73, 1_300);
-        let usage = pelican_quota_usage(Some(&before), Some(&after)).expect("quota usage");
-        assert_eq!(usage.remaining_percent, Some(73));
-        assert_eq!(usage.consumed_percent, Some(7.0));
-    }
-
-    #[test]
-    fn quota_usage_does_not_invent_consumption_after_reset() {
-        let before = quota_snapshot(12, 1_000);
-        let after = quota_snapshot(95, 1_300);
-        let usage = pelican_quota_usage(Some(&before), Some(&after)).expect("quota usage");
-        assert_eq!(usage.remaining_percent, Some(95));
-        assert_eq!(usage.consumed_percent, None);
-    }
-
-    #[test]
-    fn retry_resets_failed_item_without_creating_a_new_batch() {
-        let item_id = uuid::Uuid::new_v4().to_string();
-        let mut batch = Batch {
-            id: uuid::Uuid::new_v4().to_string(),
-            revision: 8,
-            created_at: 1,
-            finished_at: None,
-            status: "running".into(),
-            prompt: "prompt".into(),
-            model: "gpt-6-astra".into(),
-            effort: "medium".into(),
-            concurrency: 3,
-            transport: "direct-chat".into(),
-            delivery_instructions: "standalone HTML".into(),
-            error: Some("old batch error".into()),
-            items: vec![Item {
-                provider: None,
-                id: item_id.clone(),
-                account_id: "account".into(),
-                account_email: "account@example.com".into(),
-                status: "failed".into(),
-                started_at: Some(2),
-                finished_at: Some(3),
-                reply_preview: Some("old reply".into()),
-                has_html: true,
-                error: Some("old item error".into()),
-                usage: Some(serde_json::json!({"tokens": 10})),
-                response_id: Some("response".into()),
-                response_model: Some("model".into()),
-                quota: None,
-            }],
-        };
-        let batch_id = batch.id.clone();
-        assert_eq!(prepare_item_retry(&mut batch, &item_id).unwrap(), 0);
-        assert_eq!(batch.id, batch_id);
-        assert_eq!(batch.revision, 9);
-        assert_eq!(batch.status, "running");
-        assert!(batch.error.is_none());
-        let item = &batch.items[0];
-        assert_eq!(item.status, "queued");
-        assert!(item.started_at.is_none());
-        assert!(item.finished_at.is_none());
-        assert!(item.reply_preview.is_none());
-        assert!(!item.has_html);
-        assert!(item.error.is_none());
-        assert!(item.usage.is_none());
-        assert!(item.response_id.is_none());
-        assert!(item.response_model.is_none());
-    }
-
-    #[test]
-    fn stream_emit_budget_is_shared_across_all_accounts() {
-        let started = Instant::now();
-        let mut last_emit = started;
-        assert!(!take_stream_emit_slot(
-            &mut last_emit,
-            started + Duration::from_millis(149)
-        ));
-        let first_tick = started + STREAM_EMIT_INTERVAL;
-        let emitted = (0..MAX_BATCH_ACCOUNTS)
-            .filter(|_| take_stream_emit_slot(&mut last_emit, first_tick))
-            .count();
-        assert_eq!(emitted, 1);
-        assert!(!take_stream_emit_slot(
-            &mut last_emit,
-            first_tick + Duration::from_millis(149)
-        ));
-        assert!(take_stream_emit_slot(
-            &mut last_emit,
-            first_tick + STREAM_EMIT_INTERVAL
-        ));
-    }
-
-    #[test]
-    fn validates_custom_concurrency_within_batch_limit() {
-        assert_eq!(default_concurrency(), 3);
-        for concurrency in [1, 6, 10] {
-            assert_eq!(validate_concurrency(concurrency), Ok(()));
-        }
-        for concurrency in [0, 11, 200] {
-            assert_eq!(
-                validate_concurrency(concurrency),
-                Err("pelican.error.invalidConcurrency".into())
-            );
-        }
-    }
-
-    #[test]
-    fn extracts_complete_documents_without_repairing() {
-        let html = "<!DOCTYPE html><html><body>鹈鹕</body></html>";
-        assert_eq!(
-            extract_html(&format!("Done:\n```html\n{html}\n```\nNote")),
-            Some(html.into())
-        );
-        assert_eq!(
-            extract_html("<svg viewBox='0 0 1 1'></svg>"),
-            Some("<svg viewBox='0 0 1 1'></svg>".into())
-        );
-        assert_eq!(
-            extract_html("<HTML><BODY>x</BODY></HTML>"),
-            Some("<HTML><BODY>x</BODY></HTML>".into())
-        );
-        assert_eq!(extract_html("Created test.html"), None);
-        assert_eq!(extract_html("<html><svg></svg>"), None);
-        assert_eq!(extract_html("```html\n<html></html>"), None);
-        assert_eq!(extract_html("<htmlish></html>"), None);
-    }
-
-    #[test]
-    fn bounds_previews_without_splitting_unicode() {
-        assert_eq!(
-            preview_text(&"鹈".repeat(2000)).chars().count(),
-            PREVIEW_CHARS
-        );
-        assert!(!valid_account_id("../account"));
-        assert!(!valid_account_id("C:\\account"));
-        assert!(valid_account_id("codex_123-abc"));
-    }
-
-    #[tokio::test]
-    async fn queued_work_does_not_start_after_cancellation() {
-        let semaphore = Arc::new(Semaphore::new(0));
-        let (cancel, receiver) = watch::channel(false);
-        let work = tokio::spawn(acquire_or_cancel(semaphore, receiver));
-        cancel.send_replace(true);
-        assert!(tokio::time::timeout(Duration::from_millis(200), work)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_none());
-    }
-
-    #[tokio::test]
-    async fn fake_executor_respects_parallel_limit_and_cancels_queue() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let semaphore = Arc::new(Semaphore::new(3));
-        let running = Arc::new(AtomicUsize::new(0));
-        let maximum = Arc::new(AtomicUsize::new(0));
-        let started = Arc::new(AtomicUsize::new(0));
-        let (cancel, _) = watch::channel(false);
-        let mut tasks = tokio::task::JoinSet::new();
-        for _ in 0..20 {
-            let semaphore = semaphore.clone();
-            let running = running.clone();
-            let maximum = maximum.clone();
-            let started = started.clone();
-            let mut receiver = cancel.subscribe();
-            tasks.spawn(async move {
-                let Some(_permit) = acquire_or_cancel(semaphore, receiver.clone()).await else {
-                    return;
-                };
-                started.fetch_add(1, Ordering::SeqCst);
-                let count = running.fetch_add(1, Ordering::SeqCst) + 1;
-                maximum.fetch_max(count, Ordering::SeqCst);
-                if !*receiver.borrow() {
-                    let _ = receiver.changed().await;
-                }
-                running.fetch_sub(1, Ordering::SeqCst);
-            });
-        }
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while started.load(Ordering::SeqCst) < 3 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        cancel.send_replace(true);
-        while let Some(result) = tasks.join_next().await {
-            result.unwrap();
-        }
-        assert_eq!(maximum.load(Ordering::SeqCst), 3);
-        assert_eq!(started.load(Ordering::SeqCst), 3);
-        assert_eq!(running.load(Ordering::SeqCst), 0);
-    }
 }

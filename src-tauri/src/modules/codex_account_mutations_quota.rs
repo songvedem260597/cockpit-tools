@@ -1,6 +1,36 @@
 // Codex 账号模块：Account metadata mutations, OAuth binding and quota auto-switch alerts。
 // 通过 include! 保持原 modules::codex_account 作用域，完整保留私有调用关系。
 include!("codex_account_api_key_edit.rs");
+
+/// WorkBuddy credits are not Codex quota windows. Merge only the stale quota
+/// fields against the latest durable account, never a caller's older metadata.
+pub(crate) fn clear_workbuddy_codex_quota(original: &CodexAccount) -> Result<(), String> {
+    let _guard = CODEX_ACCOUNT_MUTATION_LOCK
+        .lock()
+        .map_err(|_| "CODEX_QUOTA_WRITE_LOCK_POISONED".to_string())?;
+    let mut current = load_account_checked(&original.id)?
+        .ok_or_else(|| "CODEX_STALE_ACCOUNT".to_string())?;
+    if !is_workbuddy_upstream_provider(&current)
+        || current.token_generation != original.token_generation
+        || current.api_credential_ref != original.api_credential_ref
+    {
+        return Err("CODEX_STALE_QUOTA_REQUEST".to_string());
+    }
+    let changed = current.quota.is_some()
+        || current.quota_error.is_some()
+        || current.team_quota_history.is_some()
+        || current.usage_updated_at.is_some();
+    if changed {
+        current.quota = None;
+        current.quota_error = None;
+        current.team_quota_history = None;
+        current.usage_updated_at = None;
+        save_account_with_tombstone_guard(&current)?;
+        crate::modules::codex_quota_sync::publish(&current);
+    }
+    Ok(())
+}
+
 /// 从本地文件导入 Codex 账号（支持多种 JSON 格式）
 pub async fn import_from_files(file_paths: Vec<String>) -> Result<CodexFileImportResult, String> {
     use std::path::Path;
@@ -244,15 +274,29 @@ fn apply_account_note_update(account: &mut CodexAccount, update: CodexAccountNot
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchThresholdUpdate {
+    Global,
+    Custom([u8; 2]),
+}
+
 pub fn update_account_note(
     account_id: &str,
     update: CodexAccountNoteUpdate,
     chatgpt_account_id: Option<String>,
+    switch_thresholds: Option<SwitchThresholdUpdate>,
 ) -> Result<CodexAccount, String> {
     let mut account =
         load_account(account_id).ok_or_else(|| format!("账号不存在: {}", account_id))?;
 
     apply_account_note_update(&mut account, update);
+    if let Some(change) = switch_thresholds {
+        account.auto_switch_thresholds = match change {
+            SwitchThresholdUpdate::Global => None,
+            SwitchThresholdUpdate::Custom(values) => Some(values.map(|v| v.min(100))),
+        };
+    }
     let previous_chatgpt_account_id = account.account_id.clone();
     if let Some(chatgpt_account_id) = chatgpt_account_id {
         if !is_opaque_access_token(&account.tokens.access_token)
@@ -421,6 +465,7 @@ pub async fn update_api_key_bound_oauth_account(
         let codex_home = get_codex_home();
         crate::modules::codex_local_access::stop_provider_gateways_for_profile(&codex_home).await;
         write_prepared_account_bundle_to_dir(&codex_home, &account)?;
+        activate_provider_gateway_after_switch_if_needed(&codex_home, &account, None).await?;
     }
 
     Ok(account)
@@ -471,10 +516,32 @@ async fn update_api_key_bound_oauth_account_with_bound(
             &account,
             &bound_oauth_account,
         )?;
-        activate_provider_gateway_after_switch_if_needed(&codex_home, &account).await?;
+        activate_provider_gateway_after_switch_if_needed(
+            &codex_home,
+            &account,
+            Some(&bound_oauth_account),
+        )
+        .await?;
     }
 
     Ok(account)
+}
+
+// Both callers run on the blocking pool. Finish the same profile projection as a
+// switch, without starting a sidecar or touching the global API service.
+fn project_edited_provider(home: &Path, account: &CodexAccount) -> Result<(), String> {
+    let oauth = load_optional_bound_oauth_account_for_api_key(account)?;
+    if let Some(bound) = oauth.as_ref() {
+        write_api_key_account_bundle_with_oauth_to_dir(home, account, bound)?;
+    } else {
+        write_prepared_account_bundle_to_dir(home, account)?;
+    }
+    if crate::modules::codex_local_access::account_requires_provider_gateway(account) {
+        tauri::async_runtime::block_on(activate_provider_gateway_after_switch_if_needed(
+            home, account, oauth.as_ref(),
+        ))?;
+    }
+    Ok(())
 }
 
 pub fn update_api_key_credentials(
@@ -567,7 +634,7 @@ pub fn update_api_key_credentials(
     }
     if was_current {
         let codex_home = get_codex_home();
-        write_account_bundle_to_dir(&codex_home, &account)?;
+        project_edited_provider(&codex_home, &account)?;
     }
     commit_api_key_credential_index(&old_id, &account)?;
 
@@ -641,7 +708,7 @@ pub fn sync_api_key_provider_accounts(
         .iter()
         .find(|account| current_account_id.as_deref() == Some(account.id.as_str()))
     {
-        write_account_bundle_to_dir(&get_codex_home(), current_account)?;
+        project_edited_provider(&get_codex_home(), current_account)?;
     }
 
     Ok(updated_accounts.len())
@@ -676,9 +743,20 @@ pub fn update_account_egress_proxy(
     }
     if disabled && egress_proxy_url.is_some() { return Err("PROXY_INVALID_URL".into()); }
     account.egress_proxy_disabled = disabled;
+    account.egress_proxy_client_defaults = false;
     let normalized = normalize_optional_value(egress_proxy_url);
     account.egress_proxy_url = normalized.as_deref()
         .map(crate::modules::codex_proxy_runtime::normalize_binding).transpose()?;
+    save_account(&account)?;
+    Ok(account)
+}
+
+pub fn update_account_client_proxy_defaults(account_id: &str) -> Result<CodexAccount, String> {
+    let mut account = load_account(account_id).ok_or("PROXY_ACCOUNT_NOT_FOUND")?;
+    if !crate::modules::codex_account_proxy::eligible(&account) { return Err("PROXY_ACCOUNT_UNSUPPORTED".into()); }
+    account.egress_proxy_url = None;
+    account.egress_proxy_disabled = false;
+    account.egress_proxy_client_defaults = true;
     save_account(&account)?;
     Ok(account)
 }
@@ -1000,7 +1078,13 @@ fn pick_quota_alert_recommendation(
     pick_best_candidate(candidates)
 }
 
-pub fn pick_auto_switch_target_if_needed() -> Result<Option<CodexAccount>, String> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CodexAutoSwitchSelection {
+    pub current_id: String,
+    pub target_id: String,
+}
+
+pub(crate) fn pick_auto_switch_target_if_needed() -> Result<Option<CodexAutoSwitchSelection>, String> {
     // 平台在「平台布局」中被禁用时不自动切号
     if !crate::modules::tray_layout::is_platform_enabled("codex") {
         return Ok(None);
@@ -1054,6 +1138,8 @@ pub fn pick_auto_switch_target_if_needed() -> Result<Option<CodexAccount>, Strin
             None => return Ok(None),
         };
 
+        let global = (primary_threshold, secondary_threshold);
+        let (primary_threshold, secondary_threshold) = switch_order::limits(current, global);
         let current_metrics = extract_quota_metrics(current);
         if current_metrics.is_empty() {
             return Ok(None);
@@ -1070,9 +1156,7 @@ pub fn pick_auto_switch_target_if_needed() -> Result<Option<CodexAccount>, Strin
             .iter()
             .filter(|account| monitored_account_ids.contains(&account.id))
             .filter(|account| account.id != current_id)
-            .filter_map(|account| {
-                build_switch_candidate(account, primary_threshold, secondary_threshold)
-            })
+            .filter_map(|account| switch_order::eligible(account, global))
             .collect();
 
         if candidates.is_empty() {
@@ -1083,7 +1167,10 @@ pub fn pick_auto_switch_target_if_needed() -> Result<Option<CodexAccount>, Strin
             return Ok(None);
         }
 
-        Ok(pick_best_candidate(candidates))
+        Ok(switch_order::pick(candidates, &cfg.codex_auto_switch_order).map(|target| CodexAutoSwitchSelection {
+            current_id,
+            target_id: target.id,
+        }))
     })();
 
     CODEX_AUTO_SWITCH_IN_PROGRESS.store(false, Ordering::SeqCst);
@@ -1124,6 +1211,15 @@ pub fn run_quota_alert_if_needed(
         return Ok(None);
     }
 
+    let recommendation = pick_quota_alert_recommendation(
+        &accounts,
+        &current_id,
+        primary_threshold,
+        secondary_threshold,
+    );
+    if recommendation.is_none() {
+        return Ok(None);
+    }
     let now = chrono::Utc::now().timestamp();
     let cooldown_key =
         build_quota_alert_cooldown_key(&current_id, primary_threshold, secondary_threshold);
@@ -1131,12 +1227,6 @@ pub fn run_quota_alert_if_needed(
         return Ok(None);
     }
 
-    let recommendation = pick_quota_alert_recommendation(
-        &accounts,
-        &current_id,
-        primary_threshold,
-        secondary_threshold,
-    );
     let lowest_percentage = low_models.iter().map(|(_, pct)| *pct).min().unwrap_or(0);
     let api_key_label = crate::modules::i18n::translate(
         &crate::modules::config::get_user_config().language,

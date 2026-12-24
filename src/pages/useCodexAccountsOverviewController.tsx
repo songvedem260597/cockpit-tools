@@ -1,17 +1,17 @@
+import { acpSource } from '../services/acpCodexService';
 import { formatOpenAIUsageMoney, currentOpenAIUsageState, isOpenAIOfficialUsageAccount } from "../utils/openaiOfficialUsage";
 import { codexOverviewMutableAccountIds } from "../utils/chatgptPlanOverview";
 import { resolveCodexAccountDisplayName } from "../utils/codexAccountDisplayName";
 import { useEffect, useMemo, useCallback, useRef, type MouseEvent as ReactMouseEvent } from "react";
 import { RefreshCw, RotateCw } from "lucide-react";
 import { CodexResetCreditExpiry } from '../components/CodexResetCreditExpiry';
-import { CodexResetAutomationStatus } from '../components/codex/CodexResetAutomation';
 import * as codexService from "../services/codexService";
 import * as codexLocalAccessService from "../services/codexLocalAccessService";
 import { type CodexAccountGroup } from "../services/codexAccountGroupService";
-import { hasCodexAccountStructure, hasCodexAccountName, isCodexApiKeyAccount, isCodexChatgptPlanAccount, isCodexAgentIdentityAccount, isCodexWebSessionAccount, isCodexNewApiAccount, isCodexTeamLikePlan } from "../types/codex";
+import { hasCodexAccountStructure, hasCodexAccountName, isCodexApiKeyAccount, isCodexChatgptPlanAccount, isCodexAgentIdentityAccount, isCodexNewApiAccount, isCodexTeamLikePlan } from "../types/codex";
 import { summarizeCodexQuotaErrorMessage } from "../utils/codexQuotaError";
 import { buildCodexAccountPresentation } from "../presentation/platformAccountPresentation";
-import { formatCodexWindowStatsText } from "../utils/codexWindowStats";
+import { formatCodexWindowStatsText, hasVisibleCodexWindowStats } from "../utils/codexWindowStats";
 import { useCodexAccountWindowStats } from "../hooks/useCodexAccountWindowStats";
 import { type CodexLaunchPreviewAction, type CodexLaunchPreviewSummary } from "../components/codex/CodexLaunchPreviewModal";
 import { CodexImageModelSelect } from "../components/CodexImageModelConfig";
@@ -24,6 +24,7 @@ import { CODEX_API_SERVICE_BIND_ID } from "../types/instance";
 import { createCodexOverviewAccountComparator, filterAndSortCodexOverviewAccounts, writeCodexCustomSortActive, writeCodexCustomSortOrder } from "../utils/codexAccountOverview";
 import { buildPaginatedGroups, buildPaginationPageSizeStorageKey, isEveryIdSelected, usePagination } from "../hooks/usePagination";
 import { formatCockpitApiInteger, formatCockpitApiTokenCount, getCodexAccountNoteTitle, isPendingOAuthCodexAccount, resolveApiKeyUsageMode, shouldAutoHideBatchDeleteJob } from "./codexAccountsControllerModel";
+import { useRemotePlatformContext } from "../hooks/useRemotePlatformContext";
 import type { useCodexAccountsBaseController } from "./useCodexAccountsBaseController";
 import type { useCodexAccountsOAuthController } from "./useCodexAccountsOAuthController";
 import type { useCodexAccountsAccessController } from "./useCodexAccountsAccessController";
@@ -260,9 +261,13 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
     untaggedKey,
     visibleApiKeyAccountIds,
   } = context;
-  const overviewCurrentAccountId = localAccessLaunchCurrent
+  const localOverviewCurrentAccountId = localAccessLaunchCurrent
       ? null
       : (currentAccount?.id ?? null);
+  const remoteCodexCtx = useRemotePlatformContext("codex", localOverviewCurrentAccountId);
+  const overviewCurrentAccountId = remoteCodexCtx.isRemote
+      ? remoteCodexCtx.remoteActiveAccountId
+      : localOverviewCurrentAccountId;
 
   
     const sessionWindowStats = useCodexAccountWindowStats(
@@ -287,11 +292,11 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
             (item.key === "primary"
               ? accountStats.primary
               : accountStats.secondary);
-          if (!stats) return item;
+          if (!stats || !hasVisibleCodexWindowStats(stats)) return item;
           const windowStatsText = formatCodexWindowStatsText(stats);
           const hint = t(
             "codex.quota.windowStatsHint",
-            "从本窗口满额到现在，该账号走 API 服务的请求数、token 和账号计费",
+            "本额度窗口内经由 API 服务的请求数、Token 和估算用量价值",
           );
           return {
             ...item,
@@ -346,9 +351,7 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
           : null;
   
         return {
-          badgeLabel:
-            account.plan_type?.trim() ||
-            (isApiKey ? providerName : presentation.planLabel),
+          badgeLabel: presentation.planLabel,
           contextText: isApiKey
             ? providerName
             : [meta.accountContextText, meta.signedInWithText]
@@ -485,7 +488,10 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
           description: accountIssue.displayText,
           actionLabel: t("common.detail", "详情"),
           onAction: () => {
-            openQuotaErrorDetail(accountName, accountIssue.rawMessage);
+            openQuotaErrorDetail(accountName, accountIssue.rawMessage, accountIssue.displayText, undefined, undefined, {
+              id: account.id,
+              timestamp: account.requires_reauth ? account.token_updated_at : account.quota_error?.timestamp,
+            });
           },
         });
       }
@@ -511,7 +517,9 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
         });
       }
   
-      if (localAccessAccountIdSet.has(account.id)) {
+      const platform = acpSource(account);
+      const memberId = platform ? platform.platform + "-oauth:" + platform.sourceId : account.id;
+      if (localAccessAccountIdSet.has(memberId)) {
         actions.push({
           id: "api-service-membership",
           label: t("codex.localAccess.removeAction", "移除 API 服务"),
@@ -519,10 +527,10 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
           actionLabel: t("codex.localAccess.removeAction", "移除 API 服务"),
           disabled: addingLocalAccessAccountId !== null,
           onAction: async () => {
-            await handleRemoveLocalAccessAccount(account.id);
+            await handleRemoveLocalAccessAccount(memberId);
           },
         });
-      } else if (canDirectlyAddLocalAccessAccount(account)) {
+      } else if (platform || canDirectlyAddLocalAccessAccount(account)) {
         actions.push({
           id: "api-service-membership",
           label: t("codex.localAccess.entryAction", "添加至 API 服务"),
@@ -530,7 +538,7 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
           actionLabel: t("codex.localAccess.entryAction", "添加至 API 服务"),
           disabled: addingLocalAccessAccountId !== null,
           onAction: async () => {
-            await handleAddLocalAccessAccount(account.id);
+            await handleAddLocalAccessAccount(memberId);
           },
         });
       }
@@ -794,6 +802,7 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
             plan_low_first: "planLowFirst",
             expiry_soon_first: "expirySoonFirst",
             five_hour_reset_soon_first: "fiveHourResetSoonFirst",
+            weekly_reset_soon_first: "weeklyResetSoonFirst",
             custom: "custom",
           }[routingStrategy] ?? "auto";
         const requestCount = totals?.requestCount ?? 0;
@@ -828,7 +837,7 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
             {
               label: t("codex.localAccess.routingLabel", "调度策略"),
               value: t(
-                `codex.localAccess.routingStrategy.${routingTranslationKey}`,
+                routingStrategy === "weekly_reset_soon_first" ? "common.weeklyResetSoonFirst" : `codex.localAccess.routingStrategy.${routingTranslationKey}`,
                 routingStrategy,
               ),
             },
@@ -1052,8 +1061,8 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
     );
   
     const filteredAccounts = useMemo(
-      () =>
-        filterAndSortCodexOverviewAccounts({
+      () => {
+        const sorted = filterAndSortCodexOverviewAccounts({
           accounts: overviewAccounts,
           groups: codexGroups,
           searchQuery,
@@ -1065,7 +1074,14 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
             resolvePresentation(account).displayName,
           compareAccounts: compareAccountsBySort,
           isAbnormalAccount,
-        }),
+        });
+        if (remoteCodexCtx.isRemote && remoteCodexCtx.bindingFilter === "bound") {
+          return sorted.filter((account) =>
+            remoteCodexCtx.boundAccountIds.has(account.id),
+          );
+        }
+        return sorted;
+      },
       [
         activeGroupId,
         codexGroups,
@@ -1074,6 +1090,9 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
         groupFilter,
         isAbnormalAccount,
         overviewAccounts,
+        remoteCodexCtx.bindingFilter,
+        remoteCodexCtx.boundAccountIds,
+        remoteCodexCtx.isRemote,
         resolvePresentation,
         searchQuery,
         tagFilter,
@@ -1442,7 +1461,7 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
         await refreshAccountsAfterBatchDelete();
       } catch (error) {
         setMessage({
-          text: t("codex.batchDelete.actionFailed", {
+          text: t("common.recycleJob.actionFailed", {
             error: String(error),
           }),
           tone: "error",
@@ -1467,7 +1486,7 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
         );
       } catch (error) {
         setMessage({
-          text: t("codex.batchDelete.actionFailed", {
+          text: t("common.recycleJob.actionFailed", {
             error: String(error),
           }),
           tone: "error",
@@ -1488,7 +1507,7 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
         setBatchDeleteJob(job);
       } catch (error) {
         setMessage({
-          text: t("codex.batchDelete.actionFailed", {
+          text: t("common.recycleJob.actionFailed", {
             error: String(error),
           }),
           tone: "error",
@@ -1509,7 +1528,7 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
         setBatchDeleteJob(null);
       } catch (error) {
         setMessage({
-          text: t("codex.batchDelete.actionFailed", {
+          text: t("common.recycleJob.actionFailed", {
             error: String(error),
           }),
           tone: "error",
@@ -1690,11 +1709,13 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
       const isResetting = resettingResetCreditAccountId === account.id;
       const isDisabled = isResetting;
       if (mode === 'expiry') {
+        const emptyHintKey = availableCount === 0 ? 'codex.resetAutomation.noCredits' : 'codex.quota.resetCreditTimeUnknown';
+        const emptyHintText = t(emptyHintKey);
         return (
           <div className="codex-account-reset-expiry-line">
             {displayCount > 0 ? <CodexResetCreditExpiry key={account.id} accountId={account.id} quota={account.quota}
               disabled={isDisabled} onClick={() => openResetCreditConfirmModal(account)} />
-              : <span className="reset-automation-hint">{t(availableCount === 0 ? 'codex.resetAutomation.noCredits' : 'codex.quota.resetCreditTimeUnknown')}</span>}
+              : <span className="codex-reset-credit-empty-hint" title={emptyHintText}>{emptyHintText}</span>}
           </div>
         );
       }
@@ -1721,7 +1742,6 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
               <RotateCw size={13} />
             )}
             {t("codex.quota.resetCredits", { count: displayCount })}
-            {!isCodexWebSessionAccount(account) && <CodexResetAutomationStatus accountId={account.id} />}
           </button>
         </div>
       );

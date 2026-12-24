@@ -142,3 +142,5 @@ export function getCheckinStreak(account: CodebuddyCnAccount): number | null {
 export function getLastCheckinTime(account: CodebuddyCnAccount): number | null {
   return account.last_checkin_time ?? null;
 }
+
+export { resolveCodebuddySuiteTierBadgeClass as getCodebuddyTierBadgeClass } from './codebuddy-suite';

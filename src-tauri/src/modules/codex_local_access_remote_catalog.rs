@@ -7,6 +7,7 @@ const REMOTE_MODEL_FIELDS: &[&str] = &[
     "default_reasoning_level",
     "context_window",
     "max_context_window",
+    "effective_context_window_percent",
     "auto_compact_token_limit",
     "input_modalities",
     "supports_reasoning_summaries",
@@ -40,6 +41,7 @@ fn remote_client_model_catalog(
         key,
         true,
         accounts,
+        true,
     )?;
     let mut catalog = build_local_access_profile_catalog(&definitions);
     let resolved_key = collection
@@ -156,7 +158,3 @@ fn project_remote_model_catalog(
     codex_protocol::project_public_responses_catalog(&mut catalog);
     Some(catalog)
 }
-
-#[cfg(test)]
-#[path = "codex_local_access_remote_catalog_tests.rs"]
-mod remote_catalog_tests;

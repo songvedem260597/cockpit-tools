@@ -41,15 +41,19 @@ export const DEEPSEEK_CODEX_VISION_MODEL_CATALOG = [
 ] as const;
 export const OPENCODE_GO_API_PROVIDER_ID = "opencode_go";
 export const OPENCODE_GO_API_BASE_URL = opencodeGoCatalog.baseUrls[0];
+export const OLLAMA_LOCAL_API_PROVIDER_ID = "ollama_local";
+const OLLAMA_LOCAL_BASE_URLS = ["http://127.0.0.1:11434/v1", "http://localhost:11434/v1", "http://[::1]:11434/v1"];
+export const OLLAMA_CLOUD_API_PROVIDER_ID = "ollama_cloud";
 export const MINIMAX_API_PROVIDER_ID = "minimax";
 export const MINIMAX_EN_API_PROVIDER_ID = "minimax_en";
 export const MINIMAX_CODEX_MODEL_CATALOG = [
   "MiniMax-M3",
   "MiniMax-M3.1-Flash",
+  "MiniMax-M4",
   "MiniMax-M2.7",
 ] as const;
 /** MiniMax models whose published input modalities include images. */
-export const MINIMAX_CODEX_VISION_MODEL_CATALOG = ["MiniMax-M3", "MiniMax-M3.1-Flash"] as const;
+export const MINIMAX_CODEX_VISION_MODEL_CATALOG = ["MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M4"] as const;
 /** OpenCode Go models exposed through its OpenAI-compatible chat completions API. */
 export const OPENCODE_GO_CODEX_MODEL_CATALOG = [...opencodeGoCatalog.legacyModels, opencodeGoCatalog.imageModel];
 
@@ -71,6 +75,19 @@ export const CODEX_API_PROVIDER_PRESETS: readonly CodexApiProviderPreset[] = [
     website:
       "https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/codex",
     isOfficial: true,
+  },
+  {
+    id: OLLAMA_LOCAL_API_PROVIDER_ID,
+    name: "Ollama",
+    baseUrls: OLLAMA_LOCAL_BASE_URLS,
+    website: "https://docs.ollama.com/api/openai-compatibility",
+  },
+  {
+    id: OLLAMA_CLOUD_API_PROVIDER_ID,
+    name: "Ollama Cloud",
+    baseUrls: ["https://ollama.com/v1"],
+    website: "https://docs.ollama.com/cloud",
+    apiKeyUrl: "https://ollama.com/settings/keys",
   },
   {
     id: DEEPSEEK_API_PROVIDER_ID,
@@ -197,20 +214,20 @@ export const CODEX_API_PROVIDER_PRESETS: readonly CodexApiProviderPreset[] = [
     apiKeyUrl: "https://opencode.ai/auth",
   },
   {
-    id: "uberllm",
-    name: "UberLLM",
-    baseUrls: ["https://api.uberllm.dev/v1"],
-    modelCatalog: ["deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3", "anthropic/claude-sonnet-4.6"],
-    website: "https://uberllm.dev/",
-    apiKeyUrl: "https://uberllm.dev/signup",
+    id: "requesty",
+    name: "Requesty",
+    baseUrls: ["https://router.requesty.ai/v1"],
+    modelCatalog: ["openai/gpt-6.1-terra", "openai/gpt-5.4"],
+    website: "https://www.requesty.ai/",
+    apiKeyUrl: "https://app.requesty.ai/api-keys",
   },
   {
-    id: "runcrate",
-    name: "Runcrate",
-    baseUrls: ["https://api.runcrate.ai/v1"],
-    modelCatalog: ["zai-org/GLM-5.3", "deepseek-ai/DeepSeek-V4.1-Flash"],
-    website: "https://www.runcrate.ai/",
-    apiKeyUrl: "https://www.runcrate.ai/dashboard/api-keys",
+    id: "teamorouter",
+    name: "TeamoRouter",
+    baseUrls: ["https://api.teamorouter.com/v1"],
+    modelCatalog: ["gpt-6.2-astra", "gpt-6.2-sol"],
+    website: "https://teamorouter.com/",
+    apiKeyUrl: "https://teamorouter.com/dashboard?tab=api-keys",
   },
   {
     id: "aicodemirror",
@@ -333,7 +350,7 @@ export const CODEX_API_PROVIDER_PRESETS: readonly CodexApiProviderPreset[] = [
   {
     id: MINIMAX_API_PROVIDER_ID,
     name: "MiniMax",
-    baseUrls: ["https://api.minimaxi.com/v1"],
+    baseUrls: ["https://api.minimaxi.com/v1", "https://api.minimax.cn/v1"],
     modelCatalog: [...MINIMAX_CODEX_MODEL_CATALOG],
     visionModelCatalog: [...MINIMAX_CODEX_VISION_MODEL_CATALOG],
     website: "https://platform.minimaxi.com/docs",
@@ -416,6 +433,133 @@ export const CODEX_API_PROVIDER_PRESETS: readonly CodexApiProviderPreset[] = [
     baseUrls: ["https://api.therouter.ai/v1"],
     website: "https://therouter.ai/",
   },
+  {
+    id: "atlascloud",
+    name: "Atlas Cloud",
+    baseUrls: ["https://api.atlascloud.ai/v1"],
+    modelCatalog: ["openai/gpt-6.1-terra", "deepseek-ai/deepseek-v4-flash"],
+    website: "https://www.atlascloud.ai/",
+    apiKeyUrl: "https://console.atlascloud.ai/api-keys",
+  },
+  {
+    id: "trustedrouter",
+    name: "TrustedRouter",
+    baseUrls: ["https://api.trustedrouter.com/v1"],
+    modelCatalog: ["openai/gpt-6.1-terra", "deepseek/deepseek-v4-flash"],
+    website: "https://trustedrouter.com/",
+    apiKeyUrl: "https://trustedrouter.com/console/api-keys",
+  },
+  {
+    id: "aigrow",
+    name: "AIGROW",
+    baseUrls: ["https://aigrow.gg/v1"],
+    modelCatalog: [
+      "gpt-6.2-sol",
+      "gpt-6.3-astra",
+      "gpt-6.2-astra",
+      "gpt-6-astra",
+      "gpt-6.1-sol",
+      "gpt-6.1-terra",
+      "gpt-6-luna",
+    ],
+    website: "https://aigrow.gg/ai-api",
+    apiKeyUrl: "https://aigrow.gg/dashboard/api",
+  },
+  {
+    id: "lazu",
+    name: "Lazu",
+    baseUrls: ["https://api.lazu.ai/v1"],
+    modelCatalog: ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra"],
+    website: "https://lazu.ai/",
+    apiKeyUrl: "https://lazu.ai/console/token",
+  },
+  {
+    id: "worldrouter",
+    name: "WorldRouter",
+    baseUrls: ["https://inference-api.worldrouter.ai/v1"],
+    modelCatalog: ["gpt-5.4", "gpt-6.2-astra"],
+    website: "https://www.worldrouter.ai/",
+    apiKeyUrl: "https://www.worldrouter.ai/dashboard/api-keys",
+  },
+  {
+    id: "onomeo",
+    name: "onomeo",
+    baseUrls: ["https://onomeo.com/v1"],
+    modelCatalog: ["gpt-6.2-sol", "gpt-6.2-astra"],
+    website: "https://onomeo.com/",
+    apiKeyUrl: "https://onomeo.com/dashboard",
+  },
+  {
+    id: "llmtr",
+    name: "LLMTR",
+    baseUrls: ["https://llmtr.com/v1"],
+    modelCatalog: [
+      "openai/gpt-6.2-sol",
+      "openai/gpt-6.2-astra",
+      "openai/gpt-6.1-terra",
+      "openai/gpt-6-luna",
+    ],
+    website: "https://llmtr.com/",
+    apiKeyUrl: "https://llmtr.com/dashboard/keys",
+  },
+  {
+    id: "morse",
+    name: "Morse",
+    baseUrls: ["https://inference.trymorse.ai/v1"],
+    modelCatalog: [
+      "deepseek/deepseek-v4.1-flash",
+      "z-ai/glm-5.3-uncensored",
+      "z-ai/glm-5.3",
+      "deepseek/deepseek-v4-pro-0813",
+      "qwen/qwen3-coder",
+    ],
+    website: "https://trymorse.ai/inference",
+    apiKeyUrl: "https://console.trymorse.ai",
+  },
+  {
+    id: "impact-relay",
+    name: "Impact Relay",
+    baseUrls: ["https://api.impact-relay.com/v1"],
+    modelCatalog: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"],
+    website: "https://impact-relay.com",
+    apiKeyUrl: "https://impact-relay.com/api-keys",
+  },
+  {
+    id: "topxai",
+    name: "TopxAI",
+    baseUrls: ["https://api.topxai.xyz/v1"],
+    modelCatalog: ["topx-arc", "topx-orb", "topx-pip"],
+    website: "https://api.topxai.xyz/",
+    apiKeyUrl: "https://api.topxai.xyz/keys",
+  },
+  {
+    id: "ruapi",
+    name: "RuAPI",
+    baseUrls: ["https://www.ruapi.ai/v1"],
+    modelCatalog: ["gpt-6-luna", "gpt-6.2-sol"],
+    website: "https://www.ruapi.ai/",
+    apiKeyUrl: "https://www.ruapi.ai/register?lng=en",
+  },
+  {
+    id: "infer",
+    name: "Infer by Flow7",
+    baseUrls: ["https://infer.flow7.org/v1"],
+    modelCatalog: [
+      "infer/gpt-6.2-sol:low-cost",
+      "infer/gpt-6.2-astra:low-cost",
+      "infer/gpt-6.1-terra:low-cost",
+    ],
+    website: "https://infer.flow7.org",
+    apiKeyUrl: "https://infer.flow7.org/app#/keys",
+  },
+  {
+    id: "brocoding",
+    name: "Brocoding",
+    baseUrls: ["https://brocod.ing/v1"],
+    modelCatalog: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"],
+    website: "https://brocod.ing",
+    apiKeyUrl: "https://brocod.ing/keys",
+  },
 ];
 
 function normalizeCodexProviderBaseUrl(value: string): string | null {
@@ -452,6 +596,13 @@ export function findCodexApiProviderPresetByBaseUrl(
       ),
     ) ?? null
   );
+}
+
+export function resolveOllamaLocalPlaceholderKey(rawBaseUrl: string): string {
+  const baseUrl = normalizeCodexProviderBaseUrl(rawBaseUrl);
+  if (!baseUrl || !OLLAMA_LOCAL_BASE_URLS.includes(baseUrl)) return "";
+  // Ollama ignores the token. Keep the placeholder specific to the endpoint because Codex accounts are keyed by token.
+  return `cockpit-ollama-local-${new URL(baseUrl).hostname.replace(/[^a-z0-9.]+/g, "-")}`;
 }
 
 export function isCockpitApiProviderBaseUrl(rawBaseUrl: string): boolean {

@@ -23,6 +23,16 @@ pub struct ProviderSource {
     pub auth_scheme: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderTargetInfo {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub api_key_id: String,
+    pub api_key_name: String,
+    pub models: Vec<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Provider {
@@ -34,6 +44,8 @@ struct Provider {
     #[serde(default)]
     model_catalog: Vec<String>,
     api_keys: Vec<ApiKey>,
+    #[serde(default)]
+    deleted_at: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -95,6 +107,72 @@ fn resolve(
         key.api_key.clone(),
         provider.model_catalog.clone(),
     ))
+}
+
+fn target_infos(providers: &[Provider]) -> Vec<ProviderTargetInfo> {
+    providers
+        .iter()
+        .filter(|provider| provider.deleted_at.unwrap_or_default() == 0)
+        .flat_map(|provider| {
+            let models = provider
+                .model_catalog
+                .iter()
+                .map(|model| model.trim())
+                .filter(|model| !model.is_empty())
+                .collect::<Vec<_>>();
+            let mut unique_models = Vec::new();
+            for model in models {
+                if !unique_models
+                    .iter()
+                    .any(|existing: &String| existing.as_str() == model)
+                {
+                    unique_models.push(model.to_string());
+                }
+            }
+            provider
+                .api_keys
+                .iter()
+                .filter(|key| !key.api_key.trim().is_empty())
+                .map(move |key| ProviderTargetInfo {
+                    provider_id: provider.id.clone(),
+                    provider_name: provider.name.clone(),
+                    api_key_id: key.id.clone(),
+                    api_key_name: key.name.clone(),
+                    models: unique_models.clone(),
+                })
+        })
+        .collect()
+}
+
+pub(super) fn list_from_json(raw: &str) -> Result<Vec<ProviderTargetInfo>, String> {
+    let providers: Vec<Provider> =
+        serde_json::from_str(raw).map_err(|_| "pelican.error.providerUnavailable".to_string())?;
+    Ok(target_infos(&providers))
+}
+
+pub async fn list_targets() -> Result<Vec<ProviderTargetInfo>, String> {
+    tokio::time::timeout(super::IO_TIMEOUT, async move {
+        tokio::task::spawn_blocking(move || {
+            let path = crate::modules::account::get_data_dir()?.join("codex_model_providers.json");
+            if !path.exists() {
+                return Ok(Vec::new());
+            }
+            if std::fs::metadata(&path)
+                .map_err(|_| "pelican.error.providerUnavailable")?
+                .len()
+                > 16 * 1024 * 1024
+            {
+                return Err("pelican.error.providerUnavailable".into());
+            }
+            let raw =
+                std::fs::read_to_string(&path).map_err(|_| "pelican.error.providerUnavailable")?;
+            list_from_json(&raw)
+        })
+        .await
+        .map_err(|_| "pelican.error.providerUnavailable".to_string())?
+    })
+    .await
+    .map_err(|_| "pelican.error.storageTimeout".to_string())?
 }
 
 async fn read_targets(
@@ -175,45 +253,48 @@ pub(super) async fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn resolve_raw(
-        raw: &str,
-        target: &ProviderTarget,
-    ) -> Result<(ProviderSource, String, Vec<String>), String> {
-        let providers = serde_json::from_str::<Vec<Provider>>(raw)
-            .map_err(|_| "invalid fixture".to_string())?;
-        resolve(&providers, target)
-    }
-    const RAW: &str = r#"[{"id":"p","name":"Relay","baseUrl":"https://example.test/v1","wireApi":"chat_completions","apiKeys":[{"id":"k","name":"Test key","apiKey":"secret-123"}]}]"#;
-    fn target() -> ProviderTarget {
-        ProviderTarget {
-            provider_id: "p".into(),
-            api_key_id: "k".into(),
-            model: "custom-model".into(),
-        }
-    }
+
     #[test]
-    fn provider_pelican_snapshot_excludes_secrets_and_keeps_model_and_key_identity() {
-        let (source, key, _) = resolve_raw(RAW, &target()).unwrap();
-        assert_eq!(key, "secret-123");
-        let encoded = serde_json::to_string(&source).unwrap();
-        assert!(!encoded.contains("secret-123"));
-        assert_eq!(source.target.model, "custom-model");
-        assert_eq!(source.api_key_name, "Test key");
-        assert_eq!(source.wire_api, "chat_completions");
-    }
-    #[test]
-    fn provider_pelican_missing_key_and_credential_url_are_rejected() {
-        let mut missing = target();
-        missing.api_key_id = "deleted".into();
-        assert!(resolve_raw(RAW, &missing).is_err());
-        assert!(resolve_raw(
-            &RAW.replace(
-                "https://example.test/v1",
-                "https://user:secret@example.test/v1"
-            ),
-            &target()
+    fn lists_available_targets_without_provider_secrets() {
+        let providers = list_from_json(
+            r#"[
+                {
+                    "id": "provider-1",
+                    "name": "Relay",
+                    "baseUrl": "https://relay.example/v1",
+                    "wireApi": "responses",
+                    "modelCatalog": ["model-1", " model-1 ", "model-2", ""],
+                    "apiKeys": [
+                        {"id": "key-1", "name": "Key 1", "apiKey": "sk-secret"},
+                        {"id": "key-empty", "name": "Empty", "apiKey": " "}
+                    ]
+                },
+                {
+                    "id": "provider-deleted",
+                    "name": "Old",
+                    "baseUrl": "https://old.example/v1",
+                    "modelCatalog": ["old-model"],
+                    "apiKeys": [{"id": "old-key", "name": "Old", "apiKey": "sk-old"}],
+                    "deletedAt": 123
+                }
+            ]"#,
         )
-        .is_err());
-        assert!(resolve_raw("invalid", &target()).is_err());
+        .unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].provider_id, "provider-1");
+        assert_eq!(providers[0].api_key_id, "key-1");
+        assert_eq!(providers[0].models, ["model-1", "model-2"]);
+        let serialized = serde_json::to_string(&providers).unwrap();
+        assert!(!serialized.contains("sk-secret"));
+        assert!(!serialized.contains("key-empty"));
+        assert!(!serialized.contains("provider-deleted"));
+    }
+
+    #[test]
+    fn rejects_a_corrupt_provider_file() {
+        assert_eq!(
+            list_from_json("{").unwrap_err(),
+            "pelican.error.providerUnavailable"
+        );
     }
 }

@@ -16,6 +16,7 @@ import { createPortal } from 'react-dom';
 import { listen } from '@tauri-apps/api/event';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { ExportJsonModal } from './ExportJsonModal';
+import { SingleSelectDropdown } from './SingleSelectDropdown';
 import { useExportJsonModal } from '../hooks/useExportJsonModal';
 import { useEscCloseTopmost } from '../hooks/useEscClose';
 import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
@@ -41,6 +42,7 @@ import {
   AutoBackupMode,
   AutoBackupSettings,
   autoBackupModeToSelection,
+  backupMaintenanceWarning,
   cancelBackupDirectoryChange,
   cleanupAutoBackupFiles,
   cleanupBehaviorBackups,
@@ -77,13 +79,14 @@ const DEFAULT_TRANSFER_SELECTION: DataTransferSelection = {
 };
 
 const BACKUP_FILE_NAME_REGEX =
-  /^cockpit_(auto|manual)_backup_(full|accounts|config)_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:_mfa-pending)?\.(json|zip)$/i;
+  /^cockpit_(auto|manual)_backup_(full|accounts|config)_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:_token-refresh-[a-f0-9-]{36})?(?:_mfa-pending)?\.(json|zip)$/i;
 
 const BACKUP_USAGE_SOURCE_ORDER = [
   'scheduled',
   'claude',
   'codex',
   'workbuddy',
+  'workbuddy_ai',
   'minimaxcode',
   'codebuddy',
   'trae',
@@ -135,8 +138,11 @@ function hasSelection(selection: DataTransferSelection): boolean {
   return selection.includeAccounts || selection.includeConfig;
 }
 
-function firstAccountImportError(result: DataTransferImportResult): string | null {
-  return result.account_result?.details.find((detail) => detail.error)?.error ?? null;
+function accountImportErrors(result: DataTransferImportResult, t: Parameters<typeof getPlatformLabel>[1]): string {
+  return result.account_result?.details
+    .filter((detail) => detail.error)
+    .map((detail) => `${getPlatformLabel(detail.platform, t)} ${detail.error}`)
+    .join('\n') ?? '';
 }
 
 function parseManagedBackupMeta(fileName: string): {
@@ -247,7 +253,8 @@ export function SettingsAccountTransferSection({
   const [backupPlatformFilter, setBackupPlatformFilter] = useState<PlatformId | 'all'>('all');
   const [backupRetentionInput, setBackupRetentionInput] = useState('15');
   const [backupDirectorySaving, setBackupDirectorySaving] = useState(false);
-  const [backupCleanupRunning, setBackupCleanupRunning] = useState(false);
+  const [backupCleanup, setBackupCleanup] = useState<'repair' | 'behavior' | null>(null);
+  const backupCleanupRunning = backupCleanup !== null;
   const [backupMigrationPreview, setBackupMigrationPreview] =
     useState<BackupDirectoryMigrationPreview | null>(null);
   const [backupMigrationProgress, setBackupMigrationProgress] =
@@ -404,7 +411,7 @@ export function SettingsAccountTransferSection({
   const buildImportFeedback = useCallback(
     (result: DataTransferImportResult): TransferFeedback => {
       const parts: string[] = [];
-      const accountError = firstAccountImportError(result);
+      const accountError = accountImportErrors(result, t);
 
       if (result.imported_account_count > 0) {
         parts.push(
@@ -517,11 +524,10 @@ export function SettingsAccountTransferSection({
 
         if (!hasAccountsImported && !hasConfigImported) {
           if ((result.account_result?.platform_failed_count ?? 0) > 0) {
-            const firstError = firstAccountImportError(result) ?? t('common.failed');
             setTargetFeedback({
               tone: 'error',
               text: t('common.shared.import.failedMsg', {
-                error: firstError,
+                error: accountImportErrors(result, t) || t('common.failed'),
               }),
             });
             return false;
@@ -534,11 +540,12 @@ export function SettingsAccountTransferSection({
           return false;
         }
 
-        setTargetFeedback(buildImportFeedback(result));
-        if (options.clearJsonInput) {
+        const feedback = buildImportFeedback(result);
+        setTargetFeedback(feedback);
+        if (options.clearJsonInput && feedback.tone === 'success') {
           setJsonInput('');
         }
-        return true;
+        return feedback.tone === 'success';
       } catch (error) {
         const rawError = normalizeError(error);
         setTargetFeedback({
@@ -826,10 +833,10 @@ export function SettingsAccountTransferSection({
           : 'settings.transfer.backup.feedback.runSuccess';
       setBackupFeedback({
         tone: 'success',
-        text: t(feedbackKey, {
+        text: [t(feedbackKey, {
           path: result.path,
           count: result.deleted_files.length,
-        }),
+        }), backupMaintenanceWarning(t, result)].filter(Boolean).join(' · '),
       });
     };
     try {
@@ -1195,17 +1202,19 @@ export function SettingsAccountTransferSection({
   }, [backupDirectorySaving]);
   useEscCloseTopmost(topTransferDialog === 'migrationProgress', closeBackupMigrationProgress, migrationProgressDialogRef);
 
-  const handleCleanupBehaviorBackups = useCallback(async () => {
+  const handleCleanupBehaviorBackups = useCallback(async (repairOnly = false) => {
     if (backupCleanupRunning) return;
-    const confirmed = window.confirm(t('settings.transfer.backup.behaviorCleanupConfirm'));
+    const confirmed = window.confirm(repairOnly
+      ? t('settings.transfer.backup.repairConfirm', { size: formatFileSize(backupUsage?.repair_reclaimable_bytes ?? 0) })
+      : t('settings.transfer.backup.behaviorCleanupConfirm'));
     if (!confirmed) return;
-    setBackupCleanupRunning(true);
+    setBackupCleanup(repairOnly ? 'repair' : 'behavior');
     setBackupFeedback({
       tone: 'loading',
       text: t('settings.transfer.backup.feedback.behaviorCleaning'),
     });
     try {
-      const result = await cleanupBehaviorBackups();
+      const result = await cleanupBehaviorBackups(repairOnly);
       await loadAutoBackupState(true);
       setBackupFeedback({
         tone: 'success',
@@ -1222,9 +1231,9 @@ export function SettingsAccountTransferSection({
         }),
       });
     } finally {
-      setBackupCleanupRunning(false);
+      setBackupCleanup(null);
     }
-  }, [backupCleanupRunning, loadAutoBackupState, t]);
+  }, [backupCleanupRunning, backupUsage, loadAutoBackupState, t]);
 
   const backupSelection = backupSettings
     ? getSelectionFromAutoBackupSettings(backupSettings)
@@ -1992,18 +2001,20 @@ export function SettingsAccountTransferSection({
                     <div className="settings-backup-manager-desc">
                       {t('settings.transfer.backup.typeDesc')}
                     </div>
-                    <select
-                      className="settings-select"
+                    <SingleSelectDropdown
+                      className="settings-dropdown"
                       value={backupMode}
-                      onChange={(event) => {
-                        void handleBackupModeChange(event.target.value as AutoBackupMode);
+                      options={[
+                        { value: 'full', label: t('settings.transfer.backup.typeFull') },
+                        { value: 'accounts', label: t('settings.transfer.backup.typeAccounts') },
+                        { value: 'config', label: t('settings.transfer.backup.typeConfig') },
+                      ]}
+                      onChange={(nextValue) => {
+                        void handleBackupModeChange(nextValue as AutoBackupMode);
                       }}
                       disabled={backupControlsDisabled || !backupSettings}
-                    >
-                      <option value="full">{t('settings.transfer.backup.typeFull')}</option>
-                      <option value="accounts">{t('settings.transfer.backup.typeAccounts')}</option>
-                      <option value="config">{t('settings.transfer.backup.typeConfig')}</option>
-                    </select>
+                      ariaLabel={t('settings.transfer.backup.typeTitle')}
+                    />
                   </div>
 
                   <div className="settings-backup-manager-card">
@@ -2109,7 +2120,26 @@ export function SettingsAccountTransferSection({
                       {t('settings.transfer.backup.usageEmpty')}
                     </div>
                   )}
+                  {backupUsage?.entries.some((entry) => entry.source === 'codexRepair') && (
+                    <div className="settings-backup-manager-desc">
+                      {t('settings.transfer.backup.repairUsage', {
+                        size: formatFileSize(backupUsage.repair_reclaimable_bytes),
+                      })}
+                    </div>
+                  )}
                   <div className="settings-backup-item-actions">
+                    {backupUsage && backupUsage.repair_reclaimable_bytes > 0 && (
+                      <button
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => void handleCleanupBehaviorBackups(true)}
+                        disabled={backupControlsDisabled}
+                      >
+                        {backupCleanup === 'repair'
+                          ? <RefreshCw size={14} className="loading-spinner" />
+                          : <Trash2 size={14} />}
+                        {t('settings.transfer.backup.cleanupRepair')}
+                      </button>
+                    )}
                     <button
                       className="btn btn-secondary btn-sm"
                       onClick={() => {
@@ -2117,7 +2147,7 @@ export function SettingsAccountTransferSection({
                       }}
                       disabled={backupControlsDisabled}
                     >
-                      {backupCleanupRunning ? (
+                      {backupCleanup === 'behavior' ? (
                         <RefreshCw size={14} className="loading-spinner" />
                       ) : (
                         <Trash2 size={14} />
@@ -2138,21 +2168,22 @@ export function SettingsAccountTransferSection({
                   {backupPlatformOptions.length > 0 && (
                     <div className="settings-backup-platform-filter">
                       <span>{t('settings.transfer.backup.platformFilterLabel')}</span>
-                      <select
-                        className="settings-select"
+                      <SingleSelectDropdown
+                        className="settings-dropdown"
                         value={backupPlatformFilter}
-                        onChange={(event) =>
-                          setBackupPlatformFilter(event.target.value as PlatformId | 'all')
+                        options={[
+                          { value: 'all', label: t('settings.transfer.backup.platformFilterAll') },
+                          ...backupPlatformOptions.map((platform) => ({
+                            value: platform,
+                            label: getPlatformLabel(platform, t),
+                          })),
+                        ]}
+                        onChange={(nextValue) =>
+                          setBackupPlatformFilter(nextValue as PlatformId | 'all')
                         }
                         disabled={backupControlsDisabled}
-                      >
-                        <option value="all">{t('settings.transfer.backup.platformFilterAll')}</option>
-                        {backupPlatformOptions.map((platform) => (
-                          <option key={platform} value={platform}>
-                            {getPlatformLabel(platform, t)}
-                          </option>
-                        ))}
-                      </select>
+                        ariaLabel={t('settings.transfer.backup.platformFilterLabel')}
+                      />
                     </div>
                   )}
 

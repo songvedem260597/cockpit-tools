@@ -16,7 +16,7 @@ fn column_expr(columns: &HashSet<String>, column: &str, fallback: &str) -> Strin
     }
 }
 
-fn projects_with_limit(db: &Connection, limit: Option<usize>) -> Result<Vec<Project>, String> {
+fn read_projects(db: &Connection) -> Result<Vec<Project>, String> {
     let columns = super::table_columns(db, "projects")?;
     let roots = super::table_columns(db, "project_roots")?;
     if !["id", "name"].iter().all(|c| columns.contains(*c))
@@ -25,19 +25,15 @@ fn projects_with_limit(db: &Connection, limit: Option<usize>) -> Result<Vec<Proj
         return Err("CODEX_PROJECT_SCHEMA_UNSUPPORTED".into());
     }
     let sql = format!(
-        "SELECT id,name,{},{},{} FROM projects ORDER BY id{}",
+        "SELECT id,name,{},{},{} FROM projects ORDER BY id",
         column_expr(&columns, "metadata", "'{}'"),
         column_expr(&columns, "created_at_ms", "0"),
         column_expr(&columns, "updated_at_ms", "0"),
-        limit
-            .map(|n| format!(" LIMIT {}", n + 1))
-            .unwrap_or_default()
     );
     let mut statement = db.prepare(&sql).map_err(|e| e.to_string())?;
     let mut rows = statement.query([]).map_err(|e| e.to_string())?;
     let mut result = Vec::new();
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-        check()?;
         let metadata: Option<String> = row.get(2).map_err(|e| e.to_string())?;
         result.push(Project {
             id: row.get(0).map_err(|e| e.to_string())?,
@@ -56,9 +52,6 @@ fn projects_with_limit(db: &Connection, limit: Option<usize>) -> Result<Vec<Proj
             roots: Vec::new(),
         });
     }
-    if limit.is_some_and(|n| result.len() > n) {
-        return Err("CODEX_PROJECT_QUICK_LIMIT".into());
-    }
     let order = if roots.contains("position") {
         "position,path"
     } else {
@@ -66,21 +59,15 @@ fn projects_with_limit(db: &Connection, limit: Option<usize>) -> Result<Vec<Proj
     };
     let mut statement = db
         .prepare(&format!(
-            "SELECT path FROM project_roots WHERE project_id=?1 ORDER BY {order}{}",
-            if limit.is_some() { " LIMIT 33" } else { "" }
+            "SELECT path FROM project_roots WHERE project_id=?1 ORDER BY {order}"
         ))
         .map_err(|e| e.to_string())?;
     for project in &mut result {
-        check()?;
         for root in statement
             .query_map([&project.id], |row| row.get(0))
             .map_err(|error| error.to_string())?
         {
-            check()?;
             project.roots.push(root.map_err(|error| error.to_string())?);
-        }
-        if limit.is_some() && project.roots.len() > 32 {
-            return Err("CODEX_PROJECT_QUICK_LIMIT".into());
         }
     }
     Ok(result)
@@ -97,8 +84,7 @@ fn fingerprint(projects: &[Project]) -> String {
 
 fn snapshot(home: &Path, current: &Value) -> Result<Value, String> {
     let mut candidates = Vec::new();
-    for entry in fs::read_dir(home).map_err(|e| e.to_string())?.take(512) {
-        check()?;
+    for entry in fs::read_dir(home).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == STATE
@@ -108,14 +94,10 @@ fn snapshot(home: &Path, current: &Value) -> Result<Value, String> {
             continue;
         }
         let metadata = entry.metadata().map_err(|e| e.to_string())?;
-        if metadata.len() > MAX_STATE_BYTES {
-            continue;
-        }
         candidates.push((metadata.modified().ok(), entry.path()));
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, path) in candidates.into_iter().take(8) {
-        check()?;
+    for (_, path) in candidates {
         let Ok(bytes) = read_bytes(&path) else {
             continue;
         };
@@ -164,8 +146,50 @@ fn cloud_root(path: &str) -> bool {
 
 fn projectless(state: &Value) -> HashSet<String> {
     let mut result = ids(&state["projectless-thread-ids"]);
-    result.extend(object(&state["thread-projectless-output-directories"]).into_keys());
+    // Output directories and old owner scopes can outlive a move into a project.
+    let mut add_hint = |id: &str| {
+        if state[ASSIGN][id]["projectId"].as_str().is_none() {
+            result.insert(id.to_owned());
+        }
+    };
+    if let Some(map) = state.as_object() {
+        for (key, value) in map {
+            if key.starts_with("electron-owner-value:projectless-thread-ids:") {
+                for id in value
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    add_hint(id);
+                }
+            } else if key == "thread-projectless-output-directories"
+                || key.starts_with("electron-owner-value:thread-projectless-output-directories:")
+            {
+                if let Some(directories) = value.as_object() {
+                    for id in directories.keys() {
+                        add_hint(id);
+                    }
+                }
+            }
+        }
+    }
     result
+}
+
+#[test]
+fn projectless_hints_do_not_hide_a_current_assignment_during_repair() {
+    let state = json!({
+        (ASSIGN): {"moved":{"projectKind":"local","projectId":"b"}},
+        "projectless-thread-ids":["removed"],
+        "electron-owner-value:projectless-thread-ids:third":["moved","legacy"],
+        "thread-projectless-output-directories":{"moved":"/old","output":"/tmp"},
+        "electron-owner-value:thread-projectless-output-directories:old":{"moved":"/old"}
+    });
+    assert_eq!(
+        projectless(&state),
+        ids(&json!(["removed", "legacy", "output"]))
+    );
 }
 
 #[derive(Debug)]
@@ -177,23 +201,15 @@ struct Thread {
     section: Option<String>,
 }
 
-fn threads_with_limit(db: &Connection, limit: Option<usize>) -> Result<Vec<Thread>, String> {
-    read_threads(db, limit, None)
-}
-
-fn threads_for_presentation(db: &Connection, ids: &[String]) -> Result<Vec<Thread>, String> {
+fn read_threads_by_ids(db: &Connection, ids: &[&str]) -> Result<Vec<Thread>, String> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
     let encoded = serde_json::to_string(ids).map_err(|error| error.to_string())?;
-    read_threads(db, Some(QUICK_MAX_THREADS), Some(&encoded))
+    read_threads(db, Some(&encoded))
 }
 
-fn read_threads(
-    db: &Connection,
-    limit: Option<usize>,
-    selected: Option<&str>,
-) -> Result<Vec<Thread>, String> {
+fn read_threads(db: &Connection, selected: Option<&str>) -> Result<Vec<Thread>, String> {
     let cols = super::table_columns(db, "threads")?;
     if !["id", "cwd", "project_id", "source"]
         .iter()
@@ -203,7 +219,7 @@ fn read_threads(
         return Err("CODEX_PROJECT_SCHEMA_UNSUPPORTED".into());
     }
     let sql = format!(
-        "SELECT id,project_id,cwd,source,{},{},{},{} FROM threads{} ORDER BY id{}",
+        "SELECT id,project_id,cwd,source,{},{},{},{} FROM threads{} ORDER BY id",
         column_expr(&cols, "thread_source", "NULL"),
         column_expr(&cols, "has_user_event", "0"),
         column_expr(&cols, "first_user_message", "NULL"),
@@ -213,9 +229,6 @@ fn read_threads(
         } else {
             ""
         },
-        limit
-            .map(|n| format!(" LIMIT {}", n + 1))
-            .unwrap_or_default()
     );
     let mut statement = db.prepare(&sql).map_err(|e| e.to_string())?;
     let mut rows = statement
@@ -223,7 +236,6 @@ fn read_threads(
         .map_err(|e| e.to_string())?;
     let mut result = Vec::new();
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-        check()?;
         let source: Option<String> = row.get(3).map_err(|e| e.to_string())?;
         let detail: Option<String> = row.get(4).map_err(|e| e.to_string())?;
         let user: Option<i64> = row.get(5).map_err(|e| e.to_string())?;
@@ -242,9 +254,6 @@ fn read_threads(
             root: !child && (user.unwrap_or(0) != 0 || first.is_some_and(|s| !s.is_empty())),
             section: row.get(7).map_err(|e| e.to_string())?,
         });
-    }
-    if limit.is_some_and(|n| result.len() > n) {
-        return Err("CODEX_PROJECT_QUICK_LIMIT".into());
     }
     Ok(result)
 }
@@ -267,6 +276,7 @@ fn catalog_paths(home: &Path, quick: bool) -> Vec<PathBuf> {
 fn catalog_memberships(
     home: &Path,
     quick: bool,
+    deadline: Option<std::time::Instant>,
 ) -> Result<HashMap<String, HashSet<String>>, String> {
     let mut memberships: HashMap<String, HashSet<String>> = HashMap::new();
     for path in catalog_paths(home, quick) {
@@ -274,6 +284,7 @@ fn catalog_memberships(
             continue;
         }
         let db = open(&path, false)?;
+        super::limit_launch_read(&db, deadline)?;
         let columns = super::table_columns(&db, "local_thread_catalog")?;
         if !["thread_id", "host_id", "project_id"]
             .iter()
@@ -281,20 +292,11 @@ fn catalog_memberships(
         {
             continue;
         }
-        let limit = if quick {
-            format!(" LIMIT {}", QUICK_MAX_CATALOG_ROWS + 1)
-        } else {
-            String::new()
-        };
-        let mut statement = db.prepare(&format!("SELECT thread_id,project_id FROM local_thread_catalog WHERE host_id='local' AND project_id IS NOT NULL{limit}")).map_err(|e| e.to_string())?;
+        let mut statement = db
+            .prepare("SELECT thread_id,project_id FROM local_thread_catalog WHERE host_id='local' AND project_id IS NOT NULL")
+            .map_err(|e| e.to_string())?;
         let mut rows = statement.query([]).map_err(|e| e.to_string())?;
-        let mut count = 0;
         while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            check()?;
-            count += 1;
-            if quick && count > QUICK_MAX_CATALOG_ROWS {
-                return Err("CODEX_PROJECT_QUICK_LIMIT".into());
-            }
             memberships
                 .entry(row.get(0).map_err(|e| e.to_string())?)
                 .or_default()
@@ -302,11 +304,6 @@ fn catalog_memberships(
         }
     }
     Ok(memberships)
-}
-
-#[cfg(test)]
-pub(super) fn scan(home: &Path, selected: Option<&HashSet<String>>) -> Result<Plan, String> {
-    scan_with_roots(home, selected, &|p| Path::new(p).is_dir())
 }
 
 fn project_database(home: &Path) -> Result<Option<PathBuf>, String> {
@@ -340,33 +337,46 @@ pub(super) fn scan_for_repair(
     home: &Path,
     selected: Option<&HashSet<String>>,
     quick: bool,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Option<Plan>, String> {
+    super::check_launch_maintenance_budget(deadline)?;
     if project_database(home)?.is_none() {
         return Ok(None);
     }
-    scan_impl(home, selected, quick, &|p| quick || Path::new(p).is_dir()).map(Some)
-}
-
-#[cfg(test)]
-fn scan_with_roots(
-    home: &Path,
-    selected: Option<&HashSet<String>>,
-    exists: &dyn Fn(&str) -> bool,
-) -> Result<Plan, String> {
-    scan_impl(home, selected, false, exists)
+    scan_impl(home, selected, quick, deadline, &|p| quick || Path::new(p).is_dir()).map(Some)
 }
 
 fn scan_impl(
     home: &Path,
     selected: Option<&HashSet<String>>,
     quick: bool,
+    deadline: Option<std::time::Instant>,
     exists: &dyn Fn(&str) -> bool,
 ) -> Result<Plan, String> {
-    check()?;
-    // read_bytes enforces MAX_STATE_BYTES. Account archives routinely make a
-    // valid state larger than 2 MB; its size must not disable project recovery.
     let before_bytes = read_bytes(&home.join(STATE))?;
-    let before = decode(before_bytes.as_deref())?;
+    let mut before = decode(before_bytes.as_deref())?;
+    if let Some(mut sqlite_state) =
+        crate::modules::ssh_server_desktop_state::load_optional_sqlite_state(home)?
+    {
+        if sqlite_state.get("local-projects").is_some()
+            || crate::modules::ssh_server_identity::has_scoped_owner_state(&sqlite_state)
+        {
+            let owner = crate::modules::ssh_server_identity::renderer_owner(&sqlite_state)
+                .unwrap_or(crate::modules::ssh_server_identity::SIGNED_OUT_OWNER)
+                .to_owned();
+            crate::modules::ssh_server_identity::inherit_scoped_owner_local_state(
+                &mut sqlite_state,
+                &owner,
+            );
+            if let (Some(before_map), Some(sqlite_map)) =
+                (before.as_object_mut(), sqlite_state.as_object())
+            {
+                for (key, value) in sqlite_map {
+                    before_map.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
     for key in ["local-projects", MAP, ASSIGN, HOSTS, MIGRATION] {
         if before.get(key).is_some_and(|value| !value.is_object()) {
             return Err("CODEX_PROJECT_SCHEMA_UNSUPPORTED".into());
@@ -384,10 +394,11 @@ fn scan_impl(
     let old_host = host_key(&old, home);
     let primary = project_database(home)?.ok_or("CODEX_PROJECT_SCHEMA_UNSUPPORTED")?;
     let db = open(&home.join(&primary), false)?;
+    super::limit_launch_read(&db, deadline)?;
     db.execute_batch("BEGIN").map_err(|e| e.to_string())?;
-    let db_projects = projects_with_limit(&db, quick.then_some(QUICK_MAX_PROJECTS))?;
-    let db_threads = threads_with_limit(&db, quick.then_some(QUICK_MAX_THREADS))?;
-    let catalog_memberships = catalog_memberships(home, quick)?;
+    let db_projects = read_projects(&db)?;
+    let db_threads = read_threads(&db, None)?;
+    let catalog_memberships = catalog_memberships(home, quick, deadline)?;
     let project_fingerprint = fingerprint(&db_projects);
     let mut after = before.clone();
     let mut recovered = object(&before["local-projects"]);
@@ -406,12 +417,19 @@ fn scan_impl(
     let mut allowed: BTreeMap<String, String> = BTreeMap::new();
     let mut counts = Counts::default();
     for project in &db_projects {
-        check()?;
+        super::check_launch_maintenance_budget(deadline)?;
         let roots: HashSet<_> = project.roots.iter().map(|p| path_key(p)).collect();
         let explicit: Vec<_> = mapping
             .iter()
             .filter(|(id, v)| v.as_str() == Some(&project.id) && saved.contains_key(*id))
             .map(|(id, _)| id.clone())
+            .chain(
+                (!mapping.contains_key(&project.id)
+                    && saved
+                        .get(&project.id)
+                        .is_some_and(|p| !roots.is_empty() && root_set(&p["rootPaths"]) == roots))
+                .then(|| project.id.clone()),
+            )
             .collect();
         let by_roots: Vec<_> = saved
             .iter()
@@ -434,6 +452,13 @@ fn scan_impl(
                         .is_some_and(|p| !cloud(p) && root_set(&p["rootPaths"]) == roots)
             })
             .map(|(id, _)| id.clone())
+            .chain(
+                (!old_mapping.contains_key(&project.id)
+                    && old_projects
+                        .get(&project.id)
+                        .is_some_and(|p| !cloud(p) && root_set(&p["rootPaths"]) == roots))
+                .then(|| project.id.clone()),
+            )
             .collect();
         let legacy = current
             .or_else(|| {
@@ -529,7 +554,7 @@ fn scan_impl(
     let mut rows = Vec::new();
     let mut migrated = Vec::new();
     for thread in db_threads {
-        check()?;
+        super::check_launch_maintenance_budget(deadline)?;
         if !thread.root
             || selected.is_some_and(|ids| !ids.contains(&thread.id))
             || current_projectless.contains(&thread.id)
@@ -548,10 +573,26 @@ fn scan_impl(
             if assignment["projectKind"] != "local" {
                 continue;
             }
-            assignment["projectId"]
+            let assigned_pid = assignment["projectId"]
                 .as_str()
                 .filter(|id| allowed.contains_key(*id))
-                .map(str::to_string)
+                .map(str::to_string);
+            if let Some(server) = &thread.project {
+                if assigned_pid
+                    .as_ref()
+                    .is_some_and(|id| allowed.get(id) == Some(server))
+                {
+                    assigned_pid
+                } else {
+                    allowed
+                        .iter()
+                        .find(|(_, s)| *s == server)
+                        .map(|(id, _)| id.clone())
+                        .or(assigned_pid)
+                }
+            } else {
+                assigned_pid
+            }
         } else if let Some(server) = &thread.project {
             allowed
                 .iter()
@@ -664,6 +705,7 @@ fn scan_impl(
             .cloned()
             .unwrap_or_default();
         for id in migrated {
+            super::check_launch_maintenance_budget(deadline)?;
             if !pending.contains(&id) {
                 pending.push(id);
             }
@@ -678,11 +720,11 @@ fn scan_impl(
         rows,
     }];
     for path in catalog_paths(home, quick) {
-        check()?;
         if !path.exists() {
             continue;
         }
         let db = open(&path, false)?;
+        super::limit_launch_read(&db, deadline)?;
         let cols = super::table_columns(&db, "local_thread_catalog")?;
         if !["thread_id", "host_id", "project_id", "cwd"]
             .iter()
@@ -690,23 +732,12 @@ fn scan_impl(
         {
             continue;
         }
-        let limit = if quick {
-            format!(" LIMIT {}", QUICK_MAX_CATALOG_ROWS + 1)
-        } else {
-            String::new()
-        };
         let mut statement = db
-            .prepare(&format!("SELECT thread_id,project_id,cwd FROM local_thread_catalog WHERE host_id='local'{limit}"))
+            .prepare("SELECT thread_id,project_id,cwd FROM local_thread_catalog WHERE host_id='local'")
             .map_err(|e| e.to_string())?;
         let mut query = statement.query([]).map_err(|e| e.to_string())?;
         let mut rows = Vec::new();
-        let mut count = 0;
         while let Some(row) = query.next().map_err(|e| e.to_string())? {
-            check()?;
-            count += 1;
-            if quick && count > QUICK_MAX_CATALOG_ROWS {
-                return Err("CODEX_PROJECT_QUICK_LIMIT".into());
-            }
             let id: String = row.get(0).map_err(|e| e.to_string())?;
             let Some(server) = desired.get(&id) else {
                 continue;

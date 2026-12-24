@@ -70,7 +70,7 @@ fn try_rebuild_thread_metadata(instance: &CodexSyncInstance) -> bool {
     }
 }
 
-fn read_target_provider(data_dir: &Path) -> Result<String, String> {
+pub(crate) fn read_target_provider(data_dir: &Path) -> Result<String, String> {
     let config_path = data_dir.join(CONFIG_FILE_NAME);
     if !config_path.exists() {
         return Ok(DEFAULT_PROVIDER_ID.to_string());
@@ -329,49 +329,46 @@ fn collect_referenced_rollout_provider_changes(
     target_provider: &str,
     options: CodexSessionVisibilityRepairOptions,
     selection: &RepairTargetSelection,
-) -> Result<Vec<RolloutProviderChange>, String> {
+) -> Result<Option<Vec<RolloutProviderChange>>, String> {
+    let deadline = options.launch_deadline.map(|until| until.min(Instant::now() + LAUNCH_ROLLOUT_BUDGET));
     let mut candidates: HashMap<PathBuf, Option<SystemTime>> = HashMap::new();
     for db_path in sqlite_candidate_paths_for_options(data_dir, options) {
-        check_launch_visibility_budget("scan_rollout_references")?;
-        collect_referenced_rollout_paths_for_db(
+        match collect_referenced_rollout_paths_for_db(
             data_dir,
             &db_path,
             target_provider,
             options.sidebar_visible_only,
             selection,
             &mut candidates,
-        )?;
+            deadline,
+        ) {
+            Err(error) if error == LAUNCH_MAINTENANCE_DEFERRED => return Ok(None),
+            result => result?,
+        }
     }
 
     let mut changes = Vec::new();
-    for (index, (rollout_path, target_modified_at)) in candidates.into_iter().enumerate() {
-        check_launch_visibility_budget("scan_rollout_headers")?;
+    for (index, (relative_path, target_modified_at)) in candidates.into_iter().enumerate() {
+        if deadline.is_some_and(|until| Instant::now() >= until) {
+            return Ok(None);
+        }
         if index % 64 == 0 {
             std::thread::yield_now();
         }
+        let rollout_path = data_dir.join(&relative_path);
         if !rollout_path.exists() || !is_plain_rollout_file(&rollout_path) {
             continue;
         }
-        let rewrite = scan_rollout_first_session_meta_provider(&rollout_path)?;
-        if rewrite.session_meta_count == 0 { continue; }
-        if rewrite.non_root_agent {
-            continue;
-        }
-        let Some(relative_path) = rollout_path
-            .strip_prefix(data_dir)
-            .ok()
-            .map(Path::to_path_buf)
-        else {
-            modules::logger::log_warn(&format!(
-                "跳过 Codex 会话可见性修复中的实例外 rollout: data_dir={}, rollout={}",
-                data_dir.display(),
-                rollout_path.display()
-            ));
-            continue;
-        };
         let source_metadata = fs::metadata(&rollout_path).map_err(|error| format!("{}: {}", rollout_path.display(), error))?;
         let source_modified_at = source_metadata.modified().ok();
         if target_modified_at.is_none() || modules::codex_session_file_time::same_modified_time_millis(source_modified_at, target_modified_at) { continue; }
+        let rewrite = match scan_rollout_first_session_meta_provider(&rollout_path, deadline.is_some()) {
+            Err(error) if error == LAUNCH_MAINTENANCE_DEFERRED => return Ok(None),
+            result => result?,
+        };
+        if rewrite.session_meta_count == 0 || rewrite.non_root_agent {
+            continue;
+        }
         let source_size = source_metadata.len();
         let source_identity = rollout_timestamp_identity(&source_metadata);
         changes.push(RolloutProviderChange {
@@ -385,7 +382,30 @@ fn collect_referenced_rollout_provider_changes(
     }
 
     changes.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-    Ok(changes)
+    Ok(Some(changes))
+}
+
+fn referenced_rollout_relative_path(data_dir: &Path, rollout_path: &Path) -> Option<PathBuf> {
+    if let Ok(relative) = rollout_path.strip_prefix(data_dir) {
+        if relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            return Some(relative.to_path_buf());
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        // The stored reference and configured directory can use different
+        // drive or UNC spellings for the same location.
+        let root = data_dir.canonicalize().ok()?;
+        let rollout = rollout_path.canonicalize().ok()?;
+        return rollout.strip_prefix(root).ok().map(Path::to_path_buf);
+    }
+
+    #[cfg(not(windows))]
+    None
 }
 
 fn collect_referenced_rollout_paths_for_db(
@@ -395,6 +415,7 @@ fn collect_referenced_rollout_paths_for_db(
     sidebar_visible_only: bool,
     selection: &RepairTargetSelection,
     candidates: &mut HashMap<PathBuf, Option<SystemTime>>,
+    deadline: Option<Instant>,
 ) -> Result<(), String> {
     if !db_path.exists() {
         return Ok(());
@@ -413,21 +434,24 @@ fn collect_referenced_rollout_paths_for_db(
             ));
         }
     };
-    configure_launch_visibility_connection(&connection)?;
 
+    limit_launch_read(&connection, deadline)?;
+    let read_error = |action: &str, error: &rusqlite::Error| {
+        launch_read_error(deadline, error, || format_sqlite_read_error(db_path, action, error))
+    };
     let mut table_info = connection
         .prepare("PRAGMA table_info(threads)")
         .map_err(|error| {
-            format_sqlite_read_error(db_path, "读取 SQLite threads 表结构失败", &error)
+            read_error("读取 SQLite threads 表结构失败", &error)
         })?;
     let names = table_info
         .query_map([], |row| row.get::<usize, String>(1))
         .map_err(|error| {
-            format_sqlite_read_error(db_path, "读取 SQLite threads 表结构失败", &error)
+            read_error("读取 SQLite threads 表结构失败", &error)
         })?
         .collect::<Result<HashSet<_>, _>>()
         .map_err(|error| {
-            format_sqlite_read_error(db_path, "读取 SQLite threads 表结构失败", &error)
+            read_error("读取 SQLite threads 表结构失败", &error)
         })?;
     drop(table_info);
 
@@ -476,7 +500,7 @@ fn collect_referenced_rollout_paths_for_db(
         predicates.join(" AND ")
     );
     let mut statement = connection.prepare(sql.as_str()).map_err(|error| {
-        format_sqlite_read_error(db_path, "准备 SQLite rollout 引用查询失败", &error)
+        read_error("准备 SQLite rollout 引用查询失败", &error)
     })?;
     let rows = statement
         .query_map([provider_param], |row| {
@@ -488,31 +512,42 @@ fn collect_referenced_rollout_paths_for_db(
             ))
         })
         .map_err(|error| {
-            format_sqlite_read_error(db_path, "查询 SQLite rollout 引用失败", &error)
+            read_error("查询 SQLite rollout 引用失败", &error)
         })?;
 
     for row in rows {
-        check_launch_visibility_budget("read_rollout_references")?;
+        check_launch_maintenance_budget(deadline)?;
         let (thread_id, rollout_path, updated_at, updated_at_ms) = row.map_err(|error| {
-            format_sqlite_read_error(db_path, "读取 SQLite rollout 引用失败", &error)
+            read_error("读取 SQLite rollout 引用失败", &error)
         })?;
         if !selection.includes_session_id(&thread_id) {
             continue;
         }
         let rollout_path = resolve_rollout_path(data_dir, &rollout_path);
+        let Some(relative_path) = referenced_rollout_relative_path(data_dir, &rollout_path) else {
+            modules::logger::log_warn(&format!(
+                "跳过 Codex 会话可见性修复中的实例外 rollout: data_dir={}, rollout={}",
+                data_dir.display(),
+                rollout_path.display()
+            ));
+            continue;
+        };
         let target_modified_at = updated_at_ms
             .or_else(|| updated_at.map(|value| value * 1000))
             .and_then(|value| {
                 modules::codex_session_file_time::system_time_from_unix_millis(value as i128)
             });
         candidates
-            .entry(rollout_path)
+            .entry(relative_path)
             .and_modify(|existing| {
                 if existing.is_none() {
                     *existing = target_modified_at;
                 }
             })
             .or_insert(target_modified_at);
+        if deadline.is_some() && candidates.len() > LAUNCH_ROLLOUT_LIMIT {
+            return Err(LAUNCH_MAINTENANCE_DEFERRED.into());
+        }
     }
     Ok(())
 }
@@ -527,16 +562,9 @@ struct RolloutProviderRewrite {
     providers: HashSet<String>,
 }
 
-#[cfg(test)]
-fn scan_rollout_session_meta_providers(content: &str) -> Result<RolloutProviderRewrite, String> {
-    scan_rollout_summary(content.as_bytes())
-        .map(|scan| scan.provider_facts())
-        .map_err(|error| error.to_string())
-}
-
-fn scan_rollout_first_session_meta_provider(path: &Path) -> Result<RolloutProviderRewrite, String> {
+fn scan_rollout_first_session_meta_provider(path: &Path, launching: bool) -> Result<RolloutProviderRewrite, String> {
     let mut facts = RolloutProviderRewrite::default();
-    if let Some((line, _)) = read_first_line(path)? {
+    if let Some((line, _)) = read_first_line(path, launching)? {
         if let Some(record) = parse_session_meta_record(&line) {
             scan_session_meta_record(&record, &mut facts);
         }
@@ -574,25 +602,18 @@ fn source_text_marks_non_root_agent(source: &str) -> bool {
         || source.starts_with("internal_")
 }
 
-fn read_first_line(path: &Path) -> Result<Option<(String, String)>, String> {
-    check_launch_visibility_budget("read_rollout_header")?;
+fn read_first_line(path: &Path, launching: bool) -> Result<Option<(String, String)>, String> {
+    use std::io::Read;
     let file = fs::File::open(path)
         .map_err(|error| format!("打开 rollout 文件失败 ({}): {}", path.display(), error))?;
-    // Limit only the launch path. Manual repair keeps its historical semantics;
-    // a malformed multi-GB first line must never be allocated during switching.
-    let limit = launch_visibility_budget()
-        .map(|_| MAX_LAUNCH_ROLLOUT_FIRST_LINE_BYTES + 1)
-        .unwrap_or(u64::MAX);
-    let mut reader = BufReader::new(std::io::Read::take(file, limit));
+    let limit = if launching { 1024 * 1024 + 1 } else { u64::MAX };
+    let mut reader = BufReader::new(file).take(limit);
     let mut buffer = Vec::new();
     let bytes_read = reader
         .read_until(b'\n', &mut buffer)
         .map_err(|error| format!("读取 rollout 首行失败 ({}): {}", path.display(), error))?;
-    check_launch_visibility_budget("read_rollout_header")?;
-    if launch_visibility_budget().is_some()
-        && bytes_read as u64 > MAX_LAUNCH_ROLLOUT_FIRST_LINE_BYTES
-    {
-        return Err(format!("{LAUNCH_VISIBILITY_LINE_TOO_LARGE}: {}", path.display()));
+    if bytes_read as u64 == limit {
+        return Err(LAUNCH_MAINTENANCE_DEFERRED.into());
     }
     if bytes_read == 0 {
         return Ok(None);

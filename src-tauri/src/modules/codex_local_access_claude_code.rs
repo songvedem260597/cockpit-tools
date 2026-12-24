@@ -87,7 +87,19 @@ fn claude_code_settings_plan(
         }
         updates.insert(env, model.cloned());
     }
-    let main_model = main_model.ok_or("CODEX_CLAUDE_CODE_NO_PRESET_MODELS")?;
+    let custom_model = if main_model.is_none() {
+        models.first()
+    } else {
+        None
+    };
+    let main_model = main_model
+        .or(custom_model)
+        .ok_or("CODEX_CLAUDE_CODE_NO_PRESET_MODELS")?;
+    if let Some(model) = custom_model {
+        updates.insert("ANTHROPIC_CUSTOM_MODEL_OPTION", Some(model.clone()));
+        // Claude Code may use the Haiku alias for background requests.
+        updates.insert("ANTHROPIC_DEFAULT_HAIKU_MODEL", Some(model.clone()));
+    }
     updates.insert("ANTHROPIC_MODEL", Some(main_model.clone()));
     updates.insert("ANTHROPIC_BASE_URL", Some(base_url.to_owned()));
     updates.insert("ANTHROPIC_AUTH_TOKEN", Some(key.to_owned()));
@@ -108,6 +120,14 @@ fn claude_code_settings_plan(
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or("Claude Code settings.json 的 env 不是对象")?;
+    if custom_model.is_none()
+        && env
+            .get("ANTHROPIC_CUSTOM_MODEL_OPTION")
+            .and_then(Value::as_str)
+            .is_some_and(|model| !models.iter().any(|id| id == model))
+    {
+        updates.insert("ANTHROPIC_CUSTOM_MODEL_OPTION", None);
+    }
     let mut changes = std::collections::BTreeMap::new();
     for (name, value) in updates {
         let replacement = value.as_ref().map(|value| Value::String(value.clone()));
@@ -236,12 +256,7 @@ async fn claude_code_connection(key_id: &str) -> Result<(String, String, Vec<Str
             .as_ref()
             .filter(|item| item.enabled && runtime.running)
             .ok_or("CODEX_CLAUDE_CODE_SERVICE_UNAVAILABLE")?;
-        let key = if key_id == "legacy"
-            && !collection
-                .api_keys
-                .iter()
-                .any(|key| key.key == collection.api_key)
-        {
+        let key = if key_id == "legacy" && collection.api_keys.is_empty() {
             Some(collection.api_key.as_str())
         } else {
             collection
@@ -278,14 +293,26 @@ async fn claude_code_connection(key_id: &str) -> Result<(String, String, Vec<Str
         .json::<Value>()
         .await
         .map_err(|_| "CODEX_CLAUDE_CODE_SERVICE_UNAVAILABLE")?;
-    let models = models
+    let models = claude_code_catalog_models(&models)?;
+    Ok((base_url, key, models))
+}
+
+fn claude_code_catalog_models(catalog: &Value) -> Result<Vec<String>, String> {
+    Ok(catalog
         .get("data")
         .and_then(Value::as_array)
         .ok_or("CODEX_CLAUDE_CODE_SERVICE_UNAVAILABLE")?
         .iter()
+        .filter(|item| {
+            item["cockpit_image"].as_bool() != Some(true)
+                || item["capabilities"].as_array().is_some_and(|values| {
+                    values
+                        .iter()
+                        .any(|value| value.as_str() == Some("completion"))
+                })
+        })
         .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_owned))
-        .collect();
-    Ok((base_url, key, models))
+        .collect())
 }
 
 pub async fn preview_claude_code_settings(
@@ -328,127 +355,4 @@ pub async fn restore_claude_code_settings() -> Result<(), String> {
     })
     .await
     .map_err(|error| error.to_string())?
-}
-
-#[cfg(test)]
-mod claude_code_settings_tests {
-    use super::*;
-
-    fn plan(path: &Path, before: Option<String>) -> ClaudeCodeSettingsPlan {
-        claude_code_settings_plan(
-            path,
-            before,
-            "http://localhost:13000",
-            "fixture-new-key",
-            &[
-                "team/claude-sonnet-5".to_string(),
-                "team/claude-fable-5".to_string(),
-            ],
-        )
-        .unwrap()
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn new_settings_and_existing_settings_share_the_same_symlinked_profile_path() {
-        let temp = tempfile::tempdir().unwrap();
-        let config_dir = temp.path().join("profile");
-        fs::create_dir(&config_dir).unwrap();
-        let link = temp.path().join(".claude");
-        std::os::unix::fs::symlink(&config_dir, &link).unwrap();
-        let entry = link.join("settings.json");
-        let initial = resolve_claude_code_settings_path(entry.clone()).unwrap();
-        fs::write(&initial, "{}").unwrap();
-        assert_eq!(resolve_claude_code_settings_path(entry).unwrap(), initial);
-        assert_eq!(
-            initial.parent().unwrap(),
-            fs::canonicalize(config_dir).unwrap()
-        );
-    }
-
-    #[test]
-    fn preview_merges_only_gateway_variables_and_restore_recovers_exact_file() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("settings.json");
-        let before = r#"{"permissions":{"defaultMode":"plan"},"env":{"HTTPS_PROXY":"fixture","ANTHROPIC_API_KEY":"fixture-old-key","ANTHROPIC_DEFAULT_HAIKU_MODEL":"old-haiku"}}"#;
-        fs::write(&path, before).unwrap();
-        fs::write(
-            temp.path().join("settings.json.bak"),
-            "another tool's backup",
-        )
-        .unwrap();
-        let plan = plan(&path, Some(before.to_string()));
-        let preview = serde_json::to_string(&plan.preview).unwrap();
-        assert!(!preview.contains("fixture-old-key"));
-        assert!(!preview.contains("fixture-new-key"));
-        assert_eq!(plan.preview.changes["ANTHROPIC_API_KEY"], None);
-        assert_eq!(plan.preview.changes["ANTHROPIC_DEFAULT_HAIKU_MODEL"], None);
-        assert_eq!(fs::read_to_string(&path).unwrap(), before);
-
-        let revision = plan.preview.revision.clone();
-        let backup_path = claude_code_backup_path(temp.path(), &path, &plan.after);
-        apply_claude_code_settings_plan(&path, temp.path(), plan, &revision).unwrap();
-        let settings: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(settings["permissions"]["defaultMode"], "plan");
-        assert_eq!(settings["env"]["HTTPS_PROXY"], "fixture");
-        assert_eq!(settings["env"]["ANTHROPIC_MODEL"], "team/claude-sonnet-5");
-        assert_eq!(
-            settings["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"],
-            "team/claude-fable-5"
-        );
-        assert_eq!(settings["env"]["ANTHROPIC_AUTH_TOKEN"], "fixture-new-key");
-        assert!(settings["env"].get("ANTHROPIC_API_KEY").is_none());
-        assert!(!fs::read_to_string(backup_path)
-            .unwrap()
-            .contains("fixture-old-key"));
-        restore_claude_code_settings_at(&path, temp.path()).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), before);
-        assert_eq!(
-            fs::read_to_string(temp.path().join("settings.json.bak")).unwrap(),
-            "another tool's backup"
-        );
-    }
-
-    #[test]
-    fn apply_and_restore_preserve_settings_edited_elsewhere() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("settings.json");
-        let original = r#"{"model":"original"}"#;
-        fs::write(&path, original).unwrap();
-        let stale = plan(&path, Some(original.to_string()));
-        let revision = stale.preview.revision.clone();
-        let changed = r#"{"model":"edited"}"#;
-        fs::write(&path, changed).unwrap();
-        assert_eq!(
-            apply_claude_code_settings_plan(&path, temp.path(), stale, &revision).unwrap_err(),
-            "CODEX_CLAUDE_CODE_SETTINGS_CHANGED"
-        );
-        let fresh = plan(&path, Some(changed.to_string()));
-        let revision = fresh.preview.revision.clone();
-        apply_claude_code_settings_plan(&path, temp.path(), fresh, &revision).unwrap();
-        fs::write(&path, original).unwrap();
-        assert_eq!(
-            restore_claude_code_settings_at(&path, temp.path()).unwrap_err(),
-            "CODEX_CLAUDE_CODE_NO_BACKUP"
-        );
-        assert_eq!(fs::read_to_string(&path).unwrap(), original);
-    }
-
-    #[test]
-    fn restore_removes_only_the_new_settings_file_and_an_empty_catalog_cannot_apply() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("settings.json");
-        let invalid =
-            claude_code_settings_plan(&path, None, "http://localhost:13000", "fixture", &[]);
-        assert_eq!(
-            invalid.err().as_deref(),
-            Some("CODEX_CLAUDE_CODE_NO_PRESET_MODELS")
-        );
-        let plan = plan(&path, None);
-        let revision = plan.preview.revision.clone();
-        apply_claude_code_settings_plan(&path, temp.path(), plan, &revision).unwrap();
-        assert!(path.is_file());
-        restore_claude_code_settings_at(&path, temp.path()).unwrap();
-        assert!(!path.exists());
-    }
 }

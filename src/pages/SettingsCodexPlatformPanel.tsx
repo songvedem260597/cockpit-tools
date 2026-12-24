@@ -1,22 +1,29 @@
+import { CodexSwitchRules } from '../components/codex/CodexSwitchRules';
+import { CodexConfigMaintenance } from '../components/codex/CodexConfigMaintenance';
 import { CodexAppEnhancementSettings } from '../components/codex/CodexAppEnhancementSettings';
 import { CodexRefreshPlanScopeControl } from '../components/CodexRefreshPlanScopeControl';
 import { CodexRequestPayloadSetting } from '../components/codex/CodexRequestPayloadSetting';
-import { CodexOverloadRetrySetting } from '../components/codex/CodexOverloadRetrySetting';
 import { CodexQuotaRecoverySettings } from '../components/codex/CodexQuotaRecoverySettings';
 import { CodexQuotaHistorySettings } from '../components/codex/CodexQuotaHistorySettings';
 import { AutoSwitchAccountScopeSelector } from '../components/AutoSwitchAccountScopeSelector';
 import { CodexContextManagementControl } from '../components/codex/CodexContextManagementControl';
 import { CodexSshSyncSettingsControl } from '../components/codex/CodexSshSyncSettingsControl';
+import { CodexSessionSettings } from '../components/codex/CodexSessionSettings';
 import { SingleSelectDropdown } from '../components/SingleSelectDropdown';
 import './settings/Settings.css';
 import { RefreshCw } from 'lucide-react';
 import type { SettingsPageViewProps } from "./SettingsPageView";
 import { useRemoteConfigStore } from '../stores/useRemoteConfigStore';
 import { PlatformSettingsSection } from "./settings/PlatformSettingsSection";
+import { GeneralPlatformProxySettings } from '../components/PlatformProxySettings';
 
 /** 渲染 SettingsGeneralPanel 的 jsx:platformSettingsOrder.codex 业务面板。 */
-export function SettingsCodexPlatformPanel(props: SettingsPageViewProps) {
+export function SettingsCodexPlatformPanel(
+  props: SettingsPageViewProps & { active?: boolean; keepMounted?: boolean },
+) {
   const {
+    active,
+    keepMounted,
     codexAppPath,
     codexAppScanError,
     codexAppUiInjectionEnabled,
@@ -28,18 +35,25 @@ export function SettingsCodexPlatformPanel(props: SettingsPageViewProps) {
     codexAutoRefreshIsPreset,
     codexAutoSwitchAccountScopeMode,
     codexAutoSwitchEnabled,
+    codexAutoSwitchWhileRunning,
+    setCodexAutoSwitchWhileRunning,
+    codexSwitchOrder,
+    setCodexSwitchOrder,
     codexAutoSwitchSelectedAccountIds,
     codexGroups,
     codexHideRelayQuota,
     codexLaunchCandidates,
     codexLaunchOnSwitch,
+    codexCliAutoRefreshOnSwitch,
+    setCodexCliAutoRefreshOnSwitch,
+    isMacOS,
+    codexAutomaticSessionRepair,
     codexAutoRestoreTakeoverOnLaunch,
     setCodexAutoRestoreTakeoverOnLaunch,
     codexLocalAccessEntryVisible,
     codexQuotaAlertEnabled,
-    codexQuotaAlertThreshold,
-    codexQuotaAlertThresholdCustomMode,
-    codexQuotaAlertThresholdIsPreset,
+    codexQuotaAlertPrimaryThreshold,
+    codexQuotaAlertSecondaryThreshold,
     codexRestartSpecifiedAppOnSwitch,
     codexScopeAccounts,
     codexSpecifiedAppPath,
@@ -73,10 +87,11 @@ export function SettingsCodexPlatformPanel(props: SettingsPageViewProps) {
     setCodexHideRelayQuota,
     setCodexLaunchCandidates,
     setCodexLaunchOnSwitch,
+    setCodexAutomaticSessionRepair,
     setCodexLocalAccessEntryVisible,
     setCodexQuotaAlertEnabled,
-    setCodexQuotaAlertThreshold,
-    setCodexQuotaAlertThresholdCustomMode,
+    setCodexQuotaAlertPrimaryThreshold,
+    setCodexQuotaAlertSecondaryThreshold,
     setCodexRestartSpecifiedAppOnSwitch,
     setCodexSpecifiedAppPath,
     setCodexSyncWsl,
@@ -91,9 +106,10 @@ export function SettingsCodexPlatformPanel(props: SettingsPageViewProps) {
   const remoteCodexOAuthAppVersion = useRemoteConfigStore(
     (state) => state.state.codexOAuthAppVersion,
   );
-  return <PlatformSettingsSection platformId={'codex'} order={platformSettingsOrder.codex}>
+  return <PlatformSettingsSection platformId={'codex'} order={platformSettingsOrder.codex} active={active} keepMounted={keepMounted}>
                 <div className="group-title">{t('settings.general.codexSettingsTitle', 'Codex 设置')}</div>
                 <div className="settings-group">
+                  <GeneralPlatformProxySettings platform="codex" />
               <div className="settings-row">
                 <div className="row-label">
                   <div className="row-title">
@@ -183,7 +199,6 @@ export function SettingsCodexPlatformPanel(props: SettingsPageViewProps) {
 
               <CodexRefreshPlanScopeControl value={codexAutoRefreshPlanTypes} onChange={setCodexAutoRefreshPlanTypes} />
               <CodexRequestPayloadSetting />
-              <CodexOverloadRetrySetting />
               {renderCurrentAccountRefreshRow('codex')}
               {renderAccountLevelRefreshConfig('codex')}
 
@@ -358,6 +373,15 @@ export function SettingsCodexPlatformPanel(props: SettingsPageViewProps) {
                 </div>
               </div>
 
+              <CodexSessionSettings
+                variant="general"
+                isMacOS={isMacOS}
+                cliAutoRefresh={codexCliAutoRefreshOnSwitch}
+                sessionRepair={codexAutomaticSessionRepair}
+                onCliAutoRefreshChange={setCodexCliAutoRefreshOnSwitch}
+                onSessionRepairChange={setCodexAutomaticSessionRepair}
+              />
+
               <div className="settings-row">
                 <div className="row-label">
                   <div className="row-title">
@@ -445,6 +469,25 @@ export function SettingsCodexPlatformPanel(props: SettingsPageViewProps) {
                   </div>
                 </div>
               </div>
+              {codexAutoSwitchEnabled && (
+                <div className="settings-row">
+                  <div className="row-label">
+                    <div className="row-title">{t('codex.activeSwitch.enable')}</div>
+                    <div className="row-desc">{t(codexLaunchOnSwitch ? 'codex.activeSwitch.hint' : 'codex.activeSwitch.needsRestart')}</div>
+                  </div>
+                  <div className="row-control">
+                    <label className="switch">
+                      <input type="checkbox" aria-label={t('codex.activeSwitch.enable')}
+                        checked={codexAutoSwitchWhileRunning}
+                        onChange={(e) => setCodexAutoSwitchWhileRunning(e.target.checked)} />
+                      <span className="slider" />
+                    </label>
+                  </div>
+                </div>
+              )}
+              <div className="settings-row">
+                <CodexSwitchRules value={codexSwitchOrder} onChange={setCodexSwitchOrder} />
+              </div>
               <div className="settings-row settings-row--align-start">
                 <div className="row-label">
                   <div className="row-title">{t('settings.general.codexAutoSwitchAccountScope')}</div>
@@ -491,6 +534,7 @@ export function SettingsCodexPlatformPanel(props: SettingsPageViewProps) {
                 </div>
               </div>
 
+              <CodexConfigMaintenance generalSettings />
               <div className="settings-row">
                 <div className="row-label">
                   <div className="row-title">{t('settings.general.openclawAuthOverwrite')}</div>
@@ -608,66 +652,52 @@ export function SettingsCodexPlatformPanel(props: SettingsPageViewProps) {
                 </div>
               </div>
               {codexQuotaAlertEnabled && (
-                <div className="settings-row" style={{ animation: 'fadeUp 0.3s ease both' }}>
-                  <div className="row-label">
-                    <div className="row-title">{t('quickSettings.quotaAlert.threshold', '预警阈值')}</div>
-                    <div className="row-desc">{t('quickSettings.quotaAlert.thresholdDesc', '任意模型配额低于此百分比时触发预警')}</div>
-                  </div>
-                  <div className="row-control">
-                    {codexQuotaAlertThresholdCustomMode ? (
-                      <div className="settings-inline-input">
-                        <input
-                          type="number"
-                          min={0}
-                          max={100}
-                          className="settings-select settings-select--input-mode settings-select--with-unit"
-                          value={codexQuotaAlertThreshold}
-                          placeholder={t('quickSettings.inputPercent', '输入百分比')}
-                          onChange={(e) => setCodexQuotaAlertThreshold(sanitizeNumberInput(e.target.value))}
-                          onBlur={() => {
-                            const normalized = normalizeNumberInput(codexQuotaAlertThreshold, 0, 100);
-                            setCodexQuotaAlertThreshold(normalized);
-                            setCodexQuotaAlertThresholdCustomMode(false);
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              e.preventDefault();
-                              const normalized = normalizeNumberInput(codexQuotaAlertThreshold, 0, 100);
-                              setCodexQuotaAlertThreshold(normalized);
-                              setCodexQuotaAlertThresholdCustomMode(false);
-                            }
-                          }}
-                        />
-                        <span className="settings-input-unit">%</span>
+                <>
+                  {([
+                    ['shortCycle', codexQuotaAlertPrimaryThreshold, setCodexQuotaAlertPrimaryThreshold],
+                    ['weekly', codexQuotaAlertSecondaryThreshold, setCodexQuotaAlertSecondaryThreshold],
+                  ] as const).map(([window, threshold, setThreshold]) => {
+                    const label = `${t(`codex.thresholds.${window}`)} ${t('quickSettings.quotaAlert.threshold', '预警阈值')}`;
+                    return (
+                      <div className="settings-row" key={window}>
+                        <div className="row-label">
+                          <div className="row-title">{label}</div>
+                          {window === 'shortCycle' && (
+                            <div className="row-desc">{t('codex.thresholds.windowHint')}</div>
+                          )}
+                        </div>
+                        <div className="row-control">
+                          <div className="settings-inline-input">
+                            <input
+                              key={threshold}
+                              type="number"
+                              min={0}
+                              max={100}
+                              aria-label={label}
+                              className="settings-select settings-select--input-mode settings-select--with-unit"
+                              defaultValue={threshold}
+                              onBlur={({ currentTarget }) => {
+                                const entered = currentTarget.valueAsNumber;
+                                const value = Number.isFinite(entered)
+                                  ? Math.max(0, Math.min(100, Math.trunc(entered)))
+                                  : threshold;
+                                currentTarget.value = String(value);
+                                setThreshold(value);
+                              }}
+                              onKeyDown={(event) => {
+                                if (event.key === 'Enter') {
+                                  event.preventDefault();
+                                  event.currentTarget.blur();
+                                }
+                              }}
+                            />
+                            <span className="settings-input-unit">%</span>
+                          </div>
+                        </div>
                       </div>
-                    ) : (
-                      <SingleSelectDropdown
-                        className="settings-dropdown"
-                        value={codexQuotaAlertThreshold}
-                        ariaLabel={t('quickSettings.quotaAlert.threshold', '预警阈值')}
-                        options={[
-                          ...(!codexQuotaAlertThresholdIsPreset
-                            ? [{ value: codexQuotaAlertThreshold, label: `${codexQuotaAlertThreshold}%` }]
-                            : []),
-                          { value: '0', label: '0%' },
-                          { value: '20', label: '20%' },
-                          { value: '40', label: '40%' },
-                          { value: '60', label: '60%' },
-                          { value: 'custom', label: t('settings.general.autoRefreshCustom') },
-                        ]}
-                        onChange={(val) => {
-                          if (val === 'custom') {
-                            setCodexQuotaAlertThresholdCustomMode(true);
-                            setCodexQuotaAlertThreshold(codexQuotaAlertThreshold || '20');
-                            return;
-                          }
-                          setCodexQuotaAlertThresholdCustomMode(false);
-                          setCodexQuotaAlertThreshold(val);
-                        }}
-                      />
-                    )}
-                  </div>
-                </div>
+                    );
+                  })}
+                </>
               )}
 
               <CodexQuotaRecoverySettings variant="settings-row" />

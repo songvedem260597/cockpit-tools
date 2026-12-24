@@ -8,6 +8,8 @@ struct NativeCooldownKey {
 enum NativeCooldownScope {
     Model(String),
     Credential,
+    IncludedQuota,
+    ReserveQuota,
     UpstreamFailure,
 }
 
@@ -41,6 +43,29 @@ fn native_upstream_failure_key(account: &str) -> NativeCooldownKey {
 
 const NATIVE_CONFIRMED_QUOTA: &str = "quota_exhausted";
 
+fn native_oauth_quota_key(account: &str, model: &str) -> NativeCooldownKey {
+    NativeCooldownKey {
+        account: account.into(),
+        scope: if native_is_reserve_model(model) {
+            NativeCooldownScope::ReserveQuota
+        } else {
+            NativeCooldownScope::IncludedQuota
+        },
+    }
+}
+
+fn native_confirmed_quota_active(
+    states: &HashMap<NativeCooldownKey, NativeCooldown>,
+    account: &str,
+    model: &str,
+    now: Instant,
+) -> bool {
+    [native_cooldown_key(account, "", true), native_oauth_quota_key(account, model)]
+        .iter().any(|key| states.get(key).is_some_and(|state| {
+            state.reason == NATIVE_CONFIRMED_QUOTA && state.until > now
+        }))
+}
+
 fn native_update_upstream_failure_streak(
     states: &mut HashMap<NativeCooldownKey, NativeCooldown>,
     account: &str,
@@ -70,7 +95,7 @@ fn native_update_upstream_failure_streak(
     state.recorded_at = now;
     state.non_quota_failures = state.non_quota_failures.saturating_add(1);
     if state.non_quota_failures >= 3 {
-        state.until = now + Duration::from_secs(600);
+        state.until = now + Duration::from_secs(15);
     }
 }
 
@@ -86,8 +111,16 @@ fn native_mark_quota_exhausted(
     retry_after: Option<Duration>,
     now: Instant,
 ) {
-    let key = native_cooldown_key(account, "", true);
-    native_update_upstream_failure_streak(states, account, 429, now);
+    native_mark_quota_exhausted_at_key(states, native_cooldown_key(account, "", true), retry_after, now);
+}
+
+fn native_mark_quota_exhausted_at_key(
+    states: &mut HashMap<NativeCooldownKey, NativeCooldown>,
+    key: NativeCooldownKey,
+    retry_after: Option<Duration>,
+    now: Instant,
+) {
+    native_update_upstream_failure_streak(states, &key.account, 429, now);
     if let Some(previous) = states.get_mut(&key)
         .filter(|state| state.reason == NATIVE_CONFIRMED_QUOTA && state.until > now)
     {
@@ -97,7 +130,7 @@ fn native_mark_quota_exhausted(
         }
         return;
     }
-    native_upsert_cooldown(states, account, "", 429, retry_after, true, now);
+    native_write_cooldown(states, key.clone(), 429, retry_after, now);
     if let Some(state) = states.get_mut(&key) {
         state.reason = NATIVE_CONFIRMED_QUOTA;
     }
@@ -107,10 +140,18 @@ fn native_clear_quota_cooldowns(
     states: &mut HashMap<NativeCooldownKey, NativeCooldown>,
     account_id: &str,
     query_started: Instant,
+    included_usable: bool,
+    reserve_usable: bool,
 ) -> bool {
     let before = states.len();
     states.retain(|key, state| {
-        key.account != account_id || !state.quota || state.recorded_at >= query_started
+        let reserve = match &key.scope {
+            NativeCooldownScope::ReserveQuota => true,
+            NativeCooldownScope::Model(model) => native_is_reserve_model(model),
+            _ => false,
+        };
+        let usable = if reserve { reserve_usable } else { included_usable };
+        key.account != account_id || !state.quota || !usable || state.recorded_at >= query_started
     });
     states.len() != before
 }
@@ -120,14 +161,19 @@ pub(crate) async fn clear_native_quota_cooldown_after_refresh(
     quota: &CodexQuota,
     query_started: Instant,
 ) {
-    if !quota_refresh_confirms_usable_allowance(quota, query_started, now_ms() / 1000) {
+    let included_usable = quota_refresh_confirms_usable_allowance(quota, query_started, now_ms() / 1000);
+    let reserve_usable = query_started.elapsed().as_secs() <= BOUND_OAUTH_QUOTA_RESERVE_MAX_SNAPSHOT_AGE_SECONDS as u64
+        && quota.raw_data.as_ref().is_some_and(|raw| {
+            quota_has_allowed_additional_rate_limit(raw, is_gpt_reserve_entitlement_name)
+        });
+    if !included_usable && !reserve_usable {
         return;
     }
     let host = gateway_runtime().lock().await.native_health_source.as_ref()
         .and_then(|host| host.upgrade());
     let Some(host) = host else { return; };
     let cleared = host.cooldowns.lock().ok().is_some_and(|mut states| {
-        native_clear_quota_cooldowns(&mut states, account_id, query_started)
+        native_clear_quota_cooldowns(&mut states, account_id, query_started, included_usable, reserve_usable)
     });
     if cleared {
         logger::log_codex_api_info(&format!(
@@ -162,16 +208,39 @@ fn native_update_cooldown(
     if account.is_empty() || !matches!(status, 401 | 402 | 403 | 404 | 408 | 429 | 500..=599) {
         return;
     }
+    // The final report for an already recorded attempt must not escalate
+    // transient backoff again or recreate it after another request succeeds.
+    if !count_failure && matches!(status, 408 | 500..=599) {
+        return;
+    }
     if count_failure {
         native_update_upstream_failure_streak(states, account, status, now);
     }
     let key = native_cooldown_key(account, model, credential_scope || model.is_empty());
+    native_write_cooldown(states, key, status, retry_after, now);
+}
+
+fn native_write_cooldown(
+    states: &mut HashMap<NativeCooldownKey, NativeCooldown>,
+    key: NativeCooldownKey,
+    status: u16,
+    retry_after: Option<Duration>,
+    now: Instant,
+) {
     let previous = states.get(&key);
-    if previous.is_some_and(|state| state.reason == NATIVE_CONFIRMED_QUOTA && state.until > now) {
+    if previous.is_some_and(|state| {
+        state.until > now && (state.reason == NATIVE_CONFIRMED_QUOTA || (state.quota && status != 429))
+    }) {
         return;
     }
-    let mut backoff_level = previous.map_or(0, |state| state.backoff_level);
-    let (mut until, quota) = if status == 429 {
+    let quota = status == 429;
+    let transient = matches!(status, 408 | 500..=599);
+    let mut backoff_level = previous
+        .filter(|state| {
+            (quota && state.quota) || (transient && state.reason == "transient_upstream")
+        })
+        .map_or(0, |state| state.backoff_level);
+    let until = if quota {
         let until = if let Some(hint) = retry_after {
             now.checked_add(hint.max(Duration::from_secs(10)))
                 .unwrap_or_else(|| now + Duration::from_secs(10 * 365 * 86400))
@@ -185,29 +254,29 @@ fn native_update_cooldown(
             }
             now + delay
         };
-        (until, true)
+        previous.filter(|state| state.quota && state.until > now)
+            .map_or(until, |state| until.max(state.until))
     } else {
-        let duration = match status {
-            401 | 402 | 403 => Duration::from_secs(1800),
-            404 => Duration::from_secs(12 * 3600),
-            _ => Duration::from_secs(60),
+        let delay = match status {
+            401 | 402 | 403 => 60,
+            404 => 120,
+            _ => {
+                let delay = [3, 8, 15, 30][usize::from(backoff_level.min(3))];
+                backoff_level = backoff_level.saturating_add(1);
+                delay
+            }
         };
-        (now + duration, false)
+        now + Duration::from_secs(delay)
     };
-    // A late transient failure must never shorten an established quota window.
-    let retain_quota = previous.is_some_and(|state| state.quota && state.until > now);
-    if let Some(current) = previous.filter(|state| state.quota && state.until > now) {
-        until = until.max(current.until);
-    }
     states.insert(
         key,
         NativeCooldown {
             until,
             recorded_at: now,
-            quota: quota || retain_quota,
+            quota,
             backoff_level,
             non_quota_failures: 0,
-            reason: if quota || retain_quota {
+            reason: if quota {
                 "quota"
             } else {
                 match status {
@@ -229,16 +298,36 @@ fn native_cooldown_wait(
     disable_cooling: bool,
     now: Instant,
 ) -> Option<Duration> {
+    let (quota, soft) = native_cooldown_waits(states, account, model, disable_cooling, now);
+    quota.max(soft)
+}
+
+// Keep quota barriers separate so the scheduler can bypass soft cooldowns.
+fn native_cooldown_waits(
+    states: &HashMap<NativeCooldownKey, NativeCooldown>,
+    account: &str,
+    model: &str,
+    disable_cooling: bool,
+    now: Instant,
+) -> (Option<Duration>, Option<Duration>) {
     [
         native_cooldown_key(account, model, false),
         native_cooldown_key(account, model, true),
+        native_oauth_quota_key(account, model),
         native_upstream_failure_key(account),
     ]
     .into_iter()
     .filter_map(|key| states.get(&key))
     .filter(|state| state.active(now, disable_cooling))
-    .map(|state| state.until.saturating_duration_since(now))
-    .max()
+    .fold((None, None), |(mut quota, mut soft), state| {
+        let wait = Some(state.until.saturating_duration_since(now));
+        if state.quota || state.reason == NATIVE_CONFIRMED_QUOTA {
+            quota = quota.max(wait);
+        } else {
+            soft = soft.max(wait);
+        }
+        (quota, soft)
+    })
 }
 
 fn native_upsert_transient_rate_limit(
@@ -270,10 +359,10 @@ fn native_upsert_challenge_cooldown(
     if previous.is_some_and(|state| state.until > now) {
         return;
     }
-    let level = previous.map_or(0, |state| state.backoff_level);
-    let delay = Duration::from_secs(1u64 << level.min(11))
-        .max(Duration::from_secs(10))
-        .min(Duration::from_secs(1800));
+    let level = previous
+        .filter(|state| state.reason == "cloudflare_challenge")
+        .map_or(0, |state| state.backoff_level);
+    let delay = Duration::from_secs((5u64 << level.min(5)).min(120));
     states.insert(
         key,
         NativeCooldown {
@@ -281,7 +370,7 @@ fn native_upsert_challenge_cooldown(
             recorded_at: now,
             quota: false,
             non_quota_failures: 0,
-            backoff_level: level.saturating_add(u8::from(delay < Duration::from_secs(1800))),
+            backoff_level: level.saturating_add(1),
             reason: "cloudflare_challenge",
         },
     );

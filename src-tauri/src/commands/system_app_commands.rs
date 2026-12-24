@@ -76,9 +76,58 @@ async fn run_codex_path_validation(
 }
 
 #[tauri::command]
-pub async fn set_app_path(app: String, path: String) -> Result<(), String> {
-    let normalized_path = modules::process::normalize_windows_user_facing_path(&path);
+pub async fn set_app_path(app: String, path: String, validate: Option<bool>) -> Result<(), String> {
+    let normalized_path = modules::process::normalize_windows_user_facing_path(path.trim());
     tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "windows")]
+        if app == "workbuddy" {
+            modules::process::validate_workbuddy_app_path(std::path::Path::new(&normalized_path))
+                .map_err(|error| {
+                    modules::process::format_workbuddy_app_path_error(
+                        error,
+                        &config::get_user_config().language,
+                    )
+                })?;
+        }
+        if app == "workbuddy_ai" && !normalized_path.is_empty()
+            && modules::workbuddy_ai_account::executable_at(std::path::Path::new(&normalized_path)).is_none()
+        {
+            return Err(modules::workbuddy_ai_account::MISSING_APP_PATH.to_string());
+        }
+        if app == "qoder_cn_ide" && !normalized_path.is_empty()
+            && modules::qoder_cn_clients::resolve_ide(Some(&normalized_path)).is_none()
+        {
+            return Err(format!("APP_PATH_NOT_FOUND:{app}"));
+        }
+        if app == "qoder" && !normalized_path.is_empty() && validate.unwrap_or(false)
+            && modules::process::qoder_ide_launch_candidate(Some(&normalized_path)).is_none()
+        {
+            return Err(format!("APP_PATH_NOT_FOUND:{app}"));
+        }
+        if app == "qoder_desktop" && !normalized_path.is_empty()
+            && modules::qoder_cn_clients::resolve_global_desktop(Some(&normalized_path)).is_none()
+        {
+            return Err(format!("APP_PATH_NOT_FOUND:{app}"));
+        }
+        #[cfg(target_os = "macos")]
+        if app == "qoder_cn" && !normalized_path.is_empty()
+            && modules::qoder_cn_clients::mac_executable(
+                std::path::Path::new(&normalized_path), modules::qoder_cn_clients::Client::Desktop,
+            ).is_none()
+        {
+            return Err(format!("APP_PATH_NOT_FOUND:{app}"));
+        }
+        if validate.unwrap_or(false) && !normalized_path.is_empty()
+            && !(cfg!(windows) && app == "claude" && normalized_path.starts_with("shell:AppsFolder\\"))
+        {
+            let selected = std::path::Path::new(&normalized_path);
+            let usable = selected.is_file()
+                || cfg!(target_os = "macos") && selected.is_dir()
+                    && selected.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+            if !usable {
+                return Err(format!("APP_PATH_NOT_FOUND:{app}"));
+            }
+        }
         config::patch_user_config(move |current| {
             match app.as_str() {
                 "antigravity" | "antigravity_ide" => {
@@ -95,12 +144,18 @@ pub async fn set_app_path(app: String, path: String) -> Result<(), String> {
                 "codebuddy" => current.codebuddy_app_path = normalized_path,
                 "codebuddy_cn" => current.codebuddy_cn_app_path = normalized_path,
                 "qoder" => current.qoder_app_path = normalized_path,
+                "qoder_desktop" => current.qoder_desktop_app_path = normalized_path,
+                "qoder_cn" => current.qoder_cn_app_path = normalized_path,
+                "qoder_cn_ide" => current.qoder_cn_ide_path = normalized_path,
                 "zcode" => current.zcode_app_path = normalized_path,
+                "t3code" => current.t3code_app_path = normalized_path,
+                "orca" => current.orca_app_path = normalized_path,
                 "trae" => current.trae_app_path = normalized_path,
                 "trae_solo" => current.trae_solo_app_path = normalized_path,
                 "trae_cn" => current.trae_cn_app_path = normalized_path,
                 "trae_solo_cn" => current.trae_solo_cn_app_path = normalized_path,
                 "workbuddy" => current.workbuddy_app_path = normalized_path,
+                "workbuddy_ai" => current.workbuddy_ai_app_path = normalized_path,
                 "minimaxcode" | "minimax_code" => current.minimax_code_app_path = normalized_path,
                 "opencode" => current.opencode_app_path = normalized_path,
                 _ => return Err("未知应用类型".to_string()),
@@ -167,19 +222,33 @@ pub fn set_codex_local_access_entry_visible(enabled: bool) -> Result<(), String>
 pub fn detect_app_path(app: String, force: Option<bool>) -> Result<Option<String>, String> {
     let force = force.unwrap_or(false);
     match app.as_str() {
+        "workbuddy_ai" => Ok(modules::workbuddy_ai_account::detect_executable()
+            .map(|path| path.to_string_lossy().into_owned())),
         "windsurf" => Ok(modules::windsurf_instance::detect_and_save_windsurf_launch_path(force)),
         "kiro" => Ok(modules::kiro_instance::detect_and_save_kiro_launch_path(
             force,
         )),
         "cursor" => Ok(modules::cursor_instance::detect_and_save_cursor_launch_path(force)),
         "claude" => Ok(modules::claude_instance::detect_and_save_claude_launch_path(force)),
+        "t3code" => Ok(modules::t3code_instance::detect_and_save_t3code_launch_path(force)),
+        "orca" => Ok(modules::orca::detect_and_save_orca_launch_path(force)),
         "antigravity" | "antigravity_ide" | "antigravity_legacy" | "codex" | "zed" | "vscode"
-        | "codebuddy" | "codebuddy_cn" | "qoder" | "zcode" | "trae" | "trae_solo" | "trae_cn"
-        | "trae_solo_cn" | "opencode" | "workbuddy" | "minimaxcode" | "minimax_code" => Ok(
-            modules::process::detect_and_save_app_path(app.as_str(), force),
-        ),
+        | "codebuddy" | "codebuddy_cn" | "qoder" | "qoder_cn" | "zcode" | "trae" | "trae_solo"
+        | "trae_cn" | "trae_solo_cn" | "opencode" | "workbuddy" | "minimaxcode" | "minimax_code" => {
+            Ok(modules::process::detect_and_save_app_path(app.as_str(), force))
+        }
         _ => Err("未知应用类型".to_string()),
     }
+}
+
+#[tauri::command]
+pub async fn launch_opencode_current() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let config = config::get_user_config();
+        modules::process::start_opencode_with_path(Some(&config.opencode_app_path))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -229,8 +298,9 @@ pub async fn scan_app_launch_targets(
     match app.as_str() {
         "antigravity" | "antigravity_ide" | "antigravity_legacy" | "codex" | "claude"
         | "vscode" | "windsurf" | "kiro" | "cursor" | "codebuddy" | "codebuddy_cn" | "qoder"
-        | "zcode" | "trae" | "trae_solo" | "trae_cn" | "trae_solo_cn" | "workbuddy" | "zed"
-        | "opencode" | "minimaxcode" | "minimax_code" => {}
+        | "qoder_cn" | "zcode" | "trae" | "trae_solo"
+        | "trae_cn" | "trae_solo_cn" | "workbuddy" | "zed"
+        | "opencode" | "minimaxcode" | "minimax_code" | "workbuddy_ai" | "t3code" | "orca" => {}
         _ => return Err("未知应用类型".to_string()),
     }
     let _ = scan_roots;
@@ -311,12 +381,22 @@ pub fn handle_window_close(
     // 执行操作
     match action.as_str() {
         "minimize" => {
-            if !config::get_user_config().show_tray_icon {
+            let config = config::get_user_config();
+            if !config.show_tray_icon {
                 return window.minimize().map_err(|err| err.to_string());
+            }
+            #[cfg(target_os = "windows")]
+            if crate::has_enabled_periodic_account_refresh(&config) {
+                window.hide().map_err(|err| err.to_string())?;
+                modules::process_memory::sync_main_webview_memory_target(window.app_handle());
+                let _ = modules::tray::update_tray_menu(window.app_handle());
+                return Ok(());
             }
             if let Err(err) = modules::floating_card_window::destroy_main_window_to_tray(&window) {
                 modules::logger::log_warn(&format!("[Window] 销毁主窗口失败，回退隐藏: {}", err));
                 let _ = window.hide();
+                #[cfg(target_os = "windows")]
+                modules::process_memory::sync_main_webview_memory_target(window.app_handle());
                 modules::process_memory::trim_idle_process_memory();
             }
             modules::logger::log_info("[Window] 窗口已关闭到托盘");
@@ -520,6 +600,7 @@ pub async fn open_folder(path: String) -> Result<(), String> {
         std::process::Command::new("open")
             .arg(&path)
             .spawn()
+            .map(crate::modules::process::background_child_pid)
             .map_err(|e| format!("打开文件夹失败: {}", e))?;
     }
 
@@ -528,6 +609,7 @@ pub async fn open_folder(path: String) -> Result<(), String> {
         std::process::Command::new("explorer")
             .arg(&path)
             .spawn()
+            .map(crate::modules::process::background_child_pid)
             .map_err(|e| format!("打开文件夹失败: {}", e))?;
     }
 
@@ -536,6 +618,7 @@ pub async fn open_folder(path: String) -> Result<(), String> {
         std::process::Command::new("xdg-open")
             .arg(&path)
             .spawn()
+            .map(crate::modules::process::background_child_pid)
             .map_err(|e| format!("打开文件夹失败: {}", e))?;
     }
 
@@ -604,4 +687,30 @@ pub async fn save_user_memory_list(
 #[tauri::command]
 pub fn get_local_timezone() -> i64 {
     chrono::Local::now().offset().local_minus_utc() as i64 / 60
+}
+
+#[tauri::command]
+pub async fn sync_main_window_theme(
+    app: tauri::AppHandle,
+    is_dark: bool,
+    background_color: Option<String>,
+) -> Result<(), String> {
+    let appearance =
+        modules::main_window_theme::update_saved_appearance(is_dark, background_color.as_deref());
+    #[cfg(target_os = "windows")]
+    {
+        use tauri::Manager;
+        let app_for_task = app.clone();
+        app.run_on_main_thread(move || {
+            if let Some(main) = app_for_task.get_webview_window("main") {
+                modules::main_window_theme::apply_appearance_to_window(&main, appearance);
+            }
+        })
+        .map_err(|err| format!("同步主窗口主题失败: {}", err))?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, appearance);
+    }
+    Ok(())
 }

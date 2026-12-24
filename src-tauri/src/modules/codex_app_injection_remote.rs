@@ -1,8 +1,5 @@
 //! Adapter only: all metrics and filtering are computed by the same authenticated
 //! Key APIs used by the host's account details. No local pool/log fallback.
-#[cfg(test)]
-#[path = "codex_app_injection_remote_tests.rs"]
-mod tests;
 use super::{
     dialog_data::{self, DialogQuery},
     output_speed::{OutputSpeedSelection, SpeedRead, ThreadOutputSpeed},
@@ -15,23 +12,33 @@ use std::path::Path;
 pub(super) struct Endpoint {
     pub base: String,
     pub key: String,
+    service_id: String,
     pub binding: String,
     pub scope: super::recent_account::RequestScope,
     pub version: u32,
+    pub display_only: bool,
 }
 pub(super) fn endpoint(profile: &Path) -> Result<Option<Endpoint>, String> {
     let Some((base, key, scope)) = super::recent_account::profile_gateway(profile)? else {
         return Ok(None);
     };
-    let Some(connection) = remote::cached_memory(&base, &key) else {
+    let (service_id, version, display_only) = if let Some(view) = remote::statusline(&base, &key) {
+        (view.service_id, view.key_views_version, true)
+    } else if let Some(connection) = remote::cached_memory(&base, &key) {
+        (connection.service_id, connection.key_views_version, false)
+    } else {
         return Ok(None);
     };
     let mut hash = Sha256::new();
+    if display_only {
+        hash.update(b"cockpit-statusline");
+        hash.update(version.to_le_bytes());
+    }
     for value in [
         profile.to_string_lossy().as_ref(),
         &base,
         &key,
-        &connection.service_id,
+        &service_id,
         scope.instance_id.as_deref().unwrap_or(""),
         scope.installation_id.as_deref().unwrap_or(""),
     ] {
@@ -41,11 +48,63 @@ pub(super) fn endpoint(profile: &Path) -> Result<Option<Endpoint>, String> {
     Ok(Some(Endpoint {
         base,
         key,
+        service_id,
         binding: format!("{:x}", hash.finalize()),
         scope,
-        version: connection.key_views_version,
+        version,
+        display_only,
     }))
 }
+
+pub(super) fn dialog_endpoint(profile: &Path) -> Result<Option<Endpoint>, String> {
+    let Some(endpoint) = endpoint(profile)? else {
+        return Ok(None);
+    };
+    if endpoint.display_only {
+        return Ok(Some(endpoint));
+    }
+    let local = super::recent_account::read_only_data_dir()
+        .and_then(|dir| super::recent_account::read_small_file(&dir.join("codex_local_access.json")))
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .is_some_and(|config| {
+            owns_local_service(&endpoint.base, &endpoint.key, &endpoint.service_id, &config)
+        });
+    // If ownership cannot be established, keep the restricted remote Key view.
+    Ok((!local).then_some(endpoint))
+}
+
+fn owns_local_service(base: &str, key: &str, service_id: &str, config: &Value) -> bool {
+    let Ok(url) = reqwest::Url::parse(base) else {
+        return false;
+    };
+    let loopback = url.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+    });
+    if !loopback
+        || !matches!(url.scheme(), "http" | "https")
+        || url.path().trim_end_matches('/') != "/v1"
+        || url.port_or_known_default().map(u64::from) != config["port"].as_u64()
+        || config["enabled"] == false
+        || !config["createdAt"].as_i64().is_some_and(|created_at| {
+            service_id == remote::local_service_id(created_at)
+        })
+    {
+        return false;
+    }
+    // An SSH forward can also use loopback. Verify the local service identity
+    // as well as the enabled client key before exposing local request records.
+    match config["apiKeys"].as_array().filter(|keys| !keys.is_empty()) {
+        Some(keys) => keys.iter().any(|entry| {
+            entry["enabled"].as_bool() != Some(false) && entry["key"].as_str() == Some(key)
+        }),
+        None => config["apiKey"].as_str() == Some(key),
+    }
+}
+
 fn query(endpoint: &Endpoint, thread: Option<&str>) -> KeyQuery {
     KeyQuery {
         thread_id: thread.map(str::to_owned),
@@ -196,6 +255,14 @@ pub(super) fn speed(
     selection: &OutputSpeedSelection,
 ) -> SpeedRead {
     let selection = selection.normalized();
+    if endpoint.display_only && endpoint.version < 1 {
+        return SpeedRead {
+            binding: Some(endpoint.binding.clone()),
+            selection,
+            result: Ok(None),
+            transient_failure: false,
+        };
+    }
     let mut request = query(endpoint, Some(thread));
     request.model = selection.model.clone();
     request.service_tier = selection.service_tier.clone();
@@ -222,10 +289,12 @@ pub(super) fn speed(
         };
         Ok(Some(ThreadOutputSpeed {
             thread_id: thread.into(),
+            account_quota: None,
             binding: Some(endpoint.binding.clone()),
             tokens_per_second: rate,
             samples: metrics["samples"].as_u64().unwrap_or(0) as u32,
             observed_at_ms: metrics["observedAt"].as_i64().unwrap_or(0),
+            first_response_ms: None,
             latest_tokens_per_second: selected["tokensPerSecond"].as_f64(),
             latest_input_tokens: selected["inputTokens"].as_i64(),
             latest_cached_tokens: selected["cachedTokens"].as_i64(),

@@ -1,7 +1,9 @@
 #[cfg(target_os = "macos")]
 use swift_rs::SwiftLinker;
 
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
+mod build_frontend;
 
 #[cfg(target_os = "macos")]
 fn link_macos_swift_runtime_rpaths() {
@@ -37,6 +39,7 @@ fn main() {
     if target.ends_with("-windows-msvc") {
         println!("cargo:rustc-link-arg-bin=cockpit-tools=/STACK:8388608");
     }
+    build_frontend::verify_production_frontend(&target);
     println!("cargo:rustc-env=COCKPIT_RUST_TARGET={target}");
 
     // The cfg gate selects the build host. Only link Swift for a macOS target,
@@ -48,6 +51,10 @@ fn main() {
             .link();
         link_swift_package_products("MacosNativeMenuSwift");
         link_macos_swift_runtime_rpaths();
+        // Wry imports the two Network.framework proxy constructors added in
+        // macOS 14. Keep the host launchable on earlier versions. Only the
+        // availability-checked OAuth WebView may use those symbols.
+        println!("cargo:rustc-link-arg=-Wl,-weak_framework,Network");
     }
 
     tauri_build::build()

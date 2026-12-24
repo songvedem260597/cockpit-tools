@@ -1,4 +1,7 @@
+import { withCliLaunchPath } from '../utils/cliLaunchPath';
 import { invoke } from "@tauri-apps/api/core";
+import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
+import { t } from "i18next";
 import { CODEX_PATH_RECOVERY_CANCELLED, codexPathRecoveryKey, withCodexPathRecovery } from "../stores/useCodexPathRecoveryStore";
 import { withProxyEnginePrerequisite } from "../utils/codexProxyEnginePrerequisite";
 import { createPlatformInstanceService } from "./platform/createPlatformInstanceService";
@@ -12,6 +15,8 @@ import type {
   CodexSessionRecord,
   CodexSessionSearchOptions,
   CodexSessionTokenStats,
+  CodexSessionUsageCursor,
+  CodexSessionUsagePage,
   CodexSessionUsageQuery,
   CodexSessionUsageReport,
   CodexSessionUsageSyncResult,
@@ -44,11 +49,24 @@ export function listInstancesForLaunchConfirmation(): Promise<InstanceProfile[]>
     .finally(() => { launchConfirmationRead = undefined; });
 }
 export const deleteInstance = service.deleteInstance;
+export interface PendingCodexSwitch {
+  bindAccountId: string;
+  appSpeed?: CodexAppSpeed;
+  launchMode?: InstanceLaunchMode;
+  workingDir?: string;
+  modelRouting?: CodexInstanceModelRouting;
+}
+
+export type CodexMaintenanceAction = 'reset' | 'undo' | { websocket: { provider: string; enabled: boolean } };
+
 export async function startInstance(
   instanceId: string,
   options?: {
+    maintenance?: CodexMaintenanceAction;
     transferConflictingAccount?: boolean;
     skipFailedStep?: string;
+    expectedSwitchBinding?: string;
+    pendingSwitch?: PendingCodexSwitch;
   },
 ): Promise<InstanceProfile> {
   const startedAt = performance.now();
@@ -59,14 +77,34 @@ export async function startInstance(
   try {
     const args = {
       instanceId,
+      ...(options?.maintenance && { maintenance: options.maintenance }),
       transferConflictingAccount:
         options?.transferConflictingAccount === true ? true : null,
       skipFailedStep: options?.skipFailedStep ?? null,
+      ...(options?.pendingSwitch && { pendingSwitch: options.pendingSwitch }),
+      ...(options?.expectedSwitchBinding === undefined
+        ? {}
+        : { expectedSwitchBinding: options.expectedSwitchBinding }),
     };
     return await withCodexPathRecovery(
-      () => {
+      async () => {
         attempted = true;
-        return withProxyEnginePrerequisite(invoke<InstanceProfile>("codex_start_instance", args));
+        try {
+          return await withProxyEnginePrerequisite(invoke<InstanceProfile>("codex_start_instance", args));
+        } catch (error) {
+          // This signal is emitted only before the old client is stopped or a profile is written.
+          if (String(error).replace(/^Error:\s*/, "") !== "CODEX_API_SERVICE_ENABLE_REQUIRED") throw error;
+          const enable = await confirmDialog(t("codex.localAccess.enableBeforeActivateMessage"), {
+            title: t("codex.localAccess.enableBeforeActivateTitle"),
+            kind: "warning",
+            okLabel: t("codex.localAccess.enableAndActivateAction"),
+            cancelLabel: t("common.cancel"),
+          });
+          if (!enable) throw new Error("CODEX_START_CANCELLED");
+          return withProxyEnginePrerequisite(invoke<InstanceProfile>("codex_start_instance", {
+            ...args, enableApiService: true,
+          }));
+        }
       },
       { key: codexPathRecoveryKey("codex_start_instance", args) },
     );
@@ -98,8 +136,14 @@ export async function switchInstanceAccount(
   instanceId: string,
   bindAccountId: string,
   appSpeed?: CodexAppSpeed,
+  launchMode?: InstanceLaunchMode,
+  workingDir?: string,
+  modelRouting?: CodexInstanceModelRouting,
 ): Promise<boolean> {
-  const args = { instanceId, bindAccountId, appSpeed: appSpeed ?? null };
+  const args = {
+    instanceId, bindAccountId, appSpeed: appSpeed ?? null, launchMode, workingDir,
+    ...(modelRouting && { modelRouting }),
+  };
   return withCodexPathRecovery(
     () => withProxyEnginePrerequisite(invoke<boolean>("codex_switch_instance_account", args)),
     { key: codexPathRecoveryKey("codex_switch_instance_account", args) },
@@ -124,7 +168,8 @@ export async function createInstance(payload: {
   launchMode?: InstanceLaunchMode;
   appSpeed?: CodexAppSpeed;
   copySourceInstanceId: string;
-  initMode?: "copy" | "empty" | "existingDir";
+  copyTimeoutSeconds?: number;
+  initMode?: "copy" | "empty" | "existingDir" | "cliConfig";
 }): Promise<InstanceProfile> {
   return await invoke("codex_create_instance", {
     name: payload.name,
@@ -136,6 +181,7 @@ export async function createInstance(payload: {
     launchMode: payload.launchMode ?? "app",
     appSpeed: payload.appSpeed ?? "standard",
     copySourceInstanceId: payload.copySourceInstanceId,
+    copyTimeoutSeconds: payload.copyTimeoutSeconds ?? null,
     initMode: payload.initMode ?? "copy",
   });
 }
@@ -339,10 +385,11 @@ export async function previewCodexInstanceLaunchCommand(payload: {
 export async function getCodexInstanceLaunchCommand(
   instanceId: string,
   terminal?: string,
+  customCommand?: string,
 ): Promise<CodexInstanceLaunchInfo> {
-  const args = { instanceId, terminal: terminal ?? null };
+  const args = { instanceId, terminal: terminal ?? null, ...(customCommand?.trim() ? { customCommand } : {}) };
   return withCodexPathRecovery(
-    () => invoke<CodexInstanceLaunchInfo>("codex_get_instance_launch_command", args),
+    () => withCliLaunchPath("codex_cli", () => invoke<CodexInstanceLaunchInfo>("codex_get_instance_launch_command", args)),
     { key: codexPathRecoveryKey("codex_get_instance_launch_command", args) },
   );
 }
@@ -350,10 +397,16 @@ export async function getCodexInstanceLaunchCommand(
 export async function executeCodexInstanceLaunchCommand(
   instanceId: string,
   terminal?: string,
-): Promise<string> {
-  const args = { instanceId, terminal: terminal ?? null };
+  customCommand?: string,
+  options?: { afterSwitch: boolean },
+): Promise<string | null> {
+  const args = {
+    instanceId, terminal: terminal ?? null,
+    ...(customCommand?.trim() ? { customCommand } : {}),
+    ...(options?.afterSwitch ? { afterSwitch: true } : {}),
+  };
   return withCodexPathRecovery(
-    () => invoke<string>("codex_execute_instance_launch_command", args),
+    () => withCliLaunchPath("codex_cli", () => invoke<string | null>("codex_execute_instance_launch_command", args)),
     { key: codexPathRecoveryKey("codex_execute_instance_launch_command", args) },
   );
 }
@@ -418,13 +471,47 @@ export async function querySessionUsage(
   return await invoke("codex_query_session_usage", { query });
 }
 
+export async function querySessionUsageRequests(
+  query: CodexSessionUsageQuery,
+  cursor: CodexSessionUsageCursor | null,
+): Promise<CodexSessionUsagePage> {
+  return await invoke("codex_query_session_usage_requests", { query, cursor });
+}
+
+const sessionUsageScopeFields = [
+  "fromTimestamp", "toTimestamp", "instanceId", "model", "projectKey", "sessionId",
+] as const;
+
+let sessionUsageScan: {
+  query: CodexSessionUsageQuery;
+  promise: Promise<CodexSessionUsageSyncResult>;
+} | undefined;
+
 export async function syncSessionUsage(
   options: { rebuild?: boolean; query?: CodexSessionUsageQuery } = {},
 ): Promise<CodexSessionUsageSyncResult> {
-  return await invoke("codex_sync_session_usage", {
-    rebuild: options.rebuild ?? false,
-    query: options.query ?? {},
-  });
+  const { rebuild = false, query = {} } = options;
+  const active = sessionUsageScan;
+  if (active && !rebuild) {
+    const result = await active.promise;
+    if (
+      sessionUsageScopeFields.every((field) => (active.query[field] ?? null) === (query[field] ?? null))
+      && Boolean(active.query.includeProjects) === Boolean(query.includeProjects)
+    ) {
+      return result;
+    }
+    return { ...result, report: await querySessionUsage(query) };
+  }
+
+  const promise = invoke<CodexSessionUsageSyncResult>("codex_sync_session_usage", { rebuild, query });
+  // An explicit rebuild still goes through the backend's exclusive scan lock.
+  if (active) return await promise;
+  sessionUsageScan = { query, promise };
+  try {
+    return await promise;
+  } finally {
+    sessionUsageScan = undefined;
+  }
 }
 
 export async function moveSessionsToTrashAcrossInstances(
@@ -521,6 +608,26 @@ export async function openSessionLocation(
   });
 }
 
+export type CodexSessionResumeTarget =
+  | "recentActivity" | "lastCreated" | "previousDesktopSession" | "specific" | "allRunning";
+
+export interface CodexSessionResumeSettings {
+  onQuotaReset?: boolean;
+  enabled: boolean;
+  target: CodexSessionResumeTarget;
+  waitSeconds: 25 | 60 | 120;
+  threadId: string | null;
+  prompt: string;
+}
+
+export function getCodexSessionResumeSettings(instanceId: string) {
+  return invoke<CodexSessionResumeSettings>("codex_get_session_resume_settings", { instanceId });
+}
+
+export function saveCodexSessionResumeSettings(instanceId: string, settings: CodexSessionResumeSettings) {
+  return invoke<void>("codex_save_session_resume_settings", { instanceId, settings });
+}
+
 /** Open rollout JSONL with the OS default app (#1510). */
 export async function openSessionRollout(
   sessionId: string,
@@ -530,4 +637,10 @@ export async function openSessionRollout(
     instanceId: instanceId ?? null,
     sessionId,
   });
+}
+
+export function quotaResumeQueue(instanceId: string, cancel?: string) {
+  return invoke<{ thread: string; turn: string; time: number; reset: number | null }[]>(
+    "codex_quota_resume_queue", { instanceId, cancel },
+  );
 }

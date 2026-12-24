@@ -50,3 +50,5 @@ export function setAntigravityRuntimeTargetFromPlatform(platformId: PlatformId):
     setAntigravityRuntimeTarget(DEFAULT_ANTIGRAVITY_RUNTIME_TARGET);
   }
 }
+
+export * from './antigravityRuntimeTarget';

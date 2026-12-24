@@ -64,13 +64,7 @@ function classifyChange(commit: UpstreamCommit): RelevantChange | null {
     areas.add('Codex');
   }
   if (text.includes('antigravity')) areas.add('Antigravity');
-  if (
-    text.includes('claude') ||
-    text.includes('anthropic') ||
-    text.includes('desktop gateway')
-  ) {
-    areas.add('Claude');
-  }
+  if (/windows|powershell|classic sidebar/i.test(text)) areas.add('Windows');
 
   if (areas.size === 0) return null;
   return {
@@ -87,7 +81,7 @@ function hasRelevantSourceFiles(files: UpstreamFile[]): boolean {
     return (
       path.includes('codex') ||
       path.includes('antigravity') ||
-      path.includes('claude') ||
+      /windows|powershell|useclassicnavscale/.test(path) ||
       path.includes('agent_identity') ||
       path.includes('api_service')
     );
@@ -126,7 +120,7 @@ export function LiteUpdateCenter() {
         changes.push({
           sha: compare.commits[compare.commits.length - 1].sha,
           url: `${UPSTREAM_REPOSITORY_URL}/compare/${LITE_SOURCE_BASE_COMMIT}...main`,
-          title: 'Repo gốc có thay đổi trong mã Codex hoặc Antigravity',
+          title: 'Repo gốc có thay đổi trong mã Codex, Antigravity hoặc Windows',
           areas: ['Cần xem bản so sánh mã nguồn'],
         });
       }
@@ -165,7 +159,7 @@ export function LiteUpdateCenter() {
           <span className="lite-content-eyebrow">CẬP NHẬT MÃ NGUỒN</span>
           <h1>Kiểm tra bản chính</h1>
           <p>
-            Theo dõi thay đổi liên quan đến Codex và Antigravity trước khi đưa vào bản Lite.
+            Theo dõi thay đổi liên quan đến Codex, Antigravity và Windows trước khi đưa vào bản Lite.
           </p>
         </div>
         <button type="button" className="lite-update-refresh" onClick={() => void check()} disabled={checking}>
@@ -180,7 +174,7 @@ export function LiteUpdateCenter() {
           <strong>v{LITE_VERSION}</strong>
         </div>
         <div>
-          <span>Nền mã nguồn Lite</span>
+          <span>Codex, Antigravity và Windows</span>
           <strong>{LITE_SOURCE_BASE_VERSION}</strong>
           <small>{LITE_SOURCE_BASE_DATE} · {LITE_SOURCE_BASE_COMMIT.slice(0, 8)}</small>
         </div>
@@ -200,7 +194,7 @@ export function LiteUpdateCenter() {
           <ShieldCheck size={20} />
           <div>
             <strong>Đã đồng bộ phần liên quan</strong>
-            <p>Chưa có thay đổi mới cần đưa vào Codex hoặc Antigravity của bản Lite.</p>
+            <p>Chưa có thay đổi mới cần đưa vào Codex, Antigravity hoặc Windows của bản Lite.</p>
           </div>
         </div>
       ) : null}
@@ -211,7 +205,7 @@ export function LiteUpdateCenter() {
             <GitCommitHorizontal size={18} />
             <div>
               <h2>Có {result.changes.length} thay đổi cần xem</h2>
-              <p>Chỉ hiển thị các commit có khả năng ảnh hưởng đến Codex hoặc Antigravity.</p>
+              <p>Chỉ hiển thị các commit có khả năng ảnh hưởng đến Codex, Antigravity hoặc Windows.</p>
             </div>
           </div>
           {result.changes.map((change) => (

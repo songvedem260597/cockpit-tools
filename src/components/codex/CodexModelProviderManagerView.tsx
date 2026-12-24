@@ -1,7 +1,11 @@
+import { AccountOverviewToolbar } from '../AccountOverviewToolbar';
+import { ResponsiveDisclosure } from '../ResponsiveDisclosure';
 import { canShowCodexProviderBalance } from "../../utils/codexDeepSeekAccess";
-import { resolveNewApiQuotaSnapshot } from "../../services/modelProviderUsageService";
+import { ModelProviderUsagePanel } from "../model-provider/ModelProviderUsagePanel";
+import { presentNewApiQuota, resolveNewApiQuotaSnapshot } from "../../services/modelProviderUsageService";
 import { OpenAIOfficialUsagePanel } from './OpenAIOfficialUsagePanel';
 import { currentOpenAIUsageState, isOpenAIOfficialUsageUrl } from '../../utils/openaiOfficialUsage';
+import { currentCustomProviderUsageState } from '../../utils/codexCustomProviderUsage';
 import { ModalErrorMessage } from "../ModalErrorMessage";
 import { Bird, ArrowDownWideNarrow, ArrowDown, ArrowUp, CircleAlert, ChevronDown, Copy, Clock, Database, ExternalLink, FileCode, GripVertical, Link2, LayoutGrid, Pencil, Plus, Rows3, Trash2, X, Search, Settings, Activity, RefreshCw, RotateCw, Play } from "lucide-react";
 import { MultiSelectFilterDropdown } from "../MultiSelectFilterDropdown";
@@ -32,7 +36,6 @@ export function CodexModelProviderManagerView(props: CodexModelProviderManagerVi
     formatUsageDetailLabel,
     formatUsageDetailValue,
     formatUsageQuotaValue,
-    formatUsageMoney,
     apiKeyPickerProviderId,
     openProviderPelican,
     batchTestCancelling,
@@ -70,6 +73,7 @@ export function CodexModelProviderManagerView(props: CodexModelProviderManagerVi
     handleDeleteBatchTestResults,
     handleDeleteProvider,
     handleEnableProvider,
+    handleOpenUninitializedInstance,
     handleOpenInstanceConfig,
     handleProviderCustomSortDragMove,
     handleProviderCustomSortDragStart,
@@ -87,6 +91,7 @@ export function CodexModelProviderManagerView(props: CodexModelProviderManagerVi
     loading,
     maskAccountText,
     maskApiKey,
+    openingInstanceId,
     moveProviderCustomSortProvider,
     notice,
     openBatchTestModal,
@@ -199,7 +204,7 @@ export function CodexModelProviderManagerView(props: CodexModelProviderManagerVi
         <CodexQuickConfigCard onClose={() => setShowQuickConfigModal(false)} />
       )}
 
-      <div className="toolbar">
+      <AccountOverviewToolbar>
         <div className="toolbar-left">
           <div className="search-box">
             <Search className="search-icon" size={16} />
@@ -226,61 +231,63 @@ export function CodexModelProviderManagerView(props: CodexModelProviderManagerVi
               <LayoutGrid size={16} />
             </button>
           </div>
-          <MultiSelectFilterDropdown
-            options={providerFilterOptions}
-            selectedValues={providerNameFilter}
-            allLabel={t("common.shared.filter.all", {
-              count: providers.length,
-            })}
-            filterLabel={t("common.shared.filterLabel", "筛选")}
-            clearLabel={t("accounts.clearFilter", "清空筛选")}
-            emptyLabel={t("common.none", "暂无")}
-            ariaLabel={t("common.shared.filterLabel", "筛选")}
-            onToggleValue={(value) =>
-              setProviderNameFilter((previous) =>
-                previous.includes(value)
-                  ? previous.filter((item) => item !== value)
-                  : [...previous, value],
-              )
-            }
-            onClear={() => setProviderNameFilter([])}
-          />
-          <SingleSelectFilterDropdown
-            value={providerSortBy}
-            options={[
-              ...(providerSortBy === "test_result"
-                ? [{ value: "test_result", label: t("codex.modelProviders.batchTest.resultsTitle") }]
-                : []),
-              {
-                value: "name",
-                label: t("common.shared.sort.name"),
-              },
-              {
-                value: "created_at",
-                label: t("common.shared.sort.createdAt", "按创建时间"),
-              },
-              {
-                value: "custom",
-                label: t("codex.modelProviders.sort.custom", "自定义顺序"),
-              },
-            ]}
-            ariaLabel={t("common.shared.sortLabel", "排序")}
-            icon={<ArrowDownWideNarrow size={14} />}
-            onChange={handleProviderSortByChange}
-          />
-          {!isProviderCustomSortActive && providerSortBy !== "test_result" && (
-            <button
-              className="sort-direction-btn"
-              onClick={() =>
-                setProviderSortDirection((previous) =>
-                  previous === "asc" ? "desc" : "asc",
+          <ResponsiveDisclosure variant="filters" label={(providerNameFilter.length) ? t('common.activeFilters', { count: providerNameFilter.length }) : t('accounts.filterLabel')} showLabel>
+            <MultiSelectFilterDropdown
+              options={providerFilterOptions}
+              selectedValues={providerNameFilter}
+              allLabel={t("common.shared.filter.all", {
+                count: providers.length,
+              })}
+              filterLabel={t("common.shared.filterLabel", "筛选")}
+              clearLabel={t("accounts.clearFilter", "清空筛选")}
+              emptyLabel={t("common.none", "暂无")}
+              ariaLabel={t("common.shared.filterLabel", "筛选")}
+              onToggleValue={(value) =>
+                setProviderNameFilter((previous) =>
+                  previous.includes(value)
+                    ? previous.filter((item) => item !== value)
+                    : [...previous, value],
                 )
               }
-              title={t("common.shared.sort.toggleDirection", "切换排序方向")}
-            >
-              {providerSortDirection === "desc" ? "⬇" : "⬆"}
-            </button>
-          )}
+              onClear={() => setProviderNameFilter([])}
+            />
+            <SingleSelectFilterDropdown
+              value={providerSortBy}
+              options={[
+                ...(providerSortBy === "test_result"
+                  ? [{ value: "test_result", label: t("codex.modelProviders.batchTest.resultsTitle") }]
+                  : []),
+                {
+                  value: "name",
+                  label: t("common.shared.sort.name"),
+                },
+                {
+                  value: "created_at",
+                  label: t("common.shared.sort.createdAt", "按创建时间"),
+                },
+                {
+                  value: "custom",
+                  label: t("codex.modelProviders.sort.custom", "自定义顺序"),
+                },
+              ]}
+              ariaLabel={t("common.shared.sortLabel", "排序")}
+              icon={<ArrowDownWideNarrow size={14} />}
+              onChange={handleProviderSortByChange}
+            />
+            {!isProviderCustomSortActive && providerSortBy !== "test_result" && (
+              <button
+                className="sort-direction-btn"
+                onClick={() =>
+                  setProviderSortDirection((previous) =>
+                    previous === "asc" ? "desc" : "asc",
+                  )
+                }
+                title={t("common.shared.sort.toggleDirection", "切换排序方向")}
+              >
+                {providerSortDirection === "desc" ? <ArrowDown size={15} /> : <ArrowUp size={15} />}
+              </button>
+            )}
+          </ResponsiveDisclosure>
         </div>
         <div className="toolbar-right">
           <button
@@ -304,25 +311,27 @@ export function CodexModelProviderManagerView(props: CodexModelProviderManagerVi
           >
             <Plus size={14} />
           </button>
-          <button
-            className="btn btn-secondary icon-only"
-            onClick={() => setShowQuickConfigModal(true)}
-            title={t("codex.modelProviders.quickConfig.title", "当前 Codex 配置")}
-          >
-            <Settings size={14} />
-          </button>
-          {selectedProviderIds.size > 0 && (
+          <ResponsiveDisclosure>
             <button
-              className="btn btn-danger icon-only"
-              onClick={() => void handleBatchDeleteProviders()}
-              disabled={deletingProviders}
-              title={`${t("common.delete", "删除")} (${selectedProviderIds.size})`}
+              className="btn btn-secondary icon-only"
+              onClick={() => setShowQuickConfigModal(true)}
+              title={t("codex.modelProviders.quickConfig.title", "当前 Codex 配置")}
             >
-              {deletingProviders ? <RefreshCw size={14} className="loading-spinner" /> : <Trash2 size={14} />}
+              <Settings size={14} />
             </button>
-          )}
+            {selectedProviderIds.size > 0 && (
+              <button
+                className="btn btn-danger icon-only"
+                onClick={() => void handleBatchDeleteProviders()}
+                disabled={deletingProviders}
+                title={`${t("common.delete", "删除")} (${selectedProviderIds.size})`}
+              >
+                {deletingProviders ? <RefreshCw size={14} className="loading-spinner" /> : <Trash2 size={14} />}
+              </button>
+            )}
+          </ResponsiveDisclosure>
         </div>
-      </div>
+      </AccountOverviewToolbar>
 
       {error && (
         <div className="add-status error">
@@ -397,7 +406,8 @@ export function CodexModelProviderManagerView(props: CodexModelProviderManagerVi
             const primaryApiKey = getSelectedProviderApiKey(provider);
             const enabling = enablingProviderId === provider.id;
             const usageState = isOpenAIOfficialUsageUrl(provider.baseUrl)
-              ? currentOpenAIUsageState(provider, primaryApiKey?.apiKey ?? '', providerUsageMap[provider.id]) : providerUsageMap[provider.id];
+              ? currentOpenAIUsageState(provider, primaryApiKey?.apiKey ?? '', providerUsageMap[provider.id])
+              : currentCustomProviderUsageState(provider, providerUsageMap[provider.id]);
             const usageSummary = usageState?.summary;
             const usagePrimaryText = usageSummary
               ? formatUsageQuotaValue(
@@ -453,11 +463,11 @@ export function CodexModelProviderManagerView(props: CodexModelProviderManagerVi
               const item = usageSummary?.details?.find((detail) => detail.key === key);
               return item ? formatUsageDetailValue(item, usageSummary?.unit) : "-";
             };
-            const {
-              granted: totalGranted,
-              available: totalAvailable,
-              expiresAt,
-            } = resolveNewApiQuotaSnapshot(usageSummary);
+            const newApiQuota = presentNewApiQuota(
+              usageSummary,
+              t("codex.newApi.quota.unlimited", "不限量"),
+              t("dashboard.noData", "暂无数据"),
+            );
             const tokenPlanResetDetail = usageSummary?.details?.find((detail) =>
               ["intervalExpiresAt", "weeklyExpiresAt", "expiresAt"].includes(
                 detail.key,
@@ -469,23 +479,6 @@ export function CodexModelProviderManagerView(props: CodexModelProviderManagerVi
                   usageSummary?.unit,
                 )
               : "-";
-            const progressPercent =
-              usageMode === "new_api" &&
-              totalGranted != null &&
-              totalAvailable != null &&
-              totalGranted > 0
-                ? Math.max(
-                    0,
-                    Math.min(
-                      100,
-                      Math.round(
-                        (totalAvailable / totalGranted) * 100,
-                      ),
-                    ),
-                  )
-                : usageSummary?.quotaUnlimited
-                  ? 100
-                  : 0;
             return (
               <div
                 className={`codex-account-card codex-provider-card ${active ? "current" : ""} ${sponsorProvider ? "sponsor-api-account" : ""}`}
@@ -646,6 +639,14 @@ export function CodexModelProviderManagerView(props: CodexModelProviderManagerVi
                         </div>
                       </div>
                     </div>
+                  ) : provider.customUsage || usageSummary?.mode === "custom" ? (
+                    <ModelProviderUsagePanel
+                      summary={usageSummary}
+                      loading={usageState?.loading}
+                      error={usageState?.error}
+                      unavailable={usageState?.unavailable}
+                      variant="card"
+                    />
                   ) : usageMode === "sub2api" ? (
                     <div className="codex-api-key-usage-panel sub2api">
                       <div className="codex-api-key-usage-grid">
@@ -671,15 +672,7 @@ export function CodexModelProviderManagerView(props: CodexModelProviderManagerVi
                     <div className="codex-api-key-usage-panel">
                       <div
                         className="quota-item codex-api-key-quota-item new-api"
-                        title={`${t("codex.cockpitApi.balance", "额度")}：${
-                          usageSummary?.quotaUnlimited
-                            ? t("codex.newApi.quota.unlimited", "不限量")
-                            : totalAvailable != null && totalGranted != null
-                              ? `${formatUsageMoney(totalAvailable, usageSummary?.unit)} / ${formatUsageMoney(totalGranted, usageSummary?.unit)}`
-                              : totalAvailable != null
-                                ? formatUsageMoney(totalAvailable, usageSummary?.unit)
-                                : "-"
-                        }`}
+                        title={`${t("codex.cockpitApi.balance", "额度")}：${newApiQuota.text}`}
                       >
                         <div className="quota-header">
                           <Database size={14} />
@@ -687,24 +680,17 @@ export function CodexModelProviderManagerView(props: CodexModelProviderManagerVi
                             {t("codex.cockpitApi.balance", "额度")}
                           </span>
                           <span className="quota-pct high">
-                            {usageSummary?.quotaUnlimited
-                              ? t("codex.newApi.quota.unlimited", "不限量")
-                              : totalAvailable != null && totalGranted != null
-                                ? `${formatUsageMoney(totalAvailable, usageSummary?.unit)} / ${formatUsageMoney(totalGranted, usageSummary?.unit)}`
-                                : totalAvailable != null
-                                  ? formatUsageMoney(totalAvailable, usageSummary?.unit)
-                                : "-"}
+                            {newApiQuota.text}
                           </span>
                         </div>
-                        <div className="quota-bar-track">
-                          <div
-                            className="quota-bar high"
-                            style={{ width: `${progressPercent}%` }}
-                          />
-                        </div>
+                        {newApiQuota.percent != null && (
+                          <div className="quota-bar-track">
+                            <div className="quota-bar high" style={{ width: `${newApiQuota.percent}%` }} />
+                          </div>
+                        )}
                         <span className="quota-reset">
-                          {expiresAt != null && expiresAt > 0
-                            ? `${t("codex.modelProviders.usage.fields.expiresAt", "过期时间")} ${new Date(expiresAt * 1000).toLocaleDateString()}`
+                          {newApiQuota.expiresAt != null && newApiQuota.expiresAt > 0
+                            ? `${t("codex.modelProviders.usage.fields.expiresAt", "过期时间")} ${new Date(newApiQuota.expiresAt * 1000).toLocaleDateString()}`
                             : t("dashboard.noData", "暂无数据")}
                         </span>
                       </div>
@@ -733,22 +719,6 @@ export function CodexModelProviderManagerView(props: CodexModelProviderManagerVi
                   </button>
                   <div className="card-footer">
                     <div className="card-actions">
-                      <button
-                        type="button"
-                        className="card-action-btn"
-                        onClick={() => void handleOpenInstanceConfig(targetInstanceId)}
-                        title={`${t("instances.form.codexQuickConfig.openConfig")} · ${targetInstanceName}`}
-                        aria-label={`${t("instances.form.codexQuickConfig.openConfig")} · ${targetInstanceName}`}
-                      >
-                        <FileCode size={14} />
-                      </button>
-                      <button
-                        className="card-action-btn"
-                        onClick={() => setProviderDetailId(provider.id)}
-                        title={t("codex.modelProviders.usage.detailTitle", "服务面板")}
-                      >
-                        <Database size={14} />
-                      </button>
                       {showBalance && <button
                         className="card-action-btn"
                         disabled={!primaryApiKey || usageState?.loading}
@@ -763,77 +733,96 @@ export function CodexModelProviderManagerView(props: CodexModelProviderManagerVi
                           className={usageState?.loading ? "loading-spinner" : undefined}
                         />
                       </button>}
-                      <button
-                        className="card-action-btn success"
-                        disabled={!primaryApiKey || enabling || !targetInstanceReady}
-                        title={
-                          targetInstanceReady
-                            ? t("codex.modelProviders.enableAndStart", "启用并启动")
-                            : t(
-                                "codex.modelProviders.instance.uninitializedHint",
-                                "目标实例尚未初始化，请先到应用多开页启动一次。",
-                              )
-                        }
-                        onClick={() =>
-                          primaryApiKey &&
-                          void handleEnableProvider(
-                            provider,
-                            primaryApiKey,
-                            targetInstanceId,
-                            targetInstanceName,
-                          )
-                        }
-                      >
-                        {enabling ? (
-                          <RefreshCw size={14} className="loading-spinner" />
-                        ) : (
-                          <Play size={14} />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        className="card-action-btn"
-                        disabled={!primaryApiKey}
-                        onClick={() => openBatchTestModal(provider)}
-                        title={t("codex.localAccess.testAction", "测试")}
-                      >
-                        <Activity size={14} />
-                      </button>
-                      <button
-                        className="card-action-btn"
-                        onClick={() => openEditModal(
-                          provider, undefined, provider.apiKeys.length > 1 ? primaryApiKey?.id : undefined,
-                        )}
-                        title={t("instances.actions.edit", "编辑")}
-                      >
-                        <Pencil size={14} />
-                      </button>
-                      <button
-                        className="card-action-btn"
-                        onClick={() => {
-                          const targetUrl = normalizeApiKeyFunOfficialUrl(
-                            provider.website ||
-                            provider.apiKeyUrl ||
-                            provider.baseUrl,
-                          );
-                          if (!targetUrl) return;
-                          window.open(targetUrl, "_blank", "noopener,noreferrer");
-                        }}
-                        title={t("codex.modelProviders.website", "官网")}
-                        disabled={!(provider.website || provider.apiKeyUrl || provider.baseUrl)}
-                      >
-                        <ExternalLink size={14} />
-                      </button>
-                      <button
-                        className="card-action-btn danger"
-                        onClick={() => void handleDeleteProvider(provider)}
-                        disabled={deletingProviders}
-                        title={t("common.delete", "删除")}
-                      >
-                        {deletingProviderIds.has(provider.id)
-                          ? <RefreshCw size={14} className="loading-spinner" />
-                          : <Trash2 size={14} />}
-                      </button>
+                      <ResponsiveDisclosure variant="card">
+                        <button
+                          type="button"
+                          className="card-action-btn"
+                          onClick={() => void handleOpenInstanceConfig(targetInstanceId)}
+                          title={`${t("instances.form.codexQuickConfig.openConfig")} · ${targetInstanceName}`}
+                          aria-label={`${t("instances.form.codexQuickConfig.openConfig")} · ${targetInstanceName}`}
+                        >
+                          <FileCode size={14} />
+                        </button>
+                        <button
+                          className="card-action-btn"
+                          onClick={() => setProviderDetailId(provider.id)}
+                          title={t("codex.modelProviders.usage.detailTitle", "服务面板")}
+                        >
+                          <Database size={14} />
+                        </button>
+                        {!targetInstanceReady && targetInstance ? (
+                          <button type="button" className="btn btn-secondary btn-sm"
+                            disabled={openingInstanceId !== null}
+                            title={t("instances.initGuide.title")}
+                            onClick={() => void handleOpenUninitializedInstance(targetInstance)}>
+                            {openingInstanceId === targetInstance.id ? <RefreshCw size={14} className="loading-spinner" /> : <Play size={14} />}
+                            {t("common.open")}
+                          </button>
+                        ) : <button
+                          className="card-action-btn success"
+                          disabled={!primaryApiKey || enabling}
+                          title={t("codex.modelProviders.enableAndStart", "启用并启动")}
+                          onClick={() =>
+                            primaryApiKey &&
+                            void handleEnableProvider(
+                              provider,
+                              primaryApiKey,
+                              targetInstanceId,
+                              targetInstanceName,
+                            )
+                          }
+                        >
+                          {enabling ? (
+                            <RefreshCw size={14} className="loading-spinner" />
+                          ) : (
+                            <Play size={14} />
+                          )}
+                        </button>}
+                        <button
+                          type="button"
+                          className="card-action-btn"
+                          disabled={!primaryApiKey}
+                          onClick={() => openBatchTestModal(provider)}
+                          title={t("codex.localAccess.testAction", "测试")}
+                        >
+                          <Activity size={14} />
+                        </button>
+                        <button
+                          className="card-action-btn"
+                          onClick={() => openEditModal(
+                            provider, undefined, provider.apiKeys.length > 1 ? primaryApiKey?.id : undefined,
+                          )}
+                          title={t("instances.actions.edit", "编辑")}
+                        >
+                          <Pencil size={14} />
+                        </button>
+                        <button
+                          className="card-action-btn"
+                          onClick={() => {
+                            const targetUrl = normalizeApiKeyFunOfficialUrl(
+                              provider.website ||
+                              provider.apiKeyUrl ||
+                              provider.baseUrl,
+                            );
+                            if (!targetUrl) return;
+                            window.open(targetUrl, "_blank", "noopener,noreferrer");
+                          }}
+                          title={t("codex.modelProviders.website", "官网")}
+                          disabled={!(provider.website || provider.apiKeyUrl || provider.baseUrl)}
+                        >
+                          <ExternalLink size={14} />
+                        </button>
+                        <button
+                          className="card-action-btn danger"
+                          onClick={() => void handleDeleteProvider(provider)}
+                          disabled={deletingProviders}
+                          title={t("common.delete", "删除")}
+                        >
+                          {deletingProviderIds.has(provider.id)
+                            ? <RefreshCw size={14} className="loading-spinner" />
+                            : <Trash2 size={14} />}
+                        </button>
+                      </ResponsiveDisclosure>
                     </div>
                   </div>
                 </div>
@@ -1990,7 +1979,8 @@ export function CodexModelProviderManagerView(props: CodexModelProviderManagerVi
         if (!provider) return null;
         const primaryApiKey = getSelectedProviderApiKey(provider);
         const usageState = isOpenAIOfficialUsageUrl(provider.baseUrl)
-          ? currentOpenAIUsageState(provider, primaryApiKey?.apiKey ?? '', providerUsageMap[provider.id]) : providerUsageMap[provider.id];
+          ? currentOpenAIUsageState(provider, primaryApiKey?.apiKey ?? '', providerUsageMap[provider.id])
+          : currentCustomProviderUsageState(provider, providerUsageMap[provider.id]);
         const showBalance = canShowCodexProviderBalance(relayBalanceDisabled, provider.baseUrl, usageState?.summary?.mode);
         const usageSummary = showBalance ? usageState?.summary : undefined;
         const resolvedWireApi = resolveProviderWireApi(provider);
@@ -2265,10 +2255,18 @@ export function CodexModelProviderManagerView(props: CodexModelProviderManagerVi
             rawApiKey={primaryApiKey?.apiKey}
             connectionExtra={isOpenAIOfficialUsageUrl(provider.baseUrl)
               ? <OpenAIOfficialUsagePanel provider={provider} apiKey={primaryApiKey?.apiKey ?? ""} sourceBinding={usageState?.sourceBinding} onRefresh={() => void refreshProviderUsage(provider, primaryApiKey)} summary={usageSummary} loading={usageState?.loading} error={usageState?.error} detailed t={t} />
-              : showBalance && <>
-                {usageState?.loading && <p className="codex-daily-usage-note" role="status">{t("common.loading")}</p>}
-                {usageState?.error && <p className="codex-daily-usage-note" role="status">{t("common.shared.quota.queryFailed")}</p>}
-              </>}
+              : showBalance && (provider.customUsage || usageSummary?.mode === "custom"
+                ? <ModelProviderUsagePanel
+                    summary={usageSummary}
+                    loading={usageState?.loading}
+                    error={usageState?.error}
+                    unavailable={usageState?.unavailable}
+                    variant="table"
+                  />
+                : <>
+                    {usageState?.loading && <p className="codex-daily-usage-note" role="status">{t("common.loading")}</p>}
+                    {usageState?.error && <p className="codex-daily-usage-note" role="status">{t("common.shared.quota.queryFailed")}</p>}
+                  </>)}
             coreMetrics={coreMetrics}
             detailMetrics={detailMetrics}
             actions={actions}

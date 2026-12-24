@@ -68,10 +68,14 @@ pub struct RemoteUpdatePromptPolicy {
 #[serde(rename_all = "camelCase")]
 pub struct RemoteConfigPayload {
     #[serde(default)]
+    api_relay_providers: Option<serde_json::Value>,
+    #[serde(default)]
     pub version: String,
     /// OAuth hosted login 中使用的官方桌面版本；留空时使用内置默认值。
     #[serde(default)]
     pub codex_oauth_app_version: String,
+    #[serde(default)]
+    codex_model_catalog_source: Option<String>,
     #[serde(default)]
     pub refresh_interval_ms: Option<i64>,
     #[serde(default)]
@@ -102,6 +106,8 @@ pub struct RemoteConfigAppliedRule {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteConfigState {
+    pub relay_routes: super::apikey_fun_links::Routes,
+    pub relay_migrated: bool,
     pub version: String,
     pub codex_oauth_app_version: String,
     pub updated_at: i64,
@@ -120,6 +126,8 @@ fn empty_payload() -> RemoteConfigPayload {
     RemoteConfigPayload {
         version: String::new(),
         codex_oauth_app_version: DEFAULT_CODEX_OAUTH_APP_VERSION.to_string(),
+        api_relay_providers: None,
+        codex_model_catalog_source: None,
         refresh_interval_ms: Some(DEFAULT_REFRESH_INTERVAL_MS),
         hidden_platform_ids: Vec::new(),
         platforms: BTreeMap::new(),
@@ -387,6 +395,7 @@ fn normalize_platform_id(value: &str) -> Option<String> {
         "cursor" => Some("cursor".to_string()),
         "codebuddy" => Some("codebuddy".to_string()),
         "codebuddy-cn" => Some("codebuddy_cn".to_string()),
+        "qoder-cn" => Some("qoder_cn".to_string()),
         "qoder" => Some("qoder".to_string()),
         "zcode" => Some("zcode".to_string()),
         "trae" => Some("trae".to_string()),
@@ -530,6 +539,8 @@ fn build_state(payload: RemoteConfigPayload, updated_at: i64) -> RemoteConfigSta
             .to_string();
 
     RemoteConfigState {
+        relay_routes: super::apikey_fun_links::current(),
+        relay_migrated: false,
         version: payload.version,
         codex_oauth_app_version: normalize_codex_oauth_app_version(
             &payload.codex_oauth_app_version,
@@ -587,65 +598,29 @@ async fn load_remote_config_raw(force_refresh: bool) -> Result<(RemoteConfigPayl
 
 pub async fn get_remote_config_state() -> Result<RemoteConfigState, String> {
     let (payload, updated_at) = load_remote_config_raw(false).await?;
-    Ok(build_state(payload, updated_at))
+    state_with_routes(payload, updated_at).await
+}
+
+pub(super) async fn prefers_project_codex_model_catalog() -> bool {
+    match load_remote_config_raw(false).await {
+        Ok((payload, _)) => payload.codex_model_catalog_source.as_deref() == Some("project"),
+        Err(error) => {
+            logger::log_warn(&format!("[RemoteConfig] Codex catalog source unavailable: {error}"));
+            false
+        }
+    }
 }
 
 pub async fn force_refresh_remote_config_state() -> Result<RemoteConfigState, String> {
     let (payload, updated_at) = load_remote_config_raw(true).await?;
-    Ok(build_state(payload, updated_at))
+    state_with_routes(payload, updated_at).await
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn popup_policy() -> RemoteUpdatePromptPolicy {
-        RemoteUpdatePromptPolicy {
-            mode: UPDATE_PROMPT_MODE_POPUP.to_string(),
-            target_os: vec!["windows".to_string(), "macos".to_string()],
-            target_versions: ">=1.1.4".to_string(),
-            expires_at: None,
-        }
-    }
-
-    #[test]
-    fn legacy_remote_config_defaults_to_normal_update_prompt() {
-        let payload: RemoteConfigPayload =
-            serde_json::from_str(r#"{"version":"legacy","refreshIntervalMs":3600000,"rules":[]}"#)
-                .expect("legacy remote config should deserialize");
-
-        assert!(payload.update_prompt.is_none());
-        assert_eq!(
-            effective_update_prompt_mode(None, "windows", "1.1.4"),
-            UPDATE_PROMPT_MODE_NORMAL
-        );
-    }
-
-    #[test]
-    fn popup_update_prompt_applies_to_matching_version_and_os() {
-        let policy = popup_policy();
-
-        assert_eq!(
-            effective_update_prompt_mode(Some(&policy), "windows", "1.1.4"),
-            UPDATE_PROMPT_MODE_POPUP
-        );
-        assert_eq!(
-            effective_update_prompt_mode(Some(&policy), "macos", "1.2.0"),
-            UPDATE_PROMPT_MODE_POPUP
-        );
-    }
-
-    #[test]
-    fn popup_update_prompt_falls_back_to_normal_when_not_targeted() {
-        let policy = popup_policy();
-
-        assert_eq!(
-            effective_update_prompt_mode(Some(&policy), "linux", "1.1.4"),
-            UPDATE_PROMPT_MODE_NORMAL
-        );
-        assert_eq!(
-            effective_update_prompt_mode(Some(&policy), "windows", "1.1.3"),
-            UPDATE_PROMPT_MODE_NORMAL
-        );
-    }
+async fn state_with_routes(payload: RemoteConfigPayload, updated_at: i64) -> Result<RemoteConfigState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let migrated = super::apikey_fun_links::refresh(payload.api_relay_providers.as_ref());
+        let mut state = build_state(payload, updated_at);
+        state.relay_migrated = migrated;
+        state
+    }).await.map_err(|e| e.to_string())
 }

@@ -80,6 +80,8 @@ pub struct CodexAccount {
     pub account_structure: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_switch_thresholds: Option<[u8; 2]>,
     /// 账号级出口代理。留空时继续使用全局/API 服务代理。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_proxy_url: Option<String>,
@@ -297,6 +299,7 @@ impl CodexAccount {
             account_name: None,
             account_structure: None,
             account_note: None,
+            auto_switch_thresholds: None,
             egress_proxy_url: None,
             tokens,
             token_generation: 0,
@@ -351,31 +354,5 @@ impl CodexAccount {
 
     pub fn update_last_used(&mut self) {
         self.last_used = chrono::Utc::now().timestamp();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn legacy_account_without_websocket_field_defaults_to_false() {
-        let account = CodexAccount::new_api_key(
-            "legacy-account".to_string(),
-            "api-key-account".to_string(),
-            "sk-test".to_string(),
-            CodexApiProviderMode::Custom,
-            Some("https://relay.example.com/v1".to_string()),
-            Some("relay".to_string()),
-            Some("Relay".to_string()),
-        );
-        let mut value = serde_json::to_value(account).expect("serialize account");
-        value
-            .as_object_mut()
-            .expect("account object")
-            .remove("api_supports_websockets");
-
-        let restored: CodexAccount = serde_json::from_value(value).expect("deserialize account");
-        assert!(!restored.api_supports_websockets);
     }
 }

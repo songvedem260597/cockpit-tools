@@ -1,8 +1,12 @@
+import { isPlatformAvailable } from './platform';
+
 export type Page =
   | 'dashboard'
   | 'manual'
   | 'api-relay'
   | 'overview'
+  | 'gemini-desktop'
+  | 'antigravity-usage'
   | 'codex'
   | 'claude'
   | 'claude-cli'
@@ -16,18 +20,25 @@ export type Page =
   | 'codebuddy'
   | 'codebuddy-cn'
   | 'qoder'
+  | 'qoder-cn'
   | 'zcode'
+  | 't3code'
+  | 'orca'
   | 'trae'
   | 'trae-solo'
   | 'trae-cn'
   | 'trae-solo-cn'
   | 'workbuddy'
+  | 'workbuddy_ai'
   | 'minimaxcode'
   | 'codex-instances'
   | 'instances'
   | 'accounts'
   | 'wakeup'
   | 'verification'
+  | 'proxy-management'
+  | 'mcp-manager'
+  | 'skills-manager'
   | '2fa'
   | 'settings';
 
@@ -37,6 +48,8 @@ export const MAIN_WINDOW_NAVIGABLE_PAGES: readonly Page[] = [
   'manual',
   'api-relay',
   'overview',
+  'gemini-desktop',
+  'antigravity-usage',
   'codex',
   'claude',
   'claude-cli',
@@ -50,16 +63,27 @@ export const MAIN_WINDOW_NAVIGABLE_PAGES: readonly Page[] = [
   'codebuddy',
   'codebuddy-cn',
   'qoder',
+  'qoder-cn',
   'zcode',
+  't3code',
+  'orca',
   'trae',
   'trae-solo',
   'trae-cn',
   'trae-solo-cn',
   'workbuddy',
+  'workbuddy_ai',
   'minimaxcode',
+  'proxy-management',
+  'mcp-manager',
+  'skills-manager',
   'settings',
 ] as const;
 
 export function isMainWindowNavigablePage(page: string): page is Page {
-  return (MAIN_WINDOW_NAVIGABLE_PAGES as readonly string[]).includes(page);
+  return isPageAvailable(page) && (MAIN_WINDOW_NAVIGABLE_PAGES as readonly string[]).includes(page);
+}
+
+export function isPageAvailable(page: string): boolean {
+  return page !== 'gemini-desktop' || isPlatformAvailable('gemini_desktop');
 }

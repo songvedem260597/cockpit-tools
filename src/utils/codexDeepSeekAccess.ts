@@ -1,3 +1,4 @@
+import { relayRoute } from './apikeyFunLinks';
 import { isOpenAIOfficialUsageAccount, isOpenAIOfficialUsageUrl } from './openaiOfficialUsage';
 import type { ModelProviderUsageIntegrationType, ModelProviderUsageSummary } from '../services/modelProviderUsageService';
 import { codexProviderNeedsProtocolGateway } from './codexLocalAccessAccounts';
@@ -38,6 +39,7 @@ export const DEEPSEEK_DIRECT_MODELS = [
 export type DeepSeekAccessMode = "gateway" | "direct" | "cdp";
 
 export function codexProviderAccessModes(account: DeepSeekStartTarget): DeepSeekAccessMode[] {
+  if (account.api_provider_id === "workbuddy_acp" || account.api_provider_id === "antigravity_acp") return ["gateway"];
   const needsGateway = Boolean(account.upstream_grok_account_id?.trim())
     || account.api_provider_id === "cockpit_chatgpt_plan"
     || codexProviderNeedsProtocolGateway(account);
@@ -46,6 +48,7 @@ export function codexProviderAccessModes(account: DeepSeekStartTarget): DeepSeek
 
 export function resolveCodexProviderAccessMode(account?: DeepSeekStartTarget | null): DeepSeekAccessMode | undefined {
   if (!account) return undefined;
+  if (account.api_provider_id === "workbuddy_acp" || account.api_provider_id === "antigravity_acp") return "gateway";
   const stored = account.api_instance_access_mode?.trim().toLowerCase();
   return codexProviderAccessModes(account).find((mode) => mode === stored)
     ?? (isDeepSeekAccount(account) ? "gateway" : undefined);
@@ -99,6 +102,7 @@ export function isCodexTokenPlanAccount(
   try {
     const host = new URL((account.api_base_url || "").trim()).hostname.toLowerCase();
     return [
+      "api.minimax.cn",
       "api.minimaxi.com",
       "www.minimaxi.com",
       "api.minimax.io",
@@ -128,11 +132,15 @@ export function isDeepSeekAccount(
 }
 
 export function isApiKeyFunUsageAccount(account: Pick<CodexAccount, "api_base_url">): boolean {
+  return Boolean(relayRoute(account.api_base_url));
+}
+
+export function isMoonshotBalanceUrl(baseUrl?: string | null): boolean {
   try {
-    const url = new URL((account.api_base_url || "").trim());
+    const url = new URL(baseUrl?.trim() ?? "");
     return url.protocol === "https:" && !url.port && !url.username && !url.password &&
-      ["api.apikey.fan", "api.apikey.fun"].includes(url.hostname.toLowerCase()) &&
-      ["", "/", "/v1", "/v1/"].includes(url.pathname);
+      ["api.moonshot.cn", "api.moonshot.ai"].includes(url.hostname) &&
+      ["", "/v1", "/anthropic"].includes(url.pathname.replace(/\/+$/, ""));
   } catch {
     return false;
   }
@@ -147,12 +155,12 @@ export function canShowCodexProviderBalance(
     return true;
   }
   const provider = { api_base_url: baseUrl ?? undefined, api_provider_id: undefined };
-  return isDeepSeekAccount(provider) || isCodexTokenPlanAccount(provider);
+  return isDeepSeekAccount(provider) || isCodexTokenPlanAccount(provider) || isMoonshotBalanceUrl(baseUrl);
 }
 
 export function isCodexApiKeyUsageQueryEligible(
   account: CodexAccount,
-  integrationType?: ModelProviderUsageIntegrationType | null,
+  integrationType?: ModelProviderUsageIntegrationType | 'custom' | null,
   summary?: Pick<ModelProviderUsageSummary, 'mode' | 'cockpit'>,
 ): boolean {
   const tokenPlan = isCodexTokenPlanAccount(account);
@@ -162,7 +170,9 @@ export function isCodexApiKeyUsageQueryEligible(
     (!isCodexChatCompletionsApiKeyAccount(account) ||
       isDeepSeekAccount(account) ||
       tokenPlan || isOpenAIOfficialUsageAccount(account) || isApiKeyFunUsageAccount(account) ||
+      isMoonshotBalanceUrl(account.api_base_url) ||
       integrationType === 'sub2api' || integrationType === 'new_api' ||
+      integrationType === 'custom' || summary?.mode === 'custom' ||
       summary?.mode === 'sub2api' || summary?.mode === 'new_api' || Boolean(summary?.cockpit)) &&
     Boolean(account.openai_api_key?.trim())
   );
@@ -177,10 +187,11 @@ export function shouldShowCodexApiKeyUsagePanel(
   }
   const deepseek = isDeepSeekAccount(account);
   const tokenPlan = isCodexTokenPlanAccount(account);
-  if (isCodexChatCompletionsApiKeyAccount(account) && !deepseek && !tokenPlan && !isOpenAIOfficialUsageAccount(account) && !isApiKeyFunUsageAccount(account)) {
+  const moonshot = isMoonshotBalanceUrl(account.api_base_url);
+  if (isCodexChatCompletionsApiKeyAccount(account) && !deepseek && !tokenPlan && !moonshot && !isOpenAIOfficialUsageAccount(account) && !isApiKeyFunUsageAccount(account)) {
     return false;
   }
-  return !hideRelayQuota || deepseek || tokenPlan || isOpenAIOfficialUsageAccount(account);
+  return !hideRelayQuota || deepseek || tokenPlan || moonshot || isOpenAIOfficialUsageAccount(account);
 }
 
 export function isDeepSeekResponsesAccount(

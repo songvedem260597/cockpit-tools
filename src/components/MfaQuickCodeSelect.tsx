@@ -1,10 +1,11 @@
+import { useMfaCountdown } from '../hooks/useMfaCountdown';
 import { loadSavedMfaRecords, subscribeMfaVault } from '../services/mfaRecoveryService';
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, Copy, KeyRound } from 'lucide-react';
+import { SingleSelectDropdown } from './SingleSelectDropdown';
 import {
   getMfaOtpToken,
-  getMfaTimeRemaining,
   type MfaRecord,
 } from '../utils/mfaVault';
 
@@ -25,7 +26,6 @@ export function MfaQuickCodeSelect({ className = '' }: MfaQuickCodeSelectProps) 
   const { t } = useTranslation();
   const [records, setRecords] = useState<MfaRecord[]>(() => loadSavedMfaRecords());
   const [selectedId, setSelectedId] = useState('');
-  const [timeRemaining, setTimeRemaining] = useState(() => getMfaTimeRemaining());
   const [copied, setCopied] = useState(false);
 
   useEffect(() => subscribeMfaVault(() => setRecords(loadSavedMfaRecords())), []);
@@ -40,25 +40,20 @@ export function MfaQuickCodeSelect({ className = '' }: MfaQuickCodeSelectProps) 
     }
   }, [records, selectedId]);
 
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      setTimeRemaining(getMfaTimeRemaining());
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, []);
-
   const selectedRecord = useMemo(
     () => records.find((record) => record.id === selectedId) ?? records[0],
     [records, selectedId],
   );
 
+  const timeRemaining = useMfaCountdown(records.length > 0, selectedRecord?.secret);
   const token = selectedRecord ? getMfaOtpToken(selectedRecord.secret) : '';
   const isWarning = timeRemaining <= 5;
 
   const handleCopyCode = async () => {
-    if (!token) return;
+    const current = selectedRecord && getMfaOtpToken(selectedRecord.secret);
+    if (!current) return;
     try {
-      await navigator.clipboard.writeText(token);
+      await navigator.clipboard.writeText(current);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1200);
     } catch {}
@@ -78,17 +73,17 @@ export function MfaQuickCodeSelect({ className = '' }: MfaQuickCodeSelectProps) 
         </span>
       </div>
       <div className="mfa-quick-code-select__controls">
-        <select
+        <SingleSelectDropdown
+          className="mfa-quick-select-dropdown"
+          menuMaxHeight={220}
           value={selectedRecord?.id ?? ''}
-          onChange={(event) => setSelectedId(event.target.value)}
-          aria-label={t('mfaQuick.selectLabel', '选择 2FA 秘钥')}
-        >
-          {records.map((record) => (
-            <option key={record.id} value={record.id}>
-              {formatMfaOption(record, t('mfaQuick.unnamedSecret', '未命名秘钥'))}
-            </option>
-          ))}
-        </select>
+          onChange={setSelectedId}
+          ariaLabel={t('mfaQuick.selectLabel', '选择 2FA 秘钥')}
+          options={records.map((record) => ({
+            value: record.id,
+            label: formatMfaOption(record, t('mfaQuick.unnamedSecret', '未命名秘钥')),
+          }))}
+        />
         <div className="mfa-quick-code-select__code" aria-live="polite">
           <span className={token ? '' : 'invalid'}>
             {token || t('mfaQuick.invalidCode', '无效秘钥')}

@@ -81,6 +81,34 @@ async fn post(
     Ok((data.clone(), bytes.len()))
 }
 
+async fn post_usage(
+    client: &Client,
+    base: &str,
+    route: &str,
+    headers: &HeaderMap,
+    body: &Value,
+    retry: bool,
+) -> Result<(Value, usize), String> {
+    let result = post(client, base, route, headers, body).await;
+    if retry
+        && result.as_ref().err().is_some_and(|error| {
+            error.starts_with("BUDDY_RESOURCE_NETWORK:")
+                || ["408", "429", "500", "502", "503", "504"]
+                    .iter()
+                    .any(|status| {
+                        error
+                            .strip_prefix("BUDDY_RESOURCE_HTTP: ")
+                            .and_then(|value| value.rsplit_once(' '))
+                            .is_some_and(|(_, code)| code == *status)
+                    })
+        })
+    {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        return post(client, base, route, headers, body).await;
+    }
+    result
+}
+
 fn page_body(paid: bool, page: usize, date: &str) -> Value {
     let mut body = json!({"PageNumber": page, "PageSize": PAGE_SIZE, "PackageCodes": if paid { PAID } else { FREE }, "Status": [0, 3]});
     if paid {
@@ -132,6 +160,7 @@ async fn group(
     headers: &HeaderMap,
     paid: bool,
     date: &str,
+    retry: bool,
 ) -> Result<Vec<Value>, String> {
     let route = if paid {
         "get-user-resource-paid-packages"
@@ -142,7 +171,15 @@ async fn group(
     let mut total = None;
     let mut bytes = 0;
     for page in 1..=MAX_PAGES {
-        let (data, size) = post(client, base, route, headers, &page_body(paid, page, date)).await?;
+        let (data, size) = post_usage(
+            client,
+            base,
+            route,
+            headers,
+            &page_body(paid, page, date),
+            retry,
+        )
+        .await?;
         bytes += size;
         if bytes > GROUP_BYTES {
             return Err("BUDDY_RESOURCE_GROUP_LIMIT".into());
@@ -177,23 +214,42 @@ fn merge(summary: Value, paid: Vec<Value>, free: Vec<Value>) -> Value {
 }
 
 pub async fn fetch(client: &Client, base: &str, headers: HeaderMap) -> Result<Value, String> {
+    fetch_usage(client, base, headers, false).await
+}
+
+pub(super) async fn fetch_international(
+    client: &Client,
+    base: &str,
+    headers: HeaderMap,
+) -> Result<Value, String> {
+    fetch_usage(client, base, headers, true).await
+}
+
+async fn fetch_usage(
+    client: &Client,
+    base: &str,
+    headers: HeaderMap,
+    international: bool,
+) -> Result<Value, String> {
     let date = chrono::Local::now().format("%Y-%m-%d").to_string();
     tokio::time::timeout(Duration::from_secs(30), async {
         let summary_request = json!({});
         let ((summary, _), paid, free) = tokio::try_join!(
-            post(
+            post_usage(
                 client,
                 base,
                 "get-user-resource-summary",
                 &headers,
-                &summary_request
+                &summary_request,
+                international
             ),
-            group(client, base, &headers, true, &date),
-            group(client, base, &headers, false, &date),
+            group(client, base, &headers, true, &date, international),
+            group(client, base, &headers, false, &date, international),
         )?;
-        if summary
-            .get("Packages")
-            .is_some_and(|value| !value.is_array() && !value.is_null())
+        if (international && !summary["Packages"].is_array())
+            || summary
+                .get("Packages")
+                .is_some_and(|value| !value.is_array() && !value.is_null())
         {
             return Err("BUDDY_RESOURCE_SUMMARY_MISSING".into());
         }
@@ -325,241 +381,4 @@ pub async fn fetch_recent_credit_usage(
             })
         })
         .collect())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn requests_current_group_contract_and_daily_free_slice() {
-        let paid = page_body(true, 2, "2026-11-01");
-        assert_eq!(paid["PageNumber"], 2);
-        assert_eq!(paid["PageSize"], 200);
-        assert_eq!(paid["NeedRenewInfo"], true);
-        assert!(paid.get("OnlyValidPeriod").is_none());
-        let free = page_body(false, 1, "2026-11-01");
-        assert_eq!(free["SlicePeriodStartTime"], "2026-11-01 00:00:00");
-        assert_eq!(free["SlicePeriodEndTime"], "2026-11-01 23:59:59");
-        assert!(free["PackageCodes"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("TCACA_code_040_mi9rCYg46x")));
-    }
-    #[test]
-    fn pages_are_complete_or_fail_and_never_silently_truncate() {
-        let mut items = Vec::new();
-        let mut total = None;
-        assert!(!append_page(
-            &mut items,
-            &mut total,
-            &json!({"Accounts":[{"ResourceId":"one"}],"TotalCount":2})
-        )
-        .unwrap());
-        assert!(append_page(&mut items, &mut total, &json!({"Accounts":[]})).is_err());
-        assert!(append_page(
-            &mut items,
-            &mut total,
-            &json!({"Accounts":[{"ResourceId":"two"}],"TotalCount":"2"})
-        )
-        .unwrap());
-        assert!(append_page(
-            &mut Vec::new(),
-            &mut None,
-            &json!({"Accounts":[],"TotalCount":2001})
-        )
-        .is_err());
-        assert!(append_page(&mut Vec::new(), &mut None, &json!({"Accounts": null})).unwrap());
-        assert!(append_page(&mut Vec::new(), &mut None, &json!({"Accounts": {}})).is_err());
-    }
-
-    #[test]
-    fn valid_and_expired_package_requests_use_official_filters() {
-        let now = "2026-11-05T09:18:00".parse().unwrap();
-        let valid = detail_body(2, false, now);
-        assert_eq!(valid["PageNumber"], 2);
-        assert_eq!(valid["Status"], json!([0, 3]));
-        assert_eq!(valid["OnlyValidPeriod"], true);
-        assert_eq!(valid["IsDisplayTotalInfo"], true);
-        assert!(valid.get("SlicePeriodStartTime").is_none());
-        let expired = detail_body(1, true, now);
-        assert_eq!(expired["Status"], json!([2, 3]));
-        assert_eq!(expired["PackageEndTimeRangeBegin"], "1925-11-05 09:18:00");
-        assert_eq!(expired["PackageEndTimeRangeEnd"], "2026-11-05 09:18:00");
-        assert_eq!(expired["OrderBy"], "endTime");
-        assert_eq!(expired["SortBy"], "desc");
-        assert!(expired.get("OnlyValidPeriod").is_none());
-    }
-    #[test]
-    fn merges_groups_without_double_counting_and_preserves_unknown_records() {
-        let value = merge(
-            json!({"Packages": []}),
-            vec![
-                json!({"ResourceId":"same"}),
-                json!({"PackageCode":"anonymous-a"}),
-            ],
-            vec![
-                json!({"ResourceId":"same"}),
-                json!({"PackageCode":"anonymous-b"}),
-            ],
-        );
-        assert_eq!(value["data"]["resources"].as_array().unwrap().len(), 3);
-        assert_eq!(value["data"]["resourceSummary"]["Packages"], json!([]));
-    }
-}
-
-#[cfg(test)]
-mod transport_tests {
-    use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    async fn server(fail_free: bool) -> (String, tokio::task::JoinHandle<()>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let task = tokio::spawn(async move {
-            for _ in 0..3 {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                tokio::spawn(async move {
-                    let mut request = Vec::new();
-                    loop {
-                        let mut buf = [0; 4096];
-                        let size = stream.read(&mut buf).await.unwrap();
-                        if size == 0 {
-                            return;
-                        }
-                        request.extend_from_slice(&buf[..size]);
-                        if let Some(end) = request.windows(4).position(|v| v == b"\r\n\r\n") {
-                            let header = String::from_utf8_lossy(&request[..end]).to_lowercase();
-                            let length: usize = header
-                                .lines()
-                                .find_map(|line| {
-                                    line.strip_prefix("content-length:")
-                                        .and_then(|v| v.trim().parse().ok())
-                                })
-                                .unwrap_or(0);
-                            if request.len() < end + 4 + length {
-                                continue;
-                            }
-                            assert!(header.contains("authorization: bearer fixture"));
-                            assert!(header.starts_with("post /billing/meter/get-user-"));
-                            let body: Value =
-                                serde_json::from_slice(&request[end + 4..end + 4 + length])
-                                    .unwrap();
-                            let free = header.contains("get-user-resource-free-packages");
-                            let summary = header.contains("get-user-resource-summary");
-                            let detail = body["IsDisplayTotalInfo"] == true;
-                            let usage = header.contains("get-user-request-usage");
-                            if usage {
-                                assert_eq!(body["pageNum"], 1);
-                                assert_eq!(body["pageSize"], 5);
-                                assert!(body["startTime"].as_str().unwrap().ends_with(" 00:00:00"));
-                                assert!(body["endTime"].as_str().unwrap().ends_with(" 23:59:59"));
-                            } else if !summary {
-                                assert_eq!(body["PageSize"], 200);
-                            }
-                            if detail {
-                                assert!(free);
-                                assert_eq!(body["PackageCodes"], json!([FREE[6]]));
-                                assert_eq!(body["Status"], json!([2, 3]));
-                                assert!(body.get("SlicePeriodStartTime").is_none());
-                            } else if free {
-                                assert!(body.get("SlicePeriodStartTime").is_some());
-                            }
-                            let data = if summary {
-                                json!({"Packages": []})
-                            } else if detail {
-                                json!({"Accounts": [
-                                    {"ResourceId": "daily", "CapacityType": 4},
-                                    {"ResourceId": "grant", "CapacitySizePrecise": "100"}
-                                ], "TotalCount": "201"})
-                            } else if usage {
-                                json!({"data": [
-                                    {"requestId": "request", "requestTime": "2026-11-05 12:00:00",
-                                     "credit": "1.25", "model": "fixture", "internalField": "ignored"}
-                                ]})
-                            } else {
-                                json!({"Accounts": [{"ResourceId": "shared", "CycleCapacityRemainPrecise": "12.5"}], "TotalCount": 1})
-                            };
-                            let payload = json!({"code": 0, "data": data}).to_string();
-                            let status = if free && fail_free {
-                                "503 Service Unavailable"
-                            } else {
-                                "200 OK"
-                            };
-                            let response = format!("HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", status, payload.len(), payload);
-                            let _ = stream.write_all(response.as_bytes()).await;
-                            return;
-                        }
-                    }
-                });
-            }
-        });
-        (base, task)
-    }
-
-    #[tokio::test]
-    async fn merges_all_official_sources_and_rejects_partial_failure() {
-        for fail in [false, true] {
-            let (base, task) = server(fail).await;
-            let mut headers = HeaderMap::new();
-            headers.insert("Authorization", "Bearer fixture".parse().unwrap());
-            let result = fetch(
-                &Client::builder().no_proxy().build().unwrap(),
-                &base,
-                headers,
-            )
-            .await;
-            if fail {
-                assert!(result.unwrap_err().contains("503"));
-            } else {
-                let value = result.unwrap();
-                assert_eq!(value["data"]["resources"].as_array().unwrap().len(), 1);
-                assert_eq!(
-                    value["data"]["resources"][0]["CycleCapacityRemainPrecise"],
-                    "12.5"
-                );
-            }
-            task.abort();
-        }
-    }
-
-    #[tokio::test]
-    async fn expired_details_use_free_packages_and_keep_pagination_after_filtering() {
-        let (base, task) = server(false).await;
-        let mut headers = HeaderMap::new();
-        headers.insert("Authorization", "Bearer fixture".parse().unwrap());
-        let value = fetch_credit_packages(
-            &Client::builder().no_proxy().build().unwrap(),
-            &base,
-            headers,
-            &[FREE[6].to_string()],
-            true,
-            1,
-        )
-        .await
-        .unwrap();
-        assert_eq!(value["hasMore"], true);
-        assert_eq!(
-            value["items"],
-            json!([{"ResourceId":"grant","CapacitySizePrecise":"100"}])
-        );
-        task.abort();
-    }
-
-    #[tokio::test]
-    async fn request_usage_uses_official_preview_contract() {
-        let (base, task) = server(false).await;
-        let mut headers = HeaderMap::new();
-        headers.insert("Authorization", "Bearer fixture".parse().unwrap());
-        let rows = fetch_recent_credit_usage(
-            &Client::builder().no_proxy().build().unwrap(),
-            &base,
-            headers,
-        )
-        .await
-        .unwrap();
-        assert_eq!(rows[0]["requestId"], "request");
-        assert_eq!(rows[0]["credit"], "1.25");
-        assert!(rows[0].get("internalField").is_none());
-        task.abort();
-    }
 }

@@ -369,16 +369,55 @@ async fn websocket_candidate_with_no_upstream_send_has_no_failure_or_attempt_bud
             send_retries: 0,
             status_retries: 0,
             bootstrap_retries: 0,
+            // Windows connection refusal may take longer than two seconds.
+            // This test validates unsent-attempt accounting, not connection latency.
+            total_timeout: Duration::from_secs(10),
             ..policy()
         },
         true,
     )
     .await;
     let mut socket = connect(&fixture).await;
+    let started = std::time::Instant::now();
     send(&mut socket, long_conversation()).await;
+    let mut events = Vec::new();
+    let terminal_result = tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            match socket.next().await {
+                Some(Ok(ClientMessage::Text(text))) => {
+                    let event: Value = serde_json::from_str(text.as_str()).unwrap();
+                    let done =
+                        super::super::super::events::response_terminal_kind(&event).is_some();
+                    events.push(event);
+                    if done {
+                        return;
+                    }
+                }
+                Some(Ok(ClientMessage::Ping(value))) => {
+                    socket.send(ClientMessage::Pong(value)).await.unwrap();
+                }
+                Some(Ok(ClientMessage::Close(frame))) => {
+                    panic!("socket closed before terminal: {frame:?}, events={events:?}");
+                }
+                Some(Ok(_)) => {}
+                Some(Err(error)) => {
+                    panic!("socket error before terminal: {error}, events={events:?}")
+                }
+                None => panic!("socket ended before terminal, events={events:?}"),
+            }
+        }
+    })
+    .await;
+    assert!(
+        terminal_result.is_ok(),
+        "terminal timeout: elapsed_ms={} events={events:?}",
+        started.elapsed().as_millis()
+    );
     assert_eq!(
-        terminal(&mut socket).await.last().unwrap()["type"],
-        "response.completed"
+        events.last().unwrap()["type"],
+        "response.completed",
+        "elapsed_ms={} events={events:?}",
+        started.elapsed().as_millis()
     );
     assert_eq!(fixture.first.attempts.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.second.attempts.load(Ordering::SeqCst), 1);
@@ -431,6 +470,22 @@ pub(super) async fn http_endpoint(
 ) -> Response {
     let attempt = state.attempts.fetch_add(1, Ordering::SeqCst);
     state.requests.lock().unwrap().push((headers, body));
+    if let Behavior::FirstError(event) = &state.behavior {
+        return Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(format!("event: error\ndata: {event}\n\n")))
+            .unwrap();
+    }
+    if let Behavior::MetadataThenSuccess(event) = &state.behavior {
+        let mut metadata = event.clone();
+        let kind = metadata.as_object_mut().unwrap().remove("type").unwrap();
+        let kind = kind.as_str().unwrap();
+        let done = json!({"type":"response.completed","response":{"id":state.response_id,"status":"completed","output":[]}});
+        return Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(format!("event: {kind}\ndata: {metadata}\n\ndata: {done}\n\n")))
+            .unwrap();
+    }
     let response_id = format!(
         "http-{}-{attempt}",
         if matches!(state.behavior, Behavior::Success) {
@@ -459,6 +514,14 @@ pub(super) async fn http_endpoint(
                 events.push(business.clone());
             }
         }
+    }
+    if matches!(state.behavior, Behavior::Continuation { .. }) {
+        events.push(json!({"type":"response.completed","response":{"id":response_id,
+            "status":"completed","output":[{"type":"function_call","call_id":"bridge-call",
+            "name":"lookup","arguments":"{}","status":"completed"}]}}));
+        let body = events.iter().map(|event| format!("data: {event}\n\n")).collect::<String>();
+        return Response::builder().header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(body)).unwrap();
     }
     let final_event = if rejected {
         json!({"type":"error","status":429,"error":{"code":"subscription_sharing_usage_limit_exceeded","type":"usage_limit_reached","message":"Synthetic quota exhausted","resets_in_seconds":60}})

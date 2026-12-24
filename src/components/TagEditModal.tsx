@@ -4,9 +4,8 @@ import { useTranslation } from 'react-i18next';
 import { globalRenameTag, globalDeleteTag } from '../utils/globalTagOperations';
 import { useEscCloseTopmost } from '../hooks/useEscClose';
 import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
-
+import { useEnterConfirm } from '../hooks/useEnterConfirm';
 import { ModalErrorMessage } from './ModalErrorMessage';
-
 import './TagEditModal.css';
 
 interface TagEditModalProps {
@@ -19,7 +18,6 @@ interface TagEditModalProps {
   onSave: (tags: string[], notes?: string) => void | Promise<void>;
 }
 
-const MAX_TAGS = 10;
 const MAX_TAG_LENGTH = 20;
 const MAX_NOTES_LENGTH = 200;
 
@@ -76,7 +74,6 @@ export const TagEditModal = ({ isOpen, initialTags, initialNotes, availableTags 
     setGlobalDeleteError('');
   }, [effectiveResetKey, isOpen]);
 
-  const remaining = useMemo(() => MAX_TAGS - tags.length, [tags.length]);
   const normalizedAvailableTags = useMemo(() => normalizeTagList(availableTags), [availableTags]);
   const suggestedTags = useMemo(() => {
     const base = normalizedAvailableTags.filter((tag) => !tags.includes(tag));
@@ -104,15 +101,6 @@ export const TagEditModal = ({ isOpen, initialTags, initialNotes, availableTags 
       setError(t('accounts.tagModal.error.duplicate', '标签已存在'));
       return;
     }
-    if (tags.length >= MAX_TAGS) {
-      setError(
-        t('accounts.tagModal.error.tooMany', {
-          max: MAX_TAGS,
-          defaultValue: '标签数量不能超过 {{max}} 个',
-        })
-      );
-      return;
-    }
     setTags((prev) => [...prev, normalized]);
     setInputValue('');
     setError('');
@@ -138,15 +126,6 @@ export const TagEditModal = ({ isOpen, initialTags, initialNotes, availableTags 
       };
     }
     const exists = tags.includes(rawInput);
-    if (!exists && tags.length >= MAX_TAGS) {
-      return {
-        nextTags: tags,
-        error: t('accounts.tagModal.error.tooMany', {
-          max: MAX_TAGS,
-          defaultValue: '标签数量不能超过 {{max}} 个',
-        }),
-      };
-    }
     const merged = exists ? tags : [...tags, rawInput];
     return { nextTags: merged, error: '' };
   };
@@ -231,6 +210,10 @@ export const TagEditModal = ({ isOpen, initialTags, initialNotes, availableTags 
     }
   };
 
+  useEnterConfirm(!!globalDeleteConfirm && !saving, () => {
+    void confirmGlobalDelete();
+  }, { dialog: confirmRef });
+
   if (!isOpen) return null;
 
   return (
@@ -249,9 +232,8 @@ export const TagEditModal = ({ isOpen, initialTags, initialNotes, availableTags 
         <div className="modal-body tag-edit-body">
           <div className="tag-edit-hint">
             {t('accounts.tagModal.hint', {
-              max: MAX_TAGS,
               maxLength: MAX_TAG_LENGTH,
-              defaultValue: '最多 {{max}} 个标签，单个标签长度不超过 {{maxLength}} 个字符。',
+              defaultValue: '单个标签长度不超过 {{maxLength}} 个字符。',
             })}
           </div>
           {initialNotes !== undefined && (
@@ -308,15 +290,14 @@ export const TagEditModal = ({ isOpen, initialTags, initialNotes, availableTags 
               ) : (
                 <div className="tag-suggestions-list">
                   {suggestedTags.map((tag) => (
-                    <div className="tag-suggestion-wrap" key={tag} style={{ display: 'inline-flex', alignItems: 'center', background: 'var(--tag-bg, #f3f4f6)', borderRadius: 12, paddingRight: 4, marginRight: 6, marginBottom: 6 }}>
+                    <div className="tag-suggestion-wrap" key={tag}>
                       <button
                         type="button"
                         className="tag-suggestion"
-                        style={{ border: 'none', background: 'transparent', paddingRight: 4, margin: 0 }}
                         onClick={() => addTag(tag)}
                         title={t('common.add')}
                       >
-                        <Tag size={12} style={{ marginRight: 4 }} />
+                        <Tag size={12} />
                         {tag}
                       </button>
                       <button
@@ -329,16 +310,7 @@ export const TagEditModal = ({ isOpen, initialTags, initialNotes, availableTags 
                           setError('');
                         }}
                         title={t('accounts.tagModal.globalRenameHint', '全局重命名此标签')}
-                        style={{
-                          background: 'transparent',
-                          border: 'none',
-                          cursor: 'pointer',
-                          color: 'var(--text-secondary, #6b7280)',
-                          padding: '2px 4px',
-                          display: 'flex',
-                          alignItems: 'center',
-                          borderRadius: '50%'
-                        }}
+                        aria-label={t('accounts.tagModal.globalRenameHint', '全局重命名此标签')}
                       >
                         <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
                       </button>
@@ -352,16 +324,6 @@ export const TagEditModal = ({ isOpen, initialTags, initialNotes, availableTags 
                         disabled={saving}
                         title={t('accounts.tagModal.globalDeleteHint', '全局删除此标签')}
                         aria-label={t('accounts.tagModal.globalDeleteHint', '全局删除此标签')}
-                        style={{
-                          background: 'transparent',
-                          border: 'none',
-                          cursor: saving ? 'not-allowed' : 'pointer',
-                          color: 'var(--text-secondary, #6b7280)',
-                          padding: '2px 4px',
-                          display: 'flex',
-                          alignItems: 'center',
-                          borderRadius: '50%'
-                        }}
                       >
                         <X size={12} />
                       </button>
@@ -373,7 +335,7 @@ export const TagEditModal = ({ isOpen, initialTags, initialNotes, availableTags 
           )}
           {globalRenamingTag ? (
             <div className="tag-input-row">
-              <div className="tag-global-rename-hint" style={{ fontSize: 12, color: 'var(--text-secondary, #6b7280)', marginBottom: 4 }}>
+              <div className="tag-global-rename-hint">
                 {t('accounts.tagModal.renamingGlobal')} <b>{globalRenamingTag}</b>
               </div>
               <div className="tag-input-wrap">
@@ -385,6 +347,7 @@ export const TagEditModal = ({ isOpen, initialTags, initialNotes, availableTags 
                     if (error) setError('');
                   }}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
                     if (e.key === 'Enter') {
                       e.preventDefault();
                       handleGlobalRename();
@@ -425,24 +388,19 @@ export const TagEditModal = ({ isOpen, initialTags, initialNotes, availableTags 
                   if (error) setError('');
                 }}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
                   if (e.key === 'Enter') {
                     e.preventDefault();
                     addTag(inputValue);
                   }
                 }}
-                placeholder={remaining > 0
-                  ? t('accounts.tagModal.inputPlaceholder', {
-                    remaining,
-                    defaultValue: '输入标签（还能添加 {{remaining}} 个）',
-                  })
-                  : t('accounts.tagModal.inputDisabledPlaceholder', '已达到标签上限')}
-                disabled={remaining <= 0}
+                placeholder={t('accounts.tagModal.inputPlaceholder')}
               />
               <button
                 type="button"
                 className="btn btn-secondary tag-add-btn"
                 onClick={() => addTag(inputValue)}
-                disabled={!inputValue.trim() || remaining <= 0}
+                disabled={!inputValue.trim()}
               >
                 <Plus size={14} />
                 {t('accounts.tagModal.add', '添加')}

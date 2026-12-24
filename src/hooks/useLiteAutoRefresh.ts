@@ -1,11 +1,11 @@
 import { useEffect } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { useAccountStore } from '../stores/useAccountStore';
 import { useClaudeAccountStore } from '../stores/useClaudeAccountStore';
 import { useCodexAccountStore } from '../stores/useCodexAccountStore';
 
 type LiteRefreshConfig = {
-  auto_refresh_minutes?: number;
   codex_auto_refresh_minutes?: number;
   claude_auto_refresh_minutes?: number;
 };
@@ -31,13 +31,12 @@ export function useLiteAutoRefresh() {
       }
     };
 
-    const runAntigravityRefresh = async () => {
-      try {
-        await useAccountStore.getState().refreshAllQuotas();
-      } catch (error) {
-        console.error('[Lite][AutoRefresh] Antigravity refresh failed:', error);
+    // The native Antigravity scheduler refreshes quotas even with the window closed.
+    const unlisten = listen<{ platformId?: string }>('accounts:changed', ({ payload }) => {
+      if (!disposed && payload.platformId === 'antigravity') {
+        void useAccountStore.getState().fetchAccounts({ background: true, fresh: true });
       }
-    };
+    });
 
     const runCodexRefresh = async () => {
       try {
@@ -61,12 +60,8 @@ export function useLiteAutoRefresh() {
         const config = await invoke<LiteRefreshConfig>('get_general_config');
         if (disposed) return;
 
-        const antigravityMs = toIntervalMs(config.auto_refresh_minutes);
         const codexMs = toIntervalMs(config.codex_auto_refresh_minutes);
         const claudeMs = toIntervalMs(config.claude_auto_refresh_minutes);
-        if (antigravityMs) {
-          intervalIds.push(window.setInterval(runAntigravityRefresh, antigravityMs));
-        }
         if (codexMs) {
           intervalIds.push(window.setInterval(runCodexRefresh, codexMs));
         }
@@ -84,6 +79,7 @@ export function useLiteAutoRefresh() {
 
     return () => {
       disposed = true;
+      void unlisten.then((remove) => remove());
       if (startupTimer !== undefined) window.clearTimeout(startupTimer);
       clearIntervals();
       window.removeEventListener('config-updated', handleConfigUpdate);

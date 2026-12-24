@@ -2,7 +2,7 @@
 // events are committed together; restarting never needs to replay an append.
 use std::io::{Read, Seek, SeekFrom};
 
-const PARSER_VERSION: u32 = 1;
+const PARSER_VERSION: u32 = 2;
 const MAX_LINE_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,6 +17,8 @@ struct ParserCheckpoint {
     deferred_reason: Option<String>,
     current_model: String,
     total_high_water: Option<CumulativeTokens>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    latest_token_totals: Option<(u64, u64, u64)>,
     signatures: Vec<(Option<String>, TokenUsageSignature)>,
     previous_token_signature: Option<TokenUsageSignature>,
     event_index: u32,
@@ -43,6 +45,7 @@ impl Default for ParserCheckpoint {
             deferred_reason: None,
             current_model: "unknown".into(),
             total_high_water: None,
+            latest_token_totals: None,
             signatures: Vec::new(),
             previous_token_signature: None,
             event_index: 0,
@@ -105,7 +108,10 @@ fn load_parser_checkpoint(
         } else {
             c.byte_offset <= size && size >= previous_size.max(0) as u64
         };
-        c.version == PARSER_VERSION
+        // V1 may have classified a paginated fork as an inline-replayed parent.
+        let version_matches = c.version == PARSER_VERSION
+            || (c.version == 1 && c.parent != ParentResolution::Parent);
+        version_matches
             && c.compressed == compressed
             && size_matches
             && checkpoint_anchor(path, c.byte_offset).is_ok_and(|anchor| anchor == c.anchor)
@@ -120,7 +126,7 @@ fn save_parser_checkpoint(
     let json = serde_json::to_string(state).map_err(|e| e.to_string())?;
     conn.execute("INSERT INTO session_parser_checkpoints(file_path,state) VALUES(?1,?2) ON CONFLICT(file_path) DO UPDATE SET state=excluded.state",
         params![path.to_string_lossy().as_ref(),json]).map_err(|e| e.to_string())?;
-    Ok(())
+    save_checkpoint_fields(conn,path.to_string_lossy().as_ref(),state)
 }
 
 #[derive(Default)]

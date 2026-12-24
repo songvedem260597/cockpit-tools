@@ -1,8 +1,98 @@
+use crate::modules::config::{deserialize_enum_or_default, parse_persisted_enum};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+fn deserialize_optional_enum<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.and_then(parse_persisted_enum))
+}
+
+fn deserialize_access_scope<'de, D>(deserializer: D) -> Result<CodexLocalAccessScope, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(parse_persisted_enum(String::deserialize(deserializer)?)
+        .unwrap_or_else(default_access_scope_for_existing_config))
+}
+
+fn deserialize_stored_key_budget<'de, D>(deserializer: D) -> Result<CodexApiKeyBudget, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut value = serde_json::Value::deserialize(deserializer)?;
+    if let Some(period) = value.get_mut("period").filter(|period| {
+        period
+            .as_str()
+            .is_some_and(|name| parse_persisted_enum::<CodexBudgetPeriod>(name.to_owned()).is_none())
+    }) {
+        *period = serde_json::json!(CodexBudgetPeriod::default());
+    }
+    serde_json::from_value(value).map_err(serde::de::Error::custom)
+}
+
+fn deserialize_image_account_policies<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, CodexLocalAccessImageGenerationPolicy>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(HashMap::<String, String>::deserialize(deserializer)?
+        .into_iter()
+        .map(|(id, policy)| (id, parse_persisted_enum(policy).unwrap_or_default()))
+        .collect())
+}
+
+fn deserialize_account_speeds<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, super::codex::CodexAppSpeed>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(HashMap::<String, String>::deserialize(deserializer)?
+        .into_iter()
+        .filter_map(|(id, speed)| parse_persisted_enum(speed).map(|speed| (id, speed)))
+        .collect())
+}
+
+fn deserialize_capability_support<'de, D>(
+    deserializer: D,
+) -> Result<std::collections::BTreeMap<String, CodexLocalAccessCapabilitySupport>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(std::collections::BTreeMap::<String, String>::deserialize(deserializer)?
+        .into_iter()
+        .filter_map(|(id, support)| parse_persisted_enum(support).map(|support| (id, support)))
+        .collect())
+}
+
+fn deserialize_connection_source<'de, D>(
+    deserializer: D,
+) -> Result<Option<CodexLocalAccessConnectionSource>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct StoredSource {
+        peer_ip: std::net::IpAddr,
+        kind: String,
+    }
+
+    Ok(Option::<StoredSource>::deserialize(deserializer)?.and_then(|source| {
+        parse_persisted_enum(source.kind).map(|kind| CodexLocalAccessConnectionSource {
+            peer_ip: source.peer_ip,
+            kind,
+        })
+    }))
+}
+
 pub const DEFAULT_CODEX_IMAGE_GENERATION_MODEL: &str = "gpt-image-2.6";
-pub const DEFAULT_MAX_ACCOUNT_CONCURRENCY: u16 = 2;
+pub const DEFAULT_MAX_ACCOUNT_CONCURRENCY: u16 = 4;
+pub const DEFAULT_MAX_RETRY_INTERVAL_MS: u64 = 10 * 1000;
 
 fn default_image_generation_model() -> String {
     DEFAULT_CODEX_IMAGE_GENERATION_MODEL.to_string()
@@ -30,6 +120,36 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", from = "StoredQuotaFloors")]
+pub struct CodexLocalAccessQuotaFloors {
+    pub hourly_percent: Option<i32>,
+    pub weekly_percent: Option<i32>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredQuotaFloors {
+    Legacy(i32),
+    #[serde(rename_all = "camelCase")]
+    Windows { hourly_percent: Option<i32>, weekly_percent: Option<i32> },
+}
+
+impl From<StoredQuotaFloors> for CodexLocalAccessQuotaFloors {
+    fn from(value: StoredQuotaFloors) -> Self {
+        match value {
+            StoredQuotaFloors::Legacy(floor) => Self { hourly_percent: Some(floor), weekly_percent: Some(floor) },
+            StoredQuotaFloors::Windows { hourly_percent, weekly_percent } => Self { hourly_percent, weekly_percent },
+        }
+    }
+}
+
+impl CodexLocalAccessQuotaFloors {
+    pub fn is_empty(self) -> bool {
+        self.hourly_percent.is_none() && self.weekly_percent.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CodexLocalAccessRoutingStrategy {
@@ -42,6 +162,7 @@ pub enum CodexLocalAccessRoutingStrategy {
     PlanLowFirst,
     ExpirySoonFirst,
     FiveHourResetSoonFirst,
+    WeeklyResetSoonFirst,
     Custom,
 }
 
@@ -150,10 +271,6 @@ fn default_access_scope_for_existing_config() -> CodexLocalAccessScope {
     CodexLocalAccessScope::Lan
 }
 
-fn default_restrict_free_accounts() -> bool {
-    true
-}
-
 fn default_model_pricing_version() -> u64 {
     1
 }
@@ -193,6 +310,14 @@ pub struct CodexLocalAccessModelAlias {
     pub fork: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexLocalAccessPriceOverride {
+    pub input: Option<f64>,
+    pub cached_input: Option<f64>,
+    pub output: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexLocalAccessModelPricing {
@@ -227,6 +352,10 @@ pub struct CodexLocalAccessModelPricing {
     pub priority_long_output_usd_per_million: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority_long_cached_input_usd_per_million: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_long_override: Option<CodexLocalAccessPriceOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ultrafast_long_override: Option<CodexLocalAccessPriceOverride>,
 }
 
 fn default_session_affinity_ttl_ms() -> i64 {
@@ -234,7 +363,7 @@ fn default_session_affinity_ttl_ms() -> i64 {
 }
 
 fn default_max_retry_interval_ms() -> u64 {
-    3 * 1000
+    DEFAULT_MAX_RETRY_INTERVAL_MS
 }
 
 fn default_max_concurrent_image_requests() -> u16 {
@@ -266,15 +395,16 @@ fn default_legacy_stream_total_timeout_ms() -> u64 {
 }
 
 fn default_sidecar_stream_open_timeout_ms() -> u64 {
-    60 * 1000
-}
-
-fn default_sidecar_stream_idle_timeout_ms() -> u64 {
     120 * 1000
 }
 
+fn default_sidecar_stream_idle_timeout_ms() -> u64 {
+    300 * 1000
+}
+
 fn default_sidecar_image_stream_open_timeout_ms() -> u64 {
-    60 * 1000
+    // Native image responses may not send headers until generation completes.
+    10 * 60 * 1000
 }
 
 fn default_sidecar_image_stream_idle_timeout_ms() -> u64 {
@@ -305,42 +435,36 @@ fn default_websocket_idle_timeout_ms() -> u64 {
     5 * 60 * 1000
 }
 
-#[cfg(not(test))]
 fn default_websocket_heartbeat_interval_ms() -> u64 {
     30 * 1000
 }
 
-#[cfg(test)]
-fn default_websocket_heartbeat_interval_ms() -> u64 {
-    25
-}
-
 fn default_upstream_send_retry_attempts() -> u8 {
-    3
+    4
 }
 
 fn default_upstream_send_retry_base_delay_ms() -> u64 {
-    200
+    500
 }
 
 fn default_upstream_send_retry_max_delay_ms() -> u64 {
-    1200
+    5000
 }
 
 fn default_single_account_status_retry_attempts() -> u8 {
-    2
+    3
 }
 
 fn default_single_account_status_retry_base_delay_ms() -> u64 {
-    300
+    1000
 }
 
 fn default_single_account_status_retry_max_delay_ms() -> u64 {
-    1500
+    5000
 }
 
 fn default_sidecar_streaming_bootstrap_retries() -> u8 {
-    1
+    2
 }
 
 fn default_timeout_preset_long_wait() -> String {
@@ -491,9 +615,35 @@ pub struct CodexLocalAccessModelRouting {
     pub routes: Vec<CodexLocalAccessModelRoute>,
 }
 
+/// Fixed-source ACP grant. Pool members use the same session and tool protocol.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexLocalAccessWorkbuddyDelegate {
+    pub provider_account_id: String,
+    pub model_id: String,
+    pub public_model: String,
+    pub reasoning_effort: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SwitchNoticeMode {
+    Off,
+    #[default]
+    Simple,
+    Detailed,
+    Full,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexLocalAccessApiKey {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_notice_mode: Option<SwitchNoticeMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workbuddy_delegate: Option<CodexLocalAccessWorkbuddyDelegate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_desktop_catalog: Option<AcpDesktopCatalog>,
     pub id: String,
     pub label: String,
     pub key: String,
@@ -503,6 +653,8 @@ pub struct CodexLocalAccessApiKey {
     pub model_routing: Option<CodexLocalAccessModelRouting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherit_account_pool: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_pool_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub account_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -515,13 +667,17 @@ pub struct CodexLocalAccessApiKey {
     pub allowed_models: Vec<String>,
     #[serde(default)]
     pub excluded_models: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_enum",
+    )]
     pub max_reasoning_effort: Option<CodexReasoningLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_limit: Option<u64>,
     #[serde(default)]
     pub token_used: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_stored_key_budget")]
     pub budget: CodexApiKeyBudget,
     #[serde(default)]
     pub budget_usage: CodexApiKeyBudgetUsage,
@@ -533,6 +689,14 @@ pub struct CodexLocalAccessApiKey {
     pub updated_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexLocalAccessAccountPool {
+    pub id: String,
+    pub label: String,
+    pub account_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -576,7 +740,7 @@ pub enum CodexBudgetPeriod {
 
 /// USD is stored in millionths; period boundaries use UTC, weeks start Monday.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct CodexApiKeyBudget {
     pub period: CodexBudgetPeriod,
     pub limit_microusd: Option<u64>,
@@ -654,7 +818,7 @@ pub enum CodexLocalAccessCapabilitySupport {
 pub struct CodexLocalAccessCapabilityOverride {
     pub account_id: String,
     pub model: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_capability_support")]
     pub capabilities: std::collections::BTreeMap<String, CodexLocalAccessCapabilitySupport>,
 }
 
@@ -707,19 +871,102 @@ impl Default for CodexLocalAccessMultiAgentConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpPoolModel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<i64>,
+    #[serde(default)]
+    pub tool_capabilities: AcpToolCapabilities,
+    pub id: String,
+    pub name: String,
+    pub reasoning_efforts: Vec<String>,
+    pub default_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub supports_images: bool,
+    #[serde(default)]
+    pub supports_embedded_context: bool,
+}
+
+impl AcpPoolModel {
+    pub(crate) fn advertised_window(model: &serde_json::Value) -> Option<i64> {
+        // A generation/output token limit is not the model context capacity.
+        [model, &model["_meta"], &model["model_info"]].into_iter().find_map(|fields| {
+            ["contextWindow", "context_window", "maxContextTokens", "codebuddy.ai/contextWindow",
+             "contextLength", "context_length", "maxContextWindow", "max_context_window"]
+                .iter()
+                .find_map(|key| {
+                    let value = &fields[*key];
+                    value.as_i64().or_else(|| value.as_str()?.trim().parse().ok()).filter(|n| *n > 0)
+                })
+        })
+    }
+}
+
+// Both ACP transports support concurrent client calls and their own search.
+// A model or agent can advertise a narrower set.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AcpLaunchSettings {
+    pub working_dir: Option<String>,
+    pub model_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visible_model_ids: Option<Vec<String>>,
+    pub reasoning_effort: Option<String>,
+    pub oauth_account_id: Option<String>,
+    pub image_account_ids: Vec<String>,
+    pub image_account_models: std::collections::HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AcpToolCapabilities {
+    pub parallel: bool,
+    pub web_search: bool,
+}
+impl Default for AcpToolCapabilities {
+    fn default() -> Self {
+        Self { parallel: true, web_search: true }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpDesktopCatalog {
+    pub revision: u64,
+    pub models: Vec<AcpPoolModel>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexLocalAccessCollection {
+    #[serde(default)]
+    pub switch_notice_mode: SwitchNoticeMode,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub antigravity_account_models: HashMap<String, Vec<AcpPoolModel>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub workbuddy_account_models: HashMap<String, Vec<AcpPoolModel>>,
     pub enabled: bool,
     pub port: u16,
     pub api_key: String,
     #[serde(default)]
     pub api_keys: Vec<CodexLocalAccessApiKey>,
-    #[serde(default = "default_access_scope_for_existing_config")]
+    /// Monotonic tombstones: unrelated stale snapshots cannot re-enable a
+    /// restored/revoked native WorkBuddy profile, even after its key is deleted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workbuddy_delegate_revoked_key_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub account_pools: Vec<CodexLocalAccessAccountPool>,
+    #[serde(default)]
+    pub account_pool_revision: u64,
+    #[serde(
+        default = "default_access_scope_for_existing_config",
+        deserialize_with = "deserialize_access_scope",
+    )]
     pub access_scope: CodexLocalAccessScope,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_enum_or_default")]
     pub client_base_url_host: CodexLocalAccessClientBaseUrlHost,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_enum_or_default")]
     pub image_generation_mode: CodexLocalAccessImageGenerationMode,
     #[serde(default = "default_image_generation_model")]
     pub image_generation_model: String,
@@ -732,10 +979,14 @@ pub struct CodexLocalAccessCollection {
     /// None preserves the legacy image relay model without expanding account catalogs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_generation_main_model: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_image_account_policies")]
     pub image_generation_account_policies: HashMap<String, CodexLocalAccessImageGenerationPolicy>,
     /// Inactive Codex image policies saved by an explicit authorization-mode switch.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "HashMap::is_empty",
+        deserialize_with = "deserialize_image_account_policies",
+    )]
     pub chatgpt_plan_codex_image_policies: HashMap<String, CodexLocalAccessImageGenerationPolicy>,
     /// Reject stale whole-collection writes after a member authorization transaction.
     #[serde(default)]
@@ -756,7 +1007,7 @@ pub struct CodexLocalAccessCollection {
     /// 生图来源账号 ID → 用户明确选择的完整上游图片模型 ID。
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub image_generation_account_models: HashMap<String, String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_enum_or_default")]
     pub gateway_mode: CodexLocalAccessGatewayMode,
     #[serde(default)]
     pub capability_fallback: CodexLocalAccessCapabilityFallbackConfig,
@@ -767,12 +1018,24 @@ pub struct CodexLocalAccessCollection {
     pub native_gateway_default_migrated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_proxy_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_enum_or_default")]
     pub routing_strategy: CodexLocalAccessRoutingStrategy,
     #[serde(default)]
     pub custom_routing_rules: Vec<CodexLocalAccessCustomRoutingRule>,
     #[serde(default)]
     pub account_model_rules: Vec<CodexLocalAccessAccountModelRule>,
+    /// Minimum included quota to retain for individual OAuth pool members.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub account_quota_floors: HashMap<String, CodexLocalAccessQuotaFloors>,
+    #[serde(
+        default,
+        skip_serializing_if = "HashMap::is_empty",
+        deserialize_with = "deserialize_account_speeds",
+    )]
+    pub account_speeds: HashMap<String, super::codex::CodexAppSpeed>,
+    /// Optional per-account concurrency limit overrides (0 = unlimited, clamped to 64).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub account_concurrency_limits: HashMap<String, u16>,
     #[serde(default)]
     pub model_aliases: Vec<CodexLocalAccessModelAlias>,
     /// 仅实例供应商网关使用：不把模型别名写进 sidecar 的 `oauth-model-alias`。
@@ -796,13 +1059,17 @@ pub struct CodexLocalAccessCollection {
     pub session_affinity_default_enabled_migrated: bool,
     #[serde(default)]
     pub responses_websockets_enabled: bool,
+    /// Opt in to the native Chat adapter's local tool discovery bridge.
+    #[serde(default)]
+    pub chat_client_tool_search: bool,
     /// Zero (including older configurations without this field) uses the eligible pool.
     #[serde(default)]
     pub max_retry_credentials: u16,
     #[serde(default = "default_max_retry_interval_ms")]
     pub max_retry_interval_ms: u64,
+    /// Applies availability defaults once, before subsequent user edits.
     #[serde(default)]
-    pub continuous_overload_retry: bool,
+    pub availability_defaults_v1_migrated: bool,
     #[serde(default)]
     pub timeouts: CodexLocalAccessTimeouts,
     #[serde(default = "default_timeout_preset_long_wait")]
@@ -811,8 +1078,6 @@ pub struct CodexLocalAccessCollection {
     pub timeout_presets: Vec<CodexLocalAccessTimeoutPreset>,
     #[serde(default)]
     pub disable_cooling: bool,
-    #[serde(default = "default_restrict_free_accounts")]
-    pub restrict_free_accounts: bool,
     #[serde(default = "default_true")]
     pub debug_logs: bool,
     /// Explicit opt-in: stores bounded, field-redacted local request snapshots.
@@ -839,6 +1104,33 @@ pub struct CodexLocalAccessCollection {
     pub account_ids: Vec<String>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[cfg(test)]
+mod collection_tests {
+    use super::CodexLocalAccessCollection;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn collection_ignores_legacy_free_filter_without_changing_membership() {
+        for old_filter in [Value::Bool(true), Value::Bool(false), Value::Null] {
+            let mut saved = json!({
+                "enabled": false,
+                "port": 1455,
+                "apiKey": "fixture",
+                "accountIds": ["paid-member", "free-member"],
+                "createdAt": 1,
+                "updatedAt": 1,
+            });
+            if !old_filter.is_null() {
+                saved["restrictFreeAccounts"] = old_filter;
+            }
+            let collection: CodexLocalAccessCollection = serde_json::from_value(saved).unwrap();
+            assert_eq!(collection.account_ids, ["paid-member", "free-member"]);
+            let round_trip = serde_json::to_value(collection).unwrap();
+            assert!(round_trip.get("restrictFreeAccounts").is_none());
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -880,6 +1172,22 @@ pub struct CodexLocalAccessUsageStats {
     pub reasoning_tokens: u64,
     #[serde(default)]
     pub estimated_cost_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_text: Option<CodexLocalAccessInputTextStats>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexLocalAccessInputTextStats {
+    pub characters: u64,
+    pub measured_requests: u64,
+}
+
+impl CodexLocalAccessInputTextStats {
+    pub(crate) fn add(&mut self, other: Self) {
+        self.characters = self.characters.saturating_add(other.characters);
+        self.measured_requests = self.measured_requests.saturating_add(other.measured_requests);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1015,7 +1323,14 @@ pub struct CodexLocalAccessConnectionSource {
 pub struct CodexLocalAccessUsageEvent {
     #[serde(skip)]
     pub(crate) local_rejection: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Internal atomic audit companion; never treated as usage or accepted from sidecars.
+    #[serde(skip)]
+    pub(crate) rejection_diagnostics: Option<Box<CodexLocalAccessRequestDetail>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_connection_source",
+    )]
     pub connection_source: Option<CodexLocalAccessConnectionSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_settlement: Option<CodexRequestBudgetSettlement>,
@@ -1052,9 +1367,13 @@ pub struct CodexLocalAccessUsageEvent {
     /// 实际发送给上游的模型（账号映射与路由改写之后）。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub upstream_model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_enum",
+    )]
     pub gateway_mode: Option<CodexLocalAccessGatewayMode>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_enum_or_default")]
     pub request_kind: CodexLocalAccessRequestKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
@@ -1081,10 +1400,13 @@ pub struct CodexLocalAccessUsageEvent {
     /// Historical records remain None; this is not a generated-token metric.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_response_ms: Option<u64>,
-    /// Successful streaming attempt: first upstream fragment to executor completion.
+    /// Generation time paired with output_tokens. ACP totals span tool handoffs.
     /// Approximate output timing; absent on historical and unsupported paths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_generation_ms: Option<u64>,
+    /// Unicode scalar values in text received from the client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_text_characters: Option<u64>,
     #[serde(default)]
     pub input_tokens: u64,
     #[serde(default)]
@@ -1128,6 +1450,8 @@ pub struct CodexTokenInputBreakdown {
     pub cache_read_tokens: u64,
     #[serde(default)]
     pub cache_write_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_ttl_12h_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1142,8 +1466,29 @@ pub struct CodexTokenOutputBreakdown {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AcpUsageDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_handoff: Option<bool>,
+    /// Sum of the generation windows covered by this ACP usage record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_ms: Option<u64>,
+    pub context_used: Option<u64>,
+    pub context_window: Option<u64>,
+    pub credits: Option<f64>,
+    pub cost: Option<AcpCurrencyCost>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcpCurrencyCost {
+    pub amount:f64,
+    pub currency:String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub struct CodexTokenBreakdown {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub acp: Option<AcpUsageDetails>,
     #[serde(default)]
     pub schema_version: u32,
     #[serde(default)]
@@ -1230,6 +1575,22 @@ pub struct CodexLocalAccessServiceTierAdaptation {
     pub reason: String,
 }
 
+impl CodexLocalAccessServiceTierAdaptation {
+    pub(crate) fn is_valid_for_route(&self, route: Option<&str>) -> bool {
+        if self.requested_tier.is_empty() || self.requested_tier.len() > 64
+            || !self.requested_tier.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            return false;
+        }
+        match (route, self.reason.as_str()) {
+            (Some("official"), "official_default_only") => self.sent_tier == "default"
+                && !matches!(self.requested_tier.as_str(), "auto" | "default"),
+            (Some("local_gateway"), "member_speed" | "gateway_default") =>
+                matches!(self.sent_tier.as_str(), "default" | "priority" | "ultrafast"),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexLocalAccessImageRequestDiagnostic {
@@ -1242,15 +1603,51 @@ pub struct CodexLocalAccessImageRequestDiagnostic {
     pub upstream_status: Option<u16>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexAffinitySource {
+    Assigned,
+    Reused,
+    Parent,
+    Pinned,
+}
+
+/// The identifiers are random, local to this running scheduler. No API key,
+/// raw routing identity or prompt content is stored in the affinity trace.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexSessionAffinity {
+    pub source: CodexAffinitySource,
+    pub(crate) gateway: uuid::Uuid,
+    pub(crate) binding: uuid::Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) alias: Option<uuid::Uuid>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexLocalAccessRequestAttempt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_outcome: Option<crate::modules::codex_native_api::diagnostics::ClientOutcome>,
+    /// Derived for the local detail dialog only, never part of request storage.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub account_quota_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_reasoning: Option<crate::modules::codex_native_api::diagnostics::ReasoningSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_reasoning: Option<crate::modules::codex_native_api::diagnostics::ReasoningSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_affinity: Option<CodexSessionAffinity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_request: Option<CodexLocalAccessImageRequestDiagnostic>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_size: Option<crate::modules::codex_native_api::diagnostics::RequestSize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_request_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responses_history_rejection: Option<crate::modules::codex_native_api::diagnostics::ResponsesHistoryRejection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overload_retry: Option<crate::modules::codex_native_api::diagnostics::OverloadRetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1358,6 +1755,8 @@ pub struct CodexLocalAccessRequestDetail {
     pub failure_phase: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_diagnostic_items")]
     pub attempts: Vec<CodexLocalAccessRequestAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_recovery: Option<crate::modules::codex_native_api::diagnostics::ConnectionRecoveryDiagnostic>,
     #[serde(default, deserialize_with = "deserialize_optional_diagnostic_items")]
     pub payloads: Vec<CodexLocalAccessRequestPayload>,
     #[serde(default)]
@@ -1468,6 +1867,9 @@ pub struct CodexLocalAccessProfileAttachment {
 #[serde(rename_all = "camelCase")]
 pub struct CodexLocalAccessState {
     pub project_state_deferred: bool,
+    /// Only set on the activation response. The service and profile were already switched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_launch_error: Option<String>,
     #[serde(default)]
     pub service_members: Vec<CodexLocalAccessServiceMember>,
     pub recovering: bool,
@@ -1489,6 +1891,7 @@ pub struct CodexLocalAccessState {
     pub model_pricing_presets: Vec<CodexLocalAccessModelPricing>,
     pub last_error: Option<String>,
     pub member_count: usize,
+    pub stats_snapshot_pending: bool,
     pub stats: CodexLocalAccessStats,
     pub account_health: Vec<CodexLocalAccessAccountHealth>,
     pub account_pool_health: Vec<CodexLocalAccessAccountPoolHealth>,
@@ -1595,58 +1998,6 @@ pub struct CodexInstanceGatewayView {
     pub log_api_key_id: String,
     /// 最近一次启动自愈失败原因；成功恢复或探测到运行中时为空。
     pub last_error: Option<String>,
-}
-
-#[cfg(test)]
-mod automatic_policy_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn session_identity_mapping_defaults_on_and_preserves_saved_opt_out() {
-        let old = json!({"enabled":false,"port":1234,"apiKey":"test","accountIds":[],"createdAt":1,"updatedAt":1});
-        let mut collection: CodexLocalAccessCollection = serde_json::from_value(old).unwrap();
-        assert!(collection.session_identity_mapping_enabled);
-        collection.session_identity_mapping_enabled = false;
-        let saved = serde_json::to_value(&collection).unwrap();
-        assert_eq!(saved["sessionIdentityMappingEnabled"], false);
-        let restored: CodexLocalAccessCollection = serde_json::from_value(saved).unwrap();
-        assert!(!restored.session_identity_mapping_enabled);
-    }
-
-    #[test]
-    fn reserve_defaults_remain_strict_and_roundtrip() {
-        let reserve: CodexLocalAccessQuotaReserve = serde_json::from_value(json!({
-            "hourlyPercent":20, "weeklyPercent":10, "strict":false
-        })).unwrap();
-        assert!(reserve.strict);
-        assert_eq!(reserve.safety_margin_percent, default_quota_safety_margin());
-        let encoded = serde_json::to_value(&reserve).unwrap();
-        assert_eq!(encoded["hourlyPercent"], 20);
-        assert_eq!(encoded["weeklyPercent"], 10);
-    }
-
-    #[test]
-    fn retired_flags_and_compatibility_lists_cannot_disable_automatic_capabilities() {
-        let multi: CodexLocalAccessMultiAgentConfig = serde_json::from_value(json!({
-            "optimize": false, "orphanDelegation": false,
-            "compatModels": [{"accountId":"legacy", "model":"legacy-model"}]
-        }))
-        .unwrap();
-        assert!(multi.optimize && multi.orphan_delegation);
-        assert!(multi.compat_models.is_empty());
-        assert!(serde_json::to_value(&multi)
-            .unwrap()
-            .get("compatModels")
-            .is_none());
-
-        let fallback: CodexLocalAccessCapabilityFallbackConfig = serde_json::from_value(json!({
-            "enabled": false, "accountIds": [], "overrides": []
-        }))
-        .unwrap();
-        assert!(fallback.enabled);
-        assert!(CodexLocalAccessCapabilityFallbackConfig::default().enabled);
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]

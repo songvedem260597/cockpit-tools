@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.json",
+  "include": [
+    "src/main-lite.tsx",
+    "src/**/*.d.ts",
+    "src/**/*-lite.test.ts"
+  ]
+}

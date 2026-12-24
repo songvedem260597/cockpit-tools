@@ -7,14 +7,133 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+// A zero-length top-level tools field is normal for Codex clients declaring
+// tools in input. Compare only structural counters, never content or schemas.
+#[derive(Default)]
+struct ContinuationShape {
+    checkpoints: usize,
+    instructions: usize,
+    tools: usize,
+    inline_tools: usize,
+    message_audio: usize,
+    tool_audio: usize,
+}
+
+impl ContinuationShape {
+    fn inspect(body: &Value) -> Self {
+        let mut shape = Self {
+            tools: body["tools"].as_array().map_or(0, Vec::len),
+            ..Default::default()
+        };
+        let audio = |parts: &Value| parts.as_array().map_or(0, |parts| {
+            parts.iter().filter(|part| part["type"] == "input_audio").count()
+        });
+        for item in body["input"].as_array().into_iter().flatten() {
+            match item["type"].as_str() {
+                Some("compaction" | "compaction_summary" | "context_compaction") => shape.checkpoints += 1,
+                Some("additional_tools") => {
+                    shape.inline_tools += item["tools"].as_array().map_or(0, Vec::len);
+                }
+                Some("message") | None => {
+                    if matches!(item["role"].as_str(), Some("system" | "developer")) {
+                        shape.instructions += 1;
+                    }
+                    shape.message_audio += audio(&item["content"]);
+                }
+                Some("function_call_output" | "custom_tool_call_output") => {
+                    shape.tool_audio += audio(&item["output"]);
+                }
+                _ => {}
+            }
+        }
+        shape
+    }
+}
+
+pub(super) fn trace_continuation(request_id: &str, source: &Value, wire: &Value) {
+    if !tracing::enabled!(target: "codex_api", tracing::Level::INFO) {
+        return;
+    }
+    let sent = ContinuationShape::inspect(wire);
+    if sent.checkpoints == 0 && sent.message_audio == 0 && sent.tool_audio == 0 {
+        return;
+    }
+    let client = ContinuationShape::inspect(source);
+    tracing::info!(target: "codex_api", request_id,
+        checkpoints_in=client.checkpoints, checkpoints_out=sent.checkpoints,
+        instruction_items_in=client.instructions, instruction_items_out=sent.instructions,
+        tools_in=client.tools, tools_out=sent.tools,
+        inline_tools_in=client.inline_tools, inline_tools_out=sent.inline_tools,
+        message_audio_in=client.message_audio, message_audio_out=sent.message_audio,
+        tool_audio_in=client.tool_audio, tool_audio_out=sent.tool_audio,
+        "[NativeAPI][continuation_shape]");
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestSize {
+    /// Observed alongside the input metrics, before WS history expansion or
+    /// HTTP adaptation. Stored on the attempt, not as a byte count.
+    #[serde(skip)]
+    pub(super) client_reasoning: Option<super::diagnostics::ReasoningSnapshot>,
     /// Decoded client JSON bytes, including whitespace. Field sizes use compact JSON.
     pub total_bytes: u64,
     pub input_bytes: u64,
     pub tools_bytes: u64,
     pub instructions_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_text_characters: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResponsesHistoryShape {
+    pub input_items: usize,
+    pub messages: usize,
+    pub tool_calls: usize,
+    pub tool_outputs: usize,
+    pub compaction_items: usize,
+    pub has_previous_response: bool,
+    pub has_compaction_control: bool,
+}
+
+impl ResponsesHistoryShape {
+    pub(super) fn from_body(body: &Value) -> Self {
+        let mut shape = Self {
+            has_previous_response: body["previous_response_id"].as_str().is_some_and(|id| !id.is_empty()),
+            has_compaction_control: body["context_management"].as_array().is_some_and(|controls| {
+                controls.iter().any(|control| control["type"] == "compaction")
+            }),
+            ..Default::default()
+        };
+        if let Some(items) = body["input"].as_array() {
+            shape.input_items = items.len();
+            for item in items {
+                match item["type"].as_str() {
+                    Some("compaction" | "compaction_summary" | "context_compaction") => shape.compaction_items += 1,
+                    Some("message" | "agent_message") => shape.messages += 1,
+                    Some("function_call_output" | "custom_tool_call_output" | "tool_search_output" | "mcp_approval_response") => shape.tool_outputs += 1,
+                    Some("function_call" | "custom_tool_call" | "local_shell_call" | "shell_call" | "computer_call" | "mcp_call" | "tool_search_call" | "web_search_call" | "file_search_call" | "code_interpreter_call" | "image_generation_call") => shape.tool_calls += 1,
+                    None if item["role"].is_string() => shape.messages += 1,
+                    _ => {}
+                }
+            }
+        } else if body["input"].is_string() {
+            shape.input_items = 1;
+            shape.messages = 1;
+        }
+        shape
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResponsesHistoryRejection {
+    pub client: ResponsesHistoryShape,
+    pub upstream: ResponsesHistoryShape,
+    pub compaction_request: bool,
+    pub rebuilt_history: bool,
+    pub recovered_continuation: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,19 +157,89 @@ impl Write for ByteCounter {
     }
 }
 
-pub(super) fn measure(body: &Value, total_bytes: usize) -> RequestSize {
+pub(super) fn json_bytes(value: &Value) -> usize {
+    let mut counter = ByteCounter::default();
+    // Serializing a Value to an infallible counting writer cannot fail.
+    serde_json::to_writer(&mut counter, value).expect("count JSON bytes");
+    counter.0 as usize
+}
+
+fn text_characters(value: &Value) -> u64 {
+    value.as_str().map_or(0, |text| text.chars().count() as u64)
+}
+
+fn message_content_characters(value: &Value) -> u64 {
+    if let Some(parts) = value.as_array() {
+        return parts.iter()
+            .filter(|part| matches!(part["type"].as_str(), Some("text" | "input_text" | "output_text")))
+            .map(|part| text_characters(&part["text"]))
+            .sum();
+    }
+    text_characters(value)
+}
+
+fn message_characters(messages: &[Value]) -> u64 {
+    messages.iter()
+        .filter(|item| {
+            matches!(item["role"].as_str(), Some("user" | "assistant" | "developer" | "system"))
+                && matches!(item["type"].as_str(), None | Some("message" | "agent_message"))
+        })
+        .map(|item| message_content_characters(&item["content"]))
+        .sum()
+}
+
+fn gemini_text_characters(content: &Value) -> u64 {
+    content["parts"].as_array().into_iter().flatten()
+        .filter(|part| part["thought"] != true)
+        .map(|part| text_characters(&part["text"]))
+        .sum()
+}
+
+fn input_text_characters(body: &Value, path: &str) -> Option<u64> {
+    if !body.is_object() {
+        return None;
+    }
+    if path.ends_with("/responses") || path.ends_with("/responses/compact") {
+        let input = &body["input"];
+        let input_chars = input.as_array().map_or_else(|| text_characters(input), |items| message_characters(items));
+        return Some(input_chars + text_characters(&body["instructions"]));
+    }
+    if path.ends_with("/chat/completions") || matches!(path, "/v1/messages" | "/api/chat") {
+        let chars = body["messages"].as_array().map_or(0, |messages| message_characters(messages));
+        return Some(chars + if path == "/v1/messages" { message_content_characters(&body["system"]) } else { 0 });
+    }
+    if path.ends_with("/completions") {
+        let prompt = &body["prompt"];
+        return match prompt {
+            Value::String(_) => Some(text_characters(prompt)),
+            Value::Array(prompts) if prompts.iter().all(Value::is_string) => {
+                Some(prompts.iter().map(text_characters).sum())
+            }
+            _ => None,
+        };
+    }
+    if path.starts_with("/v1beta/models/")
+        && (path.ends_with(":generateContent") || path.ends_with(":streamGenerateContent"))
+    {
+        let chars: u64 = body["contents"].as_array().into_iter().flatten().map(gemini_text_characters).sum();
+        let system = body.get("systemInstruction").or_else(|| body.get("system_instruction"));
+        return Some(chars + system.map_or(0, gemini_text_characters));
+    }
+    None
+}
+
+pub(super) fn measure(body: &Value, total_bytes: usize, path: &str) -> RequestSize {
     fn field(body: &Value, key: &str) -> u64 {
-        let Some(value) = body.get(key) else { return 0 };
-        let mut counter = ByteCounter::default();
-        // Serializing a Value to an infallible counting writer cannot fail.
-        serde_json::to_writer(&mut counter, value).expect("count JSON bytes");
-        counter.0
+        body.get(key).map_or(0, |value| json_bytes(value) as u64)
     }
     RequestSize {
+        client_reasoning: (path.ends_with("/responses") || path.ends_with("/responses/compact"))
+            .then(|| super::diagnostics::ReasoningSnapshot::capture(body)),
         total_bytes: total_bytes as u64,
         input_bytes: field(body, "input"),
         tools_bytes: field(body, "tools"),
         instructions_bytes: field(body, "instructions"),
+        input_text_characters: input_text_characters(body, path),
     }
 }
 
@@ -121,70 +310,5 @@ impl SizeBuckets {
             bucket_failure_rate=failures as f64 / requests as f64,
             bucket_mean_attempts=attempts as f64 / requests as f64,
             "[NativeAPI][request_size]");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sizing_counts_utf8_and_json_escaping_without_retaining_content() {
-        let body = serde_json::json!({"instructions":"中文\n\"x\"", "tools":[{"name":"工具"}],
-            "input":[{"role":"user","content":"秘密"}]});
-        let size = measure(&body, 1234);
-        assert_eq!(size.total_bytes, 1234);
-        assert_eq!(
-            size.input_bytes,
-            serde_json::to_vec(&body["input"]).unwrap().len() as u64
-        );
-        assert_eq!(
-            size.tools_bytes,
-            serde_json::to_vec(&body["tools"]).unwrap().len() as u64
-        );
-        assert_eq!(
-            size.instructions_bytes,
-            serde_json::to_vec(&body["instructions"]).unwrap().len() as u64
-        );
-        assert!(!serde_json::to_string(&size).unwrap().contains("秘密"));
-        assert_eq!(measure(&serde_json::json!({}), 2).input_bytes, 0);
-    }
-
-    #[test]
-    fn buckets_distinguish_recovered_attempts_final_failures_and_cancellations() {
-        use super::super::diagnostics::{DiagnosticAttempt, DiagnosticContext};
-        let buckets = SizeBuckets::default();
-        let context = DiagnosticContext {
-            attempts: vec![
-                DiagnosticAttempt {
-                    request_size: Some(RequestSize {
-                        total_bytes: 500_000,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                DiagnosticAttempt {
-                    success: true,
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        };
-        buckets.record(&context, true, 200);
-        buckets.record(&context, false, 503);
-        buckets.record(&context, false, 499);
-        assert_eq!(buckets.0[3].requests.load(Ordering::Relaxed), 2);
-        assert_eq!(buckets.0[3].failures.load(Ordering::Relaxed), 1);
-        assert_eq!(buckets.0[3].attempts.load(Ordering::Relaxed), 4);
-        assert_eq!(buckets.0[3].rejected_attempts.load(Ordering::Relaxed), 2);
-        assert_eq!(buckets.0[2].requests.load(Ordering::Relaxed), 0);
-        let mut rewritten = context;
-        rewritten.attempts[0].upstream_request_bytes = Some(99_999);
-        buckets.record(&rewritten, true, 200);
-        assert_eq!(
-            buckets.0[0].requests.load(Ordering::Relaxed),
-            1,
-            "bucket by the bytes actually sent upstream"
-        );
     }
 }

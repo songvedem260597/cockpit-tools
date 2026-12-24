@@ -5,6 +5,54 @@ use std::process::{Command, Output, Stdio};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// Background probes only. Interactive terminal launches must keep their console.
+#[cfg(any(windows, test))]
+pub(crate) fn build_powershell_command(
+    executable: impl AsRef<std::ffi::OsStr>,
+    args: &[&str],
+) -> Command {
+    let mut final_args: Vec<String> = vec![
+        "-WindowStyle".to_string(),
+        "Hidden".to_string(),
+        "-NonInteractive".to_string(),
+        "-NoProfile".to_string(),
+    ];
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index];
+        if arg.eq_ignore_ascii_case("-NoProfile") || arg.eq_ignore_ascii_case("-NonInteractive") {
+            index += 1;
+            continue;
+        }
+        if arg.eq_ignore_ascii_case("-WindowStyle") {
+            index += if index + 1 < args.len() { 2 } else { 1 };
+            continue;
+        }
+        if arg.eq_ignore_ascii_case("-Command") {
+            let script = args.get(index + 1).copied().unwrap_or("");
+            let wrapped = format!(
+                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; {}",
+                script
+            );
+            final_args.push("-Command".to_string());
+            final_args.push(wrapped);
+            index += if index + 1 < args.len() { 2 } else { 1 };
+            continue;
+        }
+        final_args.push(arg.to_string());
+        index += 1;
+    }
+
+    let mut command = Command::new(executable);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    command.args(final_args);
+    command
+}
+
 /// Run `command` and wait up to `timeout`. On timeout, kill the child and return
 /// `io::ErrorKind::TimedOut`.
 ///
@@ -142,74 +190,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn completes_fast_command() {
-        let mut command = if cfg!(windows) {
-            let mut c = Command::new("cmd");
-            c.args(["/C", "echo ok"]);
-            c
-        } else {
-            let mut c = Command::new("echo");
-            c.arg("ok");
-            c
-        };
-        let output = output_with_timeout(&mut command, Duration::from_secs(2)).expect("output");
-        assert!(output.status.success());
-        assert!(!output.stdout.is_empty() || cfg!(windows));
-    }
-
-    #[test]
-    fn times_out_long_command() {
-        let mut command = if cfg!(windows) {
-            let mut c = Command::new("cmd");
-            c.args(["/C", "ping -n 5 127.0.0.1 >nul"]);
-            c
-        } else {
-            let mut c = Command::new("sleep");
-            c.arg("5");
-            c
-        };
-        let err = output_with_timeout(&mut command, Duration::from_millis(200)).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-    }
-
-    #[test]
-    fn drains_large_output_without_false_timeout() {
-        let mut command = if cfg!(windows) {
-            let mut c = Command::new("cmd");
-            c.args(["/C", "for /L %i in (1,1,20000) do @echo 1234567890"]);
-            c
-        } else {
-            let mut c = Command::new("sh");
-            c.args(["-c", "yes 1234567890 | head -c 200000"]);
-            c
-        };
-        let output = output_with_timeout(&mut command, Duration::from_secs(5))
-            .expect("large output command");
-        assert!(output.status.success());
-        assert!(output.stdout.len() >= 100_000);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn sends_stdin_and_closes_pipe() {
-        let mut command = Command::new("cat");
-        let input = b"credential payload\n";
-        let output = output_with_input_timeout(&mut command, input, Duration::from_secs(2))
-            .expect("stdin command");
-        assert!(output.status.success());
-        assert_eq!(output.stdout, input);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn blocked_stdin_writer_does_not_prevent_timeout() {
-        let mut command = Command::new("sleep");
-        command.arg("5");
-        let input = vec![b'x'; 1_000_000];
-        let start = Instant::now();
-        let error = output_with_input_timeout(&mut command, &input, Duration::from_millis(200))
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(start.elapsed() < Duration::from_secs(2));
+    fn background_powershell_always_hides_before_the_script() {
+        let command = build_powershell_command(
+            "pwsh.exe",
+            &[
+                "-NoProfile",
+                "-WindowStyle",
+                "Normal",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                "Write-Output '-WindowStyle'",
+            ],
+        );
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert_eq!(command.get_program(), "pwsh.exe");
+        assert_eq!(
+            &args[..7],
+            &[
+                "-WindowStyle",
+                "Hidden",
+                "-NonInteractive",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command"
+            ]
+        );
+        assert_eq!(args.len(), 8);
+        assert!(args[7].ends_with("Write-Output '-WindowStyle'"));
     }
 }

@@ -1,6 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
+import type { TFunction } from 'i18next';
 import { type DataTransferSelection, exportDataTransferBundle } from './dataTransferService';
 import { ALL_PLATFORM_IDS, PlatformId } from '../types/platform';
+import type { CodexAccount } from '../types/codex';
 import { getWebdavSyncSettings, uploadAutoBackupToWebdav } from './webdavSyncService';
 
 export type AutoBackupMode = 'full' | 'accounts' | 'config';
@@ -30,6 +32,7 @@ export interface BackupUsageEntry {
 }
 
 export interface BackupUsageSummary {
+  repair_reclaimable_bytes: number;
   total_file_count: number;
   total_size_bytes: number;
   entries: BackupUsageEntry[];
@@ -111,8 +114,17 @@ export interface ManagedBackupResult {
   path: string;
   executed_at: string;
   deleted_files: string[];
+  cleanup_error?: string;
+  last_run_error?: string;
   selection: DataTransferSelection;
   trigger: AutoBackupTrigger;
+}
+
+export function backupMaintenanceWarning(t: TFunction, backup: ManagedBackupResult): string {
+  return [
+    backup.cleanup_error && t('settings.transfer.backup.feedback.cleanupFailed', { error: backup.cleanup_error }),
+    backup.last_run_error && t('settings.transfer.backup.feedback.timeSaveFailed', { error: backup.last_run_error }),
+  ].filter(Boolean).join(' · ');
 }
 
 function dispatchAutoBackupStateChanged() {
@@ -174,9 +186,11 @@ function buildManagedBackupFileName(
   trigger: AutoBackupTrigger,
   date: Date,
   savedMfaPending: boolean,
+  refreshId?: string,
 ): string {
   const mode = selectionToAutoBackupMode(selection);
-  return `cockpit_${trigger}_backup_${mode}_${formatTimestampForFileName(date)}${savedMfaPending ? '_mfa-pending' : ''}.json`;
+  const refresh = refreshId ? `_token-refresh-${refreshId}` : '';
+  return `cockpit_${trigger}_backup_${mode}_${formatTimestampForFileName(date)}${refresh}${savedMfaPending ? '_mfa-pending' : ''}.json`;
 }
 
 function normalizeDate(value: string | null | undefined): Date | null {
@@ -231,8 +245,8 @@ export async function cancelBackupDirectoryChange(migrationId: string): Promise<
   return invoke<boolean>('cancel_backup_directory_change', { migrationId });
 }
 
-export async function cleanupBehaviorBackups(): Promise<BackupCleanupResult> {
-  const result = await invoke<BackupCleanupResult>('cleanup_behavior_backups');
+export async function cleanupBehaviorBackups(repairOnly = false): Promise<BackupCleanupResult> {
+  const result = await invoke<BackupCleanupResult>('cleanup_behavior_backups', { repairOnly });
   dispatchAutoBackupStateChanged();
   return result;
 }
@@ -383,24 +397,43 @@ export async function createManagedBackup(params: {
   selection: DataTransferSelection;
   retentionDays: number;
   markAsLastRun?: boolean;
+  refreshedCodexAccount?: CodexAccount;
 }): Promise<ManagedBackupResult> {
   if (!hasSelection(params.selection)) {
     throw new Error('transfer_selection_required');
   }
 
   const executedAt = new Date();
-  const bundle = await exportDataTransferBundle(params.selection);
+  const bundle = await exportDataTransferBundle(params.selection, 'backup');
+  const fresh = params.refreshedCodexAccount;
+  if (fresh) {
+    const codexAccounts = bundle.accounts?.platforms.codex?.exported_data;
+    const containsFreshToken = Array.isArray(codexAccounts) && codexAccounts.some((item: unknown) => {
+      if (!isRecord(item) || item.id !== fresh.id || !isRecord(item.tokens)) return false;
+      const refreshToken = item.tokens.refresh_token;
+      return typeof refreshToken === 'string' && refreshToken.length > 0 && (
+        refreshToken === fresh.tokens.refresh_token
+        || (typeof item.token_generation === 'number' && item.token_generation > (fresh.token_generation ?? 0))
+      );
+    });
+    if (!containsFreshToken) throw new Error('codex_backup_missing_refreshed_token');
+  }
   const savedMfaPending = params.selection.includeConfig && bundle.config?.verification_records === undefined;
-  const fileName = buildManagedBackupFileName(params.selection, params.trigger, executedAt, savedMfaPending);
+  const fileName = buildManagedBackupFileName(
+    params.selection, params.trigger, executedAt, savedMfaPending, fresh ? crypto.randomUUID() : undefined,
+  );
   const path = await invoke<string>('write_auto_backup_file', {
     fileName,
     content: JSON.stringify(bundle, null, 2),
   });
-  const deletedFiles = await cleanupAutoBackupFilesInternal(params.retentionDays);
-
-  if (params.markAsLastRun !== false) {
-    await updateAutoBackupLastRunInternal(executedAt.toISOString());
-  }
+  // Both backup files are committed. Housekeeping cannot invalidate the copy
+  // or prevent the caller from uploading it.
+  const [cleanup, lastRun] = await Promise.allSettled([
+    cleanupAutoBackupFilesInternal(params.retentionDays),
+    params.markAsLastRun === false ? undefined : updateAutoBackupLastRunInternal(executedAt.toISOString()),
+  ]);
+  if (cleanup.status === 'rejected') console.warn('[Backup] Expired file cleanup failed', cleanup.reason);
+  if (lastRun.status === 'rejected') console.warn('[Backup] Could not record backup time', lastRun.reason);
 
   dispatchAutoBackupStateChanged();
 
@@ -408,10 +441,50 @@ export async function createManagedBackup(params: {
     file_name: fileName,
     path,
     executed_at: executedAt.toISOString(),
-    deleted_files: deletedFiles,
+    deleted_files: cleanup.status === 'fulfilled' ? cleanup.value : [],
+    cleanup_error: cleanup.status === 'rejected' ? String(cleanup.reason) : undefined,
+    last_run_error: lastRun.status === 'rejected' ? String(lastRun.reason) : undefined,
     selection: params.selection,
     trigger: params.trigger,
   };
+}
+
+// Every refresh backup exports all platforms. Keep at most one running export
+// and one waiting snapshot per account. A failed write still reaches its caller.
+let refreshExport = Promise.resolve();
+const waitingRefreshes = new Map<string, {
+  account: CodexAccount;
+  result: Promise<ManagedBackupResult | null>;
+}>();
+
+export function backUpRefreshedCodexAccount(account: CodexAccount): Promise<ManagedBackupResult | null> {
+  const waiting = waitingRefreshes.get(account.id);
+  if (waiting) {
+    if ((account.token_generation ?? 0) >= (waiting.account.token_generation ?? 0)) {
+      waiting.account = account;
+    }
+    return waiting.result;
+  }
+  const result = refreshExport.then(() => {
+    const target = waitingRefreshes.get(account.id)!.account;
+    waitingRefreshes.delete(account.id);
+    return saveRefreshedAccountBackup(target);
+  });
+  waitingRefreshes.set(account.id, { account, result });
+  refreshExport = result.then(() => undefined, () => undefined);
+  return result;
+}
+
+async function saveRefreshedAccountBackup(account: CodexAccount): Promise<ManagedBackupResult | null> {
+  const settings = await getAutoBackupSettings();
+  if (!settings.enabled || !settings.include_accounts) return null;
+  return createManagedBackup({
+    trigger: 'auto',
+    selection: getSelectionFromAutoBackupSettings(settings),
+    retentionDays: settings.retention_days,
+    markAsLastRun: false,
+    refreshedCodexAccount: account,
+  });
 }
 
 export async function runAutoBackupCycle(): Promise<ManagedBackupResult | null> {

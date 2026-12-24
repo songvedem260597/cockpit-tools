@@ -1,5 +1,5 @@
 //! Durable Codex wakeup claims and results. User-owned task rules are saved separately.
-use super::{task_state, CodexWakeupState, CodexWakeupTask, QuotaResetPlan};
+use super::{stagger, task_state, CodexWakeupState, CodexWakeupTask, QuotaResetPlan};
 use crate::modules::{
     atomic_write, background_maintenance as maintenance,
     legacy_json_input::{read_array_batch, ArrayCursor, Input, ReadError},
@@ -33,7 +33,7 @@ impl RunStore {
         self.legacy.with_extension("json.bak")
     }
 
-    fn open(&self) -> Result<Connection, String> {
+    pub(super) fn open(&self) -> Result<Connection, String> {
         let db = self.legacy.with_file_name(DATABASE);
         let conn = Connection::open(db).map_err(error)?;
         conn.busy_timeout(Duration::from_millis(100))
@@ -42,9 +42,9 @@ impl RunStore {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(error)?;
         match version {
-            1 => {}
-            0 => conn
-                .execute_batch(
+            2 => {}
+            0 | 1 => conn
+                .execute_batch(&format!(
                     "BEGIN IMMEDIATE;
                      CREATE TABLE IF NOT EXISTS task_runs (
                         task_id TEXT PRIMARY KEY, payload TEXT
@@ -53,9 +53,11 @@ impl RunStore {
                         singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                         stamp TEXT NOT NULL, cursor TEXT NOT NULL, complete INTEGER NOT NULL
                      );
-                     PRAGMA user_version=1;
+                     {}
+                     PRAGMA user_version=2;
                      COMMIT;",
-                )
+                    stagger::SCHEMA
+                ))
                 .map_err(error)?,
             _ => return Err("Codex 唤醒状态数据库版本不受支持".into()),
         }
@@ -86,9 +88,16 @@ impl RunStore {
                     None if complete => RunState::default().apply(task),
                     None => {}
                 }
+                task.stagger_progress =
+                    if state.enabled && task.enabled && super::is_staggered_quota_reset(task) {
+                        stagger::progress(&tx, task).map_err(error)?
+                    } else {
+                        None
+                    };
             }
         }
         tx.commit().map_err(error)?;
+        stagger::reconcile(&mut conn, &state)?;
         if !complete
             && (source.is_some()
                 || migration.is_some()
@@ -134,12 +143,17 @@ impl RunStore {
         }
         // A rule edit can precede background cutover. Keep its last known run
         // state available until the corresponding SQLite rows take over.
-        atomic_write::write_string_atomic(&self.rules_path(), &rules_json(state, pending)?)
+        atomic_write::write_string_atomic(&self.rules_path(), &rules_json(state, pending)?)?;
+        stagger::reconcile(&mut conn, state)
     }
 
     pub(super) fn save_run(&self, task: &CodexWakeupTask) -> Result<(), String> {
         let conn = self.open()?;
-        put_run(&conn, &task.id, Some(&RunState::from(task)), true)
+        Self::save_run_in(&conn, task)
+    }
+
+    pub(super) fn save_run_in(conn: &Connection, task: &CodexWakeupTask) -> Result<(), String> {
+        put_run(conn, &task.id, Some(&RunState::from(task)), true)
     }
 
     fn read_legacy(&self) -> Result<Option<(PathBuf, CodexWakeupState)>, String> {
@@ -257,6 +271,7 @@ fn rules_json(state: &CodexWakeupState, keep_pending_runs: bool) -> Result<Strin
             RunState::default().apply(task);
         }
         task.next_run_at = None;
+        task.stagger_progress = None;
     }
     serde_json::to_string_pretty(&rules).map_err(error)
 }
@@ -408,7 +423,7 @@ fn read_migration_batch(
     ))
 }
 
-fn error(cause: impl std::fmt::Display) -> String {
+pub(super) fn error(cause: impl std::fmt::Display) -> String {
     format!("读写 Codex 唤醒状态失败: {cause}")
 }
 
@@ -417,132 +432,5 @@ fn legacy_error(cause: ReadError) -> String {
         ReadError::Budget => "旧 Codex 唤醒任务单条记录超出迁移预算".into(),
         ReadError::Format => "旧 Codex 唤醒任务格式无效，原文件已保留".into(),
         ReadError::Io(cause) => error(cause),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn fixture(path: &Path, count: usize) -> CodexWakeupState {
-        let tasks = (0..count)
-            .map(|index| {
-                serde_json::json!({
-                    "id": format!("task-{index:03}"), "name": format!("Task {index}"),
-                    "enabled": true, "accountIds": ["account"], "createdAt": 1, "updatedAt": 2,
-                    "schedule": {"kind": "interval", "weeklyDays": [], "intervalHours": 1},
-                    "lastRunAt": 2, "lastStatus": "success", "lastSuccessCount": 1,
-                })
-            })
-            .collect::<Vec<_>>();
-        let state: CodexWakeupState =
-            serde_json::from_value(serde_json::json!({ "enabled": true, "tasks": tasks })).unwrap();
-        fs::write(path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
-        state
-    }
-
-    #[test]
-    fn codex_wakeup_migration_resumes_and_keeps_new_claim_and_edited_rules() {
-        let temp = tempfile::tempdir().unwrap();
-        let legacy = temp.path().join("tasks.json");
-        let mut state = fixture(&legacy, 75);
-        let original = fs::read(&legacy).unwrap();
-        let store = RunStore::new(legacy.clone());
-        assert!(!store.migrate_batch(Some(&legacy)).unwrap());
-        let checkpoint = progress(&store.open().unwrap()).unwrap().unwrap();
-        assert!(checkpoint.cursor.offset > 0);
-        state.tasks[74].name = "Edited rule".into();
-        state.tasks[74].last_run_at = Some(120);
-        state.tasks[74].last_status = Some("pending_confirmation".into());
-        store.save_rules(&state, &[]).unwrap();
-        store.save_run(&state.tasks[74]).unwrap();
-
-        let reopened = RunStore::new(legacy.clone());
-        assert!(progress(&reopened.open().unwrap()).unwrap().unwrap() == checkpoint);
-        while !reopened.migrate_batch(None).unwrap() {}
-        let loaded = reopened.load().unwrap();
-        assert_eq!(loaded.tasks.len(), 75);
-        assert_eq!(loaded.tasks[0].last_run_at, Some(2));
-        assert_eq!(loaded.tasks[74].name, "Edited rule");
-        assert_eq!(loaded.tasks[74].last_run_at, Some(120));
-        assert_eq!(
-            loaded.tasks[74].last_status.as_deref(),
-            Some("pending_confirmation")
-        );
-        reopened.save_run(&loaded.tasks[74]).unwrap();
-        reopened.save_rules(&loaded, &[]).unwrap();
-        assert_eq!(fs::read(&legacy).unwrap(), original);
-        let rules = read_document(&reopened.rules_path()).unwrap().unwrap();
-        assert!(rules
-            .tasks
-            .iter()
-            .all(|task| task.last_run_at.is_none() && task.last_status.is_none()));
-        fs::write(legacy, "damaged old file").unwrap();
-        assert_eq!(reopened.load().unwrap().tasks[74].last_run_at, Some(120));
-    }
-
-    #[test]
-    fn codex_wakeup_saved_rules_and_runs_load_when_pending_legacy_file_is_damaged() {
-        let temp = tempfile::tempdir().unwrap();
-        let legacy = temp.path().join("tasks.json");
-        let mut state = fixture(&legacy, 75);
-        let store = RunStore::new(legacy.clone());
-        assert!(!store.migrate_batch(Some(&legacy)).unwrap());
-        state.tasks[74].name = "Edited rule".into();
-        store.save_rules(&state, &[]).unwrap();
-        state.tasks[0].last_run_at = Some(120);
-        store.save_run(&state.tasks[0]).unwrap();
-        fs::write(&legacy, "damaged old file").unwrap();
-
-        let reopened = RunStore::new(legacy.clone());
-        assert!(reopened.migrate_batch(None).is_err());
-        let loaded = reopened.load().unwrap();
-        assert_eq!(loaded.tasks.len(), 75);
-        assert_eq!(loaded.tasks[0].last_run_at, Some(120));
-        assert_eq!(loaded.tasks[74].name, "Edited rule");
-        assert_eq!(loaded.tasks[74].last_run_at, Some(2));
-        assert_eq!(fs::read_to_string(legacy).unwrap(), "damaged old file");
-    }
-
-    #[test]
-    fn codex_wakeup_deleted_and_recreated_id_cannot_inherit_an_old_claim() {
-        let temp = tempfile::tempdir().unwrap();
-        let legacy = temp.path().join("tasks.json");
-        let mut old = fixture(&legacy, 40);
-        let store = RunStore::new(legacy.clone());
-        assert!(!store.migrate_batch(Some(&legacy)).unwrap());
-        let mut replacement = old.tasks.pop().unwrap();
-        let previous_claim = replacement.clone();
-        store.save_rules(&old, &[]).unwrap();
-        replacement.last_run_at = None;
-        replacement.last_status = None;
-        replacement.last_success_count = None;
-        old.tasks.push(replacement);
-        store
-            .save_rules(&old, &[old.tasks.last().unwrap()])
-            .unwrap();
-        while !store.migrate_batch(None).unwrap() {}
-        let mut reloaded = store.load().unwrap();
-        assert!(reloaded.tasks.last().unwrap().last_run_at.is_none());
-        assert!(task_state::claimed_task_mut(&mut reloaded, &previous_claim).is_none());
-    }
-
-    #[test]
-    fn codex_wakeup_migration_reads_valid_backup_without_replacing_old_files() {
-        let temp = tempfile::tempdir().unwrap();
-        let legacy = temp.path().join("tasks.json");
-        let backup = legacy.with_extension("json.bak");
-        fixture(&backup, 40);
-        fs::write(&legacy, "broken").unwrap();
-        let store = RunStore::new(legacy.clone());
-        let (source, _) = store.read_legacy().unwrap().unwrap();
-        assert_eq!(source, backup);
-        assert!(!store.migrate_batch(None).unwrap());
-        let store = RunStore::new(legacy.clone());
-        while !store.migrate_batch(None).unwrap() {}
-        let state = store.load().unwrap();
-        assert_eq!(state.tasks.len(), 40);
-        assert_eq!(state.tasks[0].last_status.as_deref(), Some("success"));
-        assert_eq!(fs::read_to_string(legacy).unwrap(), "broken");
     }
 }

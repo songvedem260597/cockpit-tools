@@ -1073,20 +1073,16 @@ pub(super) fn scan_windows_start_apps_for_claude(
     seen: &mut HashSet<String>,
     timeout: std::time::Duration,
 ) {
-    use std::os::windows::process::CommandExt;
-
-    let mut command = Command::new("powershell.exe");
-    command
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
+    let mut command = modules::process_timeout::build_powershell_command(
+        "powershell.exe",
+        &[
             "-ExecutionPolicy",
             "Bypass",
             "-Command",
             "Get-StartApps | Where-Object { $_.Name -like '*Claude*' -or $_.AppID -like 'Claude_*' } | ForEach-Object { \"$($_.Name)`t$($_.AppID)\" }",
-        ])
-        .creation_flags(0x08000000)
-        .stdin(Stdio::null());
+        ],
+    );
+    command.stdin(Stdio::null());
     let output = modules::process_timeout::output_with_timeout(&mut command, timeout);
     let Ok(output) = output else {
         return;
@@ -1123,8 +1119,6 @@ fn scan_windows_appx_packages_for_claude(
     candidates: &mut Vec<ClaudeDesktopLaunchCandidate>,
     seen: &mut HashSet<String>,
 ) -> bool {
-    use std::os::windows::process::CommandExt;
-
     let configured_roots = split_scan_roots(scan_roots);
     let normalized_roots = configured_roots
         .iter()
@@ -1132,18 +1126,16 @@ fn scan_windows_appx_packages_for_claude(
         .filter(|root| !root.is_empty())
         .collect::<Vec<_>>();
 
-    let mut command = Command::new("powershell.exe");
-    command
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
+    let mut command = modules::process_timeout::build_powershell_command(
+        "powershell.exe",
+        &[
             "-ExecutionPolicy",
             "Bypass",
             "-Command",
             "Get-AppxPackage | Where-Object { $_.Name -like '*Claude*' -or $_.PackageFamilyName -like '*Claude*' -or $_.PackageFullName -like '*Claude*' } | ForEach-Object { $_.InstallLocation }",
-        ])
-        .creation_flags(0x08000000)
-        .stdin(Stdio::null());
+        ],
+    );
+    command.stdin(Stdio::null());
     let output =
         modules::process_timeout::output_with_timeout(&mut command, WINDOWS_CLAUDE_PROBE_TIMEOUT);
     let Ok(output) = output else {

@@ -6,8 +6,10 @@ use crate::modules::{
 };
 
 #[tauri::command]
-pub fn list_minimax_code_accounts() -> Result<Vec<MinimaxCodeAccount>, String> {
-    minimax_code_account::list_accounts_checked()
+pub async fn list_minimax_code_accounts() -> Result<Vec<MinimaxCodeAccount>, String> {
+    tokio::task::spawn_blocking(minimax_code_account::list_accounts_checked)
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -21,8 +23,13 @@ pub fn delete_minimax_code_accounts(account_ids: Vec<String>) -> Result<(), Stri
 }
 
 #[tauri::command]
-pub fn import_minimax_code_from_json(json_content: String) -> Result<Vec<MinimaxCodeAccount>, String> {
-    minimax_code_account::import_from_json(&json_content)
+pub async fn import_minimax_code_from_json(
+    json_content: String,
+    webview: tauri::Webview,
+    progress: Option<tauri::ipc::JavaScriptChannelId>,
+) -> Result<Vec<MinimaxCodeAccount>, String> {
+    minimax_code_account::import_from_json(json_content, progress.map(|id| id.channel_on(webview)))
+        .await
 }
 
 #[tauri::command]
@@ -141,7 +148,14 @@ pub async fn inject_minimax_code_to_client(
         .ok_or_else(|| format!("账号不存在: {account_id}"))?;
     let email = account.email.clone();
 
-    crate::commands::minimax_code_instance::switch_default_account_and_start(account_id.clone()).await?;
+    if let Err(error) = super::minimax_code_instance::switch_default_account_and_start(account_id.clone()).await {
+        if error == "APP_PATH_NOT_FOUND:minimaxcode" {
+            let _ = app.emit("app:path_missing", serde_json::json!({
+                "app": "minimaxcode", "retry": { "kind": "switchAccount", "accountId": account_id }
+            }));
+        }
+        return Err(error);
+    }
     let _ = crate::modules::tray::update_tray_menu(&app);
     logger::log_info(&format!(
         "[MiniMax Code Switch] 切换完成: account_id={}, email={}", account_id, email

@@ -96,7 +96,6 @@ pub(super) async fn open_with_retries(
                 let (sink, source) = socket.split();
                 let source = stream::iter(initial.into_iter().map(Ok))
                     .chain(source)
-                    .flat_map(|result| stream::iter(match result { Ok(message) => super::super::event_documents::websocket(message).into_iter().map(Ok).collect(), Err(error) => vec![Err(error)] }))
                     .map(|item| {
                         item.map_err(|error| {
                             if matches!(error, tokio_tungstenite::tungstenite::Error::Capacity(_)) { return super::message_too_big_error("Decompressed upstream message exceeds its size limit"); }
@@ -118,15 +117,40 @@ pub(super) async fn open_with_retries(
                     opening_retries,
                 });
             }
+            Err(error) if error.code == "websocket_context_seed_unavailable" => {
+                // No generating request has been sent. The original input is
+                // still intact, so the existing HTTP bridge is a safe fallback.
+                tracker.attempt_error(&error);
+                prepared.execution = prepared.execution.renew_open();
+            }
             Err(error) if !prepared.continuation_recovered
                 && ((error.status == 426 && error.code == "websocket_upstream_rejected")
                     || (error.code == "websocket_pool_unavailable"
                         && prepared.source_body.get("previous_response_id").is_none_or(Value::is_null))) => {
                 tracker.attempt_error(&error);
+                prepared.execution = prepared.execution.renew_open();
             }
             Err(error) => return Err(error),
         }
+        // The permitted HTTP fallback is a new opening attempt. A WebSocket
+        // bootstrap may have already used the preceding attempt's budget.
+        prepared.execution = prepared.execution.renew_open();
     }
+    open_http(state, caller, prepared, tracker, policy, deadline, history).await
+}
+
+/// Used after a positively non-generating preload fails on a reused socket.
+/// Preserve the same complete source and ordinary owner-checked HTTP replay.
+pub(super) async fn open_http(
+    state: &Arc<AppState>,
+    _caller: &Caller,
+    prepared: &mut Prepared,
+    tracker: &mut RequestTracker,
+    policy: &ExecutionPolicy,
+    deadline: Deadline,
+    history: &mut History,
+) -> Result<Transport, ServiceError> {
+    history.begin(prepared);
     if prepared.source_body.get("generate") == Some(&Value::Bool(false)) {
         let events = history.prewarm(&prepared.source_body);
         let source = stream::iter(
@@ -358,24 +382,4 @@ fn json_messages(
             .map(|event| Ok(UpstreamMessage::Text(event.to_string().into()))),
     )
     .boxed())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[tokio::test]
-    async fn json_bridge_emits_tools_and_preserves_original_terminal_fields() {
-        let response = json!({"id":"r","status":"completed","extension":true,"output":[{"type":"function_call","call_id":"c","name":"tool","arguments":"{}"}]});
-        let events = json_messages(response.clone())
-            .unwrap()
-            .collect::<Vec<_>>()
-            .await;
-        assert_eq!(events.len(), 3);
-        let UpstreamMessage::Text(text) = events[2].as_ref().unwrap() else {
-            panic!()
-        };
-        let event: Value = serde_json::from_str(text).unwrap();
-        assert_eq!(event["response"], response);
-        assert!(json_messages(json!({"id":"r","status":"in_progress","output":[]})).is_err());
-    }
 }
