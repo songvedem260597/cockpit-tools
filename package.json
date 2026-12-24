@@ -24,7 +24,7 @@
     "sync-version": "node scripts/sync-version.js",
     "test:rust:core": "cargo test --package cockpit-core -- --test-threads=1",
     "lite:web": "vite build --config vite.lite.config.ts",
-    "lite:test": "node scripts/run_node_tests.cjs src/components/platform/PlatformOverviewTabsHeader-lite.test.ts src/components/layout/useClassicNavScale.test.ts src/presentation/antigravityCompactQuota.test.ts src/presentation/antigravityQuotaPresentation.test.ts src/presentation/codexAcpQuotaPool.test.ts src/utils/codexAccountAlias.test.ts src/utils/codexQuotaRefreshFeedback.test.ts src/utils/codexLocalAccessStateUpdates.test.ts src/pages/codexOAuthLaunchRetry.test.ts src/pages/AccountsPage.search.test.ts src/pages/AccountsPage.selection.test.ts",
+    "lite:test": "node scripts/run_node_tests.cjs src/components/layout/WindowsWindowTitlebar.test.ts src/components/CloseConfirmDialog.test.ts src/components/platform/PlatformOverviewTabsHeader-lite.test.ts src/components/layout/useClassicNavScale.test.ts src/presentation/antigravityCompactQuota.test.ts src/presentation/antigravityQuotaPresentation.test.ts src/presentation/codexAcpQuotaPool.test.ts src/utils/codexAccountAlias.test.ts src/utils/codexQuotaRefreshFeedback.test.ts src/utils/codexLocalAccessStateUpdates.test.ts src/pages/codexOAuthLaunchRetry.test.ts src/pages/AccountsPage.search.test.ts src/pages/AccountsPage.selection.test.ts",
     "lite:typecheck": "tsc -p tsconfig.lite.json",
     "lite:check": "node scripts/check-lite-translations.cjs",
     "lite:build": "node scripts/build-lite.cjs"

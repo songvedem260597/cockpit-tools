@@ -5,6 +5,9 @@ import { Bell, Boxes, Bot, LoaderCircle, Settings } from 'lucide-react';
 import './App.css';
 import './LiteApp.css';
 import './styles/lite-typography.css';
+import { WindowsWindowTitlebar } from './components/layout/WindowsWindowTitlebar';
+import { CloseConfirmDialog } from './components/CloseConfirmDialog';
+import { subscribeTauriEvent } from './utils/tauriEventListener';
 import { ClaudeIcon } from './components/icons/ClaudeIcon';
 import { syncLiteLanguage } from './i18n-lite';
 import type { Page } from './types/navigation';
@@ -83,7 +86,15 @@ export default function LiteApp() {
   const [section, setSection] = useState<LiteSection>(loadSection);
   const [antigravityPage, setAntigravityPage] = useState<Page>(loadAntigravityPage);
 
+  const [closeDialogTrayVisible, setCloseDialogTrayVisible] = useState<boolean | null>(null);
+
   useLiteAutoRefresh();
+
+  useEffect(() => {
+    return subscribeTauriEvent<boolean>('window:close_requested', ({ payload }) => {
+      setCloseDialogTrayVisible(payload);
+    });
+  }, []);
 
   useEffect(() => {
     initWakeupNotificationListener();
@@ -131,7 +142,13 @@ export default function LiteApp() {
 
   return (
     <div className="app-container app-container-windows cockpit-lite-shell">
-      <div className="drag-region" data-tauri-drag-region />
+      <WindowsWindowTitlebar />
+      {closeDialogTrayVisible !== null && (
+        <CloseConfirmDialog
+          trayVisible={closeDialogTrayVisible}
+          onClose={() => setCloseDialogTrayVisible(null)}
+        />
+      )}
       <aside className="lite-platform-rail" aria-label="Điều hướng Cockpit Lite">
         <div className="lite-brand" title="Cockpit Lite">CL</div>
         <button
