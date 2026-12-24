@@ -212,6 +212,11 @@
   box-shadow: 0 8px 24px rgba(15, 23, 42, 0.055);
 }
 
+.cockpit-lite-shell .codex-overview-account-toolbar .account-selection-toolbar-middle {
+  flex-basis: 9rem;
+  justify-content: flex-end;
+}
+
 .cockpit-lite-shell .account-card,
 .cockpit-lite-shell .codex-account-card,
 .cockpit-lite-shell .glass-card {
