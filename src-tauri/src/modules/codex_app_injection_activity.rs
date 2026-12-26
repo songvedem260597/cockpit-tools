@@ -87,8 +87,39 @@ fn active_threads_require_consistent_turns_across_desktop_processes() {
     assert!(merge_active_threads([vec![thread(None, true)]]).unwrap()[0].waiting);
 }
 
-pub(crate) async fn capture_active_desktop_threads() -> Option<Vec<ActiveDesktopThread>> {
-    capture_active_threads(default_app_ports().await?).await
+#[cfg(windows)]
+#[path = "codex_desktop_history.rs"]
+mod desktop_history;
+
+// Only the single, default Windows desktop is eligible. Never mix a
+// partially observed set of desktop runtimes or downgrade a live CDP probe.
+#[cfg(windows)]
+async fn unmonitored_desktop_threads(countdown_ms: Option<i64>) -> Option<Vec<ActiveDesktopThread>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pids = process::default_codex_desktop_pids().ok()?;
+        let [pid] = pids.as_slice() else { return None };
+        if remote_debugging_port_for_pid(*pid).is_some() {
+            return None;
+        }
+        let pid = Pid::from_u32(*pid);
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing(),
+        );
+        let started = system.process(pid)?.start_time() as i64;
+        desktop_history::snapshot(
+            &codex_account::get_codex_home(), started, chrono::Utc::now().timestamp(), countdown_ms,
+        )
+    }).await.ok()?
+}
+
+pub(crate) async fn capture_active_desktop_threads(_countdown_ms: Option<i64>) -> Option<Vec<ActiveDesktopThread>> {
+    let ports = default_app_ports().await?;
+    #[cfg(windows)]
+    if matches!(ports.as_slice(), [None]) {
+        return unmonitored_desktop_threads(_countdown_ms).await;
+    }
+    capture_active_threads(ports).await
 }
 
 /// Windows within a process share one app-server. Every process in the
@@ -132,6 +163,14 @@ pub(crate) async fn default_desktop_activity() -> DesktopActivity {
     };
     if ports.is_empty() {
         return Idle;
+    }
+    #[cfg(windows)]
+    if matches!(ports.as_slice(), [None]) {
+        return match unmonitored_desktop_threads(None).await {
+            Some(threads) if threads.is_empty() => Idle,
+            Some(_) => Busy,
+            None => Unknown("desktop_port_missing"),
+        };
     }
 
     let Some(client) = local_desktop_client() else {

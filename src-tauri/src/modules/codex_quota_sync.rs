@@ -249,6 +249,22 @@ struct ActivityProbe {
     rollout_index: Option<([SqliteFileStamp; 2], Instant, Vec<PathBuf>)>,
 }
 
+// Windows stores canonical (verbatim) paths even for sessions opened with a normal drive path.
+pub(super) fn in_sessions(home: &Path, path: &Path) -> bool {
+    if path.components().any(|c| c == std::path::Component::ParentDir) {
+        return false;
+    }
+    let root = home.join("sessions");
+    if path.starts_with(&root) {
+        return true;
+    }
+    #[cfg(windows)]
+    if let Some(prefix) = path.ancestors().find(|p| p.file_name() == root.file_name()) {
+        return crate::modules::codex_session_rollout_reader::same_storage_path(prefix, &root);
+    }
+    false
+}
+
 /// The official indexes make this a bounded read even for a large history.
 /// This also finds resumed rollouts still stored under an old creation date.
 /// Missing/busy/unsupported databases fall back to recent directory metadata.
@@ -305,11 +321,7 @@ fn recent_rollout_paths(home: &Path, databases: &[PathBuf; 2]) -> (Vec<PathBuf>,
                 };
                 // Only inspect session metadata in this profile, never follow
                 // a malformed database reference to arbitrary user files.
-                if path.starts_with(home.join("sessions"))
-                    && !path
-                        .components()
-                        .any(|c| c == std::path::Component::ParentDir)
-                {
+                if in_sessions(home, &path) {
                     paths.push(path);
                 }
             }
@@ -411,6 +423,16 @@ impl ActivityProbe {
 #[cfg(test)]
 mod activity_probe_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn resumed_session_accepts_verbatim_paths_only_in_its_profile() {
+        let home = Path::new(r"C:\app");
+        assert!(in_sessions(home, Path::new(r"\\?\C:\app\sessions\2026\turn.jsonl")));
+        assert!(!in_sessions(home, Path::new(r"\\?\D:\app\sessions\turn.jsonl")));
+        assert!(!in_sessions(home, Path::new(r"C:\app\sessions\..\outside.jsonl")));
+        assert!(!in_sessions(home, Path::new(r"C:\other\sessions\turn.jsonl")));
+    }
 
     #[test]
     fn quota_activity_reuses_idle_rollout_index_and_observes_wal_commits() {

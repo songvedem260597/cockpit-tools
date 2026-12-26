@@ -11,6 +11,8 @@ import { subscribeTauriEvent } from './utils/tauriEventListener';
 import { ClaudeIcon } from './components/icons/ClaudeIcon';
 import { syncLiteLanguage } from './i18n-lite';
 import type { Page } from './types/navigation';
+import { CodexSwitchProgressModal } from './components/CodexSwitchProgressModal';
+import { useCodexQuotaSync } from './hooks/useCodexQuotaSync';
 import { useLiteAutoRefresh } from './hooks/useLiteAutoRefresh';
 import { initWakeupNotificationListener } from './utils/wakeupNotificationListener';
 
@@ -89,6 +91,7 @@ export default function LiteApp() {
   const [closeDialogTrayVisible, setCloseDialogTrayVisible] = useState<boolean | null>(null);
 
   useLiteAutoRefresh();
+  useCodexQuotaSync();
 
   useEffect(() => {
     return subscribeTauriEvent<boolean>('window:close_requested', ({ payload }) => {
@@ -222,6 +225,7 @@ export default function LiteApp() {
           ) : null}
         </Suspense>
       </main>
+      <CodexSwitchProgressModal />
     </div>
   );
 }

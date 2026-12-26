@@ -1520,7 +1520,7 @@ async fn switch_codex_account_internal(
             use crate::modules::codex_app_injection::DesktopStop;
             let recover_active = automatic
                 .as_ref()
-                .is_some_and(|plan| plan.countdown_complete);
+                .is_some_and(|plan| plan.countdown_started_ms.is_some());
             let retry = active_switch::take_retry(&step_account_id);
             let mut resume_selection = if desktop && !recover_active {
                 crate::modules::codex_app_injection::capture_before_desktop_stop(
@@ -1557,11 +1557,11 @@ async fn switch_codex_account_internal(
                 }
             }
             if let Some(plan) = automatic.as_ref() {
-                if recover_active {
+                if let Some(started_ms) = plan.countdown_started_ms {
                     if !desktop || !launch_after_switch || !active_switch::enabled() {
                         return Err(CODEX_AUTO_SWITCH_SELECTION_CHANGED.to_string());
                     }
-                    let recovery = active_switch::snapshot()
+                    let recovery = active_switch::snapshot(started_ms)
                         .await
                         .ok_or_else(|| CODEX_AUTO_SWITCH_WAITING_FOR_IDLE.to_string())?;
                     if recovery.settings.uses_all_running() {
@@ -2103,7 +2103,7 @@ async fn run_codex_post_refresh_check_once(app: &AppHandle) {
                 log_codex_auto_switch_deferred(&selection.target_id, reason);
                 schedule_codex_auto_switch_recheck(app);
             }
-            Ok(countdown_complete) => {
+            Ok(countdown_started_ms) => {
                 let target_id = selection.target_id.clone();
                 // Keep the large switch state machine out of the post-refresh Future.
                 match Box::pin(switch_codex_account_with_path_recovery(
@@ -2117,7 +2117,7 @@ async fn run_codex_post_refresh_check_once(app: &AppHandle) {
                     None,
                     Some(active_switch::Plan {
                         selection,
-                        countdown_complete,
+                        countdown_started_ms,
                     }),
                 ))
                 .await

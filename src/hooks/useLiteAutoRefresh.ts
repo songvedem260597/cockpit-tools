@@ -38,6 +38,12 @@ export function useLiteAutoRefresh() {
       }
     });
 
+    const stopSwitchListener = listen<{ type?: string }>('codex:switch-progress', ({ payload }) => {
+      if (!disposed && payload.type === 'complete') {
+        void useCodexAccountStore.getState().fetchCurrentAccount();
+      }
+    });
+
     const runCodexRefresh = async () => {
       try {
         await useCodexAccountStore.getState().refreshAllQuotas();
@@ -80,6 +86,7 @@ export function useLiteAutoRefresh() {
     return () => {
       disposed = true;
       void unlisten.then((remove) => remove());
+      void stopSwitchListener.then((remove) => remove());
       if (startupTimer !== undefined) window.clearTimeout(startupTimer);
       clearIntervals();
       window.removeEventListener('config-updated', handleConfigUpdate);

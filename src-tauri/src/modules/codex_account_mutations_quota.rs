@@ -935,6 +935,22 @@ fn metric_crossed_threshold(
         .is_some_and(|threshold| metric.percentage <= threshold)
 }
 
+#[test]
+fn codex_switch_includes_five_percent_and_skipped_samples() {
+    for (minutes, short, week) in [(300, 5, 0), (10080, 0, 5)] {
+        for remaining in [6, 5, 2, 0] {
+            let metric = CodexQuotaMetric {
+                key: "primary_window",
+                label: String::new(),
+                percentage: remaining,
+                window_minutes: Some(minutes),
+            };
+            assert_eq!(metric_crossed_threshold(&metric, short, week), remaining <= 5);
+            assert_eq!(metric_above_threshold(&metric, short, week), remaining > 5);
+        }
+    }
+}
+
 fn metric_above_threshold(
     metric: &CodexQuotaMetric,
     primary_threshold: i32,

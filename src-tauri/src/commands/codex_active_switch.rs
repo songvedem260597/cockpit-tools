@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 pub(super) struct Plan {
     pub selection: CodexAutoSwitchSelection,
-    pub countdown_complete: bool,
+    pub countdown_started_ms: Option<i64>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -48,7 +48,7 @@ pub(super) fn enabled() -> bool {
     config::get_user_config().allows_codex_active_switch()
 }
 
-pub(super) async fn snapshot() -> Option<codex_session_resume::ActiveDesktopRecovery> {
+pub(super) async fn snapshot(countdown_ms: i64) -> Option<codex_session_resume::ActiveDesktopRecovery> {
     let settings = tauri::async_runtime::spawn_blocking(|| {
         codex_session_resume::get(crate::commands::codex_instance::DEFAULT_INSTANCE_ID)
     })
@@ -58,7 +58,7 @@ pub(super) async fn snapshot() -> Option<codex_session_resume::ActiveDesktopReco
     settings.validate().ok()?;
     // The countdown does not authorize a stale list. A task can finish,
     // be cancelled, or start while the replacement account is prepared.
-    let threads = codex_app_injection::capture_active_desktop_threads().await?;
+    let threads = codex_app_injection::capture_active_desktop_threads(Some(countdown_ms)).await?;
     if !threads.is_empty() && threads.iter().all(|t| t.waiting) {
         return None;
     }
@@ -96,7 +96,7 @@ fn countdown_actions_are_scoped_to_the_current_request_and_account() {
 pub(super) async fn check(
     app: &AppHandle,
     selection: &CodexAutoSwitchSelection,
-) -> Result<bool, &'static str> {
+) -> Result<Option<i64>, &'static str> {
     let active = enabled();
     if !active {
         clear();
@@ -106,11 +106,11 @@ pub(super) async fn check(
         return Err("switch_cancelled");
     }
     match default_runtime_auto_switch_block_reason().await {
-        None => return Ok(false),
+        None => return Ok(None),
         Some("desktop_busy") if active && choice.is_none() => {}
         Some(reason) => return Err(reason),
     }
-    let threads = codex_app_injection::capture_active_desktop_threads()
+    let threads = codex_app_injection::capture_active_desktop_threads(None)
         .await
         .ok_or("desktop_activity_unknown")?;
     if threads.iter().all(|thread| thread.waiting) {
@@ -119,6 +119,7 @@ pub(super) async fn check(
     let id = Uuid::new_v4();
     *CHOICE.lock().unwrap_or_else(|e| e.into_inner()) =
         Some((selection.current_id.clone(), Choice::Countdown(id)));
+    let started_ms = chrono::Utc::now().timestamp_millis();
     for seconds in (1..=8).rev() {
         if current_choice(&selection.current_id) != Some(Choice::Countdown(id)) {
             break;
@@ -137,7 +138,7 @@ pub(super) async fn check(
         Some(Choice::Countdown(current)) if current == id => {
             *state = None;
             if still_enabled {
-                Ok(true)
+                Ok(Some(started_ms))
             } else {
                 Err("desktop_busy")
             }
