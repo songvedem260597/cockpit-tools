@@ -64,8 +64,16 @@ pub(super) fn snapshot(
         if !path.starts_with(&sessions) {
             return None;
         }
+        // Paginated rollouts can fork into <thread>_<physical>.jsonl. The
+        // projection and items belong to that file, but desktop resume still
+        // addresses the logical thread. Never fall back to its older projection.
+        let (logical, physical) =
+            crate::modules::codex_history_projection_repair::rollout_file_ids(&path)?;
+        if logical != id {
+            return None;
+        }
         let (turn, status, at, end, offset) = latest
-            .query_row([&id], |r| {
+            .query_row([&physical], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -101,7 +109,7 @@ pub(super) fn snapshot(
                      AND NOT EXISTS(SELECT 1 FROM thread_items
                      WHERE thread_id=?1 AND turn_id=?2 AND completed_at_ms IS NULL
                        AND item_type NOT IN ('reasoning','agentMessage','userMessage'))",
-                    rusqlite::params![id,turn,after], |r| r.get(0)
+                    rusqlite::params![physical,turn,after], |r| r.get(0)
                 ).ok()?;
                 if !progress {
                     return None;
@@ -129,9 +137,9 @@ mod tests {
         let home = dir.path();
         let sessions = home.join("sessions");
         std::fs::create_dir(&sessions).unwrap();
-        let file = sessions.join("test.jsonl");
-        std::fs::write(&file, b"{}\n").unwrap();
         let id = Uuid::new_v4().to_string();
+        let file = sessions.join(format!("rollout-2026-12-27T10-33-30-{id}.jsonl"));
+        std::fs::write(&file, b"{}\n").unwrap();
         let turn = Uuid::new_v4().to_string();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -207,6 +215,102 @@ mod tests {
             .unwrap();
         assert!(read().unwrap().is_empty());
         std::fs::write(&file, b"{}\n{}\n").unwrap();
+        assert!(read().is_none());
+    }
+
+    #[test]
+    fn rotated_rollout_uses_physical_history_but_resumes_logical_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let sessions = home.join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        let id = Uuid::new_v4().to_string();
+        let physical = Uuid::new_v4().to_string();
+        let turn = Uuid::new_v4().to_string();
+        let file = sessions.join(format!("rollout-2026-12-27T10-33-30-{id}_{physical}.jsonl"));
+        std::fs::write(&file, b"{}\n").unwrap();
+        let now = 1_798_342_450;
+        let read = || snapshot(home, now - 100, now, None);
+        let db = Connection::open(home.join("state_5.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads(id,rollout_path,history_mode,updated_at,archived,originator);
+            CREATE TABLE thread_spawn_edges(child_thread_id,parent_thread_id);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES(?1,?2,'paginated',?3,0,'Codex Desktop')",
+            rusqlite::params![id, file.to_str().unwrap(), now],
+        )
+        .unwrap();
+        let history = Connection::open(home.join("thread_history_1.sqlite")).unwrap();
+        history.execute_batch("CREATE TABLE thread_turns(thread_id,turn_id,status,started_at,completed_at,rollout_ordinal);
+            CREATE TABLE thread_history_projection_state(thread_id,next_rollout_byte_offset);
+            CREATE TABLE thread_items(thread_id,turn_id,completed_at_ms,item_type);").unwrap();
+        // A matching length on an obsolete file is not proof of an idle desktop.
+        history
+            .execute(
+                "INSERT INTO thread_history_projection_state VALUES(?1,3)",
+                [&id],
+            )
+            .unwrap();
+        history
+            .execute(
+                "INSERT INTO thread_turns VALUES(?1,?2,'completed',?3,?4,1)",
+                rusqlite::params![id, turn, now - 80, now - 62],
+            )
+            .unwrap();
+        assert!(read().is_none());
+        history
+            .execute(
+                "UPDATE thread_history_projection_state SET next_rollout_byte_offset=948602910",
+                [],
+            )
+            .unwrap();
+        history
+            .execute(
+                "INSERT INTO thread_history_projection_state VALUES(?1,3)",
+                [&physical],
+            )
+            .unwrap();
+        history
+            .execute(
+                "INSERT INTO thread_turns VALUES(?1,?2,'completed',?3,?4,1)",
+                rusqlite::params![physical, turn, now - 39, now - 1],
+            )
+            .unwrap();
+        assert!(read().unwrap().is_empty());
+        history
+            .execute(
+                "UPDATE thread_turns SET status='inProgress',completed_at=NULL WHERE thread_id=?1",
+                [&physical],
+            )
+            .unwrap();
+        history
+            .execute(
+                "INSERT INTO thread_items VALUES(?1,?2,?3,'reasoning')",
+                rusqlite::params![id, turn, now * 1000 - 1000],
+            )
+            .unwrap();
+        assert!(read().is_none());
+        history
+            .execute("UPDATE thread_items SET thread_id=?1", [&physical])
+            .unwrap();
+        let running = snapshot(home, now - 100, now, Some(now * 1000 - 8000)).unwrap();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].thread_id.to_string(), id);
+        assert_eq!(running[0].turn.as_deref(), Some(turn.as_str()));
+        history
+            .execute(
+                "INSERT INTO thread_items VALUES(?1,?2,NULL,'commandExecution')",
+                rusqlite::params![physical, turn],
+            )
+            .unwrap();
+        assert!(read().is_none());
+        history
+            .execute("DELETE FROM thread_items WHERE completed_at_ms IS NULL", [])
+            .unwrap();
+        db.execute("UPDATE threads SET id=?1", [Uuid::new_v4().to_string()])
+            .unwrap();
         assert!(read().is_none());
     }
 }
