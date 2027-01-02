@@ -1,9 +1,11 @@
 //! Anonymous per-platform totals for the authenticated /cockpit/quota scope.
 //! Keep only display data in each snapshot. Never return source IDs or credentials.
 use super::{injection_acp_member, AcpLaunchPlatform, INJECTION_DISPLAY_ACCOUNT_FILE_LIMIT};
+use crate::models::codex_local_access::WorkbuddyCliCredits;
+use crate::modules::codex_native_api::workbuddy_cli::credits::current_cli_balance;
 use crate::modules::{
-    account, automation::workbuddy_credits, secure_account_storage,
-    t3code_provider_bindings as bindings,
+    account, codex_native_api::workbuddy_cli,
+    secure_account_storage, t3code_provider_bindings as bindings,
 };
 use serde_json::{json, Value};
 use std::{
@@ -98,32 +100,10 @@ fn antigravity(source: &crate::models::Account) -> Snapshot {
     result
 }
 
-fn workbuddy(source: &crate::models::workbuddy::WorkbuddyAccount, now: i64) -> Snapshot {
-    let credits = workbuddy_credits::read(source, now).remaining_credits;
-    let refreshable = source
-        .refresh_token
-        .as_deref()
-        .is_some_and(|s| !s.is_empty());
-    Snapshot {
-        plan: bindings::extensions::workbuddy_display_plan(source),
-        unavailable: source.access_token.trim().is_empty()
-            || source
-                .enterprise_id
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-            || matches!(
-                source.status.as_deref(),
-                Some("reauth_required" | "reauthorization_required")
-            )
-            || source.quota_query_last_error.as_deref()
-                == Some(crate::modules::workbuddy_oauth::REAUTH_REQUIRED)
-            || (!refreshable
-                && (source.expires_at.is_some_and(|v| v <= now)
-                    || source.status.as_deref() == Some("expired"))),
-        stale: source.quota_query_last_error.is_some(),
-        credits,
-        ..Default::default()
-    }
+fn cli_snapshot(plan: Option<String>, cli: &WorkbuddyCliCredits, needs_login: bool) -> Snapshot {
+    let unavailable = needs_login || cli.login_unavailable;
+    let credits = if unavailable { None } else { current_cli_balance(cli) };
+    Snapshot { plan, credits, stale: credits.is_none(), unavailable, ..Default::default() }
 }
 
 struct Cached {
@@ -134,11 +114,14 @@ struct Cached {
 }
 
 fn read(root: &Path, platform: AcpLaunchPlatform, id: &str) -> Option<Snapshot> {
-    let dir = match platform {
-        AcpLaunchPlatform::Workbuddy => "workbuddy_accounts",
-        AcpLaunchPlatform::Antigravity => "accounts",
-    };
-    let path = root.join(dir).join(format!("{id}.json"));
+    if platform == AcpLaunchPlatform::Workbuddy {
+        let snapshot = match workbuddy_cli::accounts::get(id) {
+            Some(row) => cli_snapshot(row.plan_type, &row.credits, row.needs_login),
+            None => Snapshot { unavailable: true, ..Default::default() },
+        };
+        return Some(snapshot);
+    }
+    let path = root.join("accounts").join(format!("{id}.json"));
     let metadata = match std::fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -162,24 +145,11 @@ fn read(root: &Path, platform: AcpLaunchPlatform, id: &str) -> Option<Snapshot> 
             return Some(cached.snapshot.clone());
         }
     }
-    let snapshot = match platform {
-        AcpLaunchPlatform::Workbuddy => {
-            let source: crate::models::workbuddy::WorkbuddyAccount =
-                secure_account_storage::read_at(root, &path).ok()?;
-            if source.id != id {
-                return None;
-            }
-            workbuddy(&source, chrono::Utc::now().timestamp_millis())
-        }
-        AcpLaunchPlatform::Antigravity => {
-            let source: crate::models::Account =
-                secure_account_storage::read_at(root, &path).ok()?;
-            if source.id != id {
-                return None;
-            }
-            antigravity(&source)
-        }
-    };
+    let source: crate::models::Account = secure_account_storage::read_at(root, &path).ok()?;
+    if source.id != id {
+        return None;
+    }
+    let snapshot = antigravity(&source);
     let mut cache = CACHE.lock().ok()?;
     if cache.len() >= 512 {
         cache.clear();
@@ -303,7 +273,9 @@ pub(crate) fn injection_member_quota(
 ) -> Option<Value> {
     let (platform, id) = injection_acp_member(member)?;
     if super::service_account_paused(collection, member)
-        || !super::injection_choice_members(collection, key_id)?.iter().any(|m| m == member)
+        || !super::injection_choice_members(collection, key_id)?
+            .iter()
+            .any(|m| m == member)
     {
         return None;
     }
@@ -375,6 +347,56 @@ pub(super) async fn summaries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workbuddy_cli_quota_is_current_even_with_expired_desktop_and_never_counted_twice() {
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut cli = WorkbuddyCliCredits {
+            updated_at: Some(now),
+            remaining: Some(19.95),
+            stale: false,
+            ..Default::default()
+        };
+        cli.error = Some("queue_timeout");
+        assert_eq!(current_cli_balance(&cli), Some(19.95));
+        cli.stale = true;
+        assert_eq!(current_cli_balance(&cli), None);
+        cli.error = None;
+        cli.stale = false;
+        let driver = AcpLaunchPlatform::Workbuddy;
+        let mut pool = Pool::default();
+        pool.add(
+            Some(cli_snapshot(Some("FREE".into()), &cli, false)),
+            false,
+            driver,
+        );
+        cli.stale = true;
+        pool.add(Some(cli_snapshot(None, &cli, false)), false, driver);
+        let result = pool.value(driver);
+        assert_eq!(result["count"], 2);
+        assert_eq!(result["available"], 1);
+        assert_eq!(result["reported"], 1);
+        assert_eq!(result["unconfirmed"], 1);
+        assert_eq!(result["abnormal"], 0);
+        assert_eq!(result["credits"], 19.95);
+        assert_eq!(cli_snapshot(None, &WorkbuddyCliCredits::default(), false).credits, None);
+        cli.stale = false;
+        let blocked = cli_snapshot(None, &cli, true);
+        assert!(blocked.unavailable && blocked.credits.is_none());
+    }
+
+    #[test]
+    fn workbuddy_desktop_only_account_cannot_supply_an_injected_balance() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("workbuddy_accounts");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("test.json"), json!({
+            "id":"test", "email":"fixture@example.invalid", "access_token":"fixture", "created_at":1, "last_used":1,
+            "quota_raw":{"userResource":{"data":{"resourceSummary":{"Packages":[{"CycleRemainCapacity":"99"}]}}}}
+        }).to_string()).unwrap();
+        let old = read(root.path(), AcpLaunchPlatform::Workbuddy, "test").unwrap();
+        assert!(old.unavailable && old.credits.is_none());
+    }
 
     #[test]
     fn unknown_and_cooling_do_not_become_missing_accounts_or_extra_credits() {
@@ -455,34 +477,45 @@ mod tests {
     #[test]
     fn a_changed_snapshot_is_reread_and_a_deleted_source_is_not_cached_as_healthy() {
         let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("workbuddy_accounts");
+        let dir = temp.path().join("accounts");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("test.json");
-        let snapshot = || read(temp.path(), AcpLaunchPlatform::Workbuddy, "test");
+        let snapshot = || read(temp.path(), AcpLaunchPlatform::Antigravity, "test");
         let write = |id: &str, remaining: &str| {
-            std::fs::write(&file,json!({
-            "id":id,"email":"a@b.test","access_token":"access","created_at":1,"last_used":1,
-            "quota_raw":{"userResource":{"data":{"resourceSummary":{"Packages":[{"CycleRemainCapacity":remaining}]}}}}
-        }).to_string()).unwrap()
+            let mut account = crate::models::Account::new(
+                id.into(), "fixture@example.invalid".into(),
+                crate::models::TokenData::new("access".into(), "refresh".into(), 3600, None, None, None),
+            );
+            account.quota = Some(serde_json::from_value(json!({
+                "models": [], "credits":[{"credit_type":"AI","credit_amount":remaining}], "last_updated":123
+            })).unwrap());
+            std::fs::write(&file, serde_json::to_vec(&account).unwrap()).unwrap()
         };
         write("test", "10.45");
         assert_eq!(snapshot().unwrap().credits, Some(10.45));
-        let member = "workbuddy-oauth:test";
+        let member = "antigravity-oauth:test";
         let mut service: crate::models::codex_local_access::CodexLocalAccessCollection =
             serde_json::from_value(json!({
                 "gatewayMode":"native","enabled":true,"port":1455,"apiKey":"fixture",
                 "accountIds":[member],"createdAt":1,"updatedAt":1
-            })).unwrap();
+            }))
+            .unwrap();
         let primary = super::super::NATIVE_PRIMARY_CALLER;
         let quota = injection_member_quota(temp.path(), &service, primary, member).unwrap();
-        assert_eq!(quota, json!({"driver":"workbuddy","credits":10.45,"windows":[]}));
+        assert_eq!(
+            quota,
+            json!({"driver":"antigravity","credits":10.45,"windows":[]})
+        );
         assert!(injection_member_quota(temp.path(), &service, "other", member).is_none());
         service.paused_account_ids.push(member.to_owned());
         assert!(injection_member_quota(temp.path(), &service, primary, member).is_none());
         service.paused_account_ids.clear();
         write("test", "0");
         assert_eq!(snapshot().unwrap().credits, Some(0.0));
-        assert_eq!(injection_member_quota(temp.path(), &service, primary, member).unwrap()["credits"], 0.0);
+        assert_eq!(
+            injection_member_quota(temp.path(), &service, primary, member).unwrap()["credits"],
+            0.0
+        );
         service.account_ids.clear();
         assert!(injection_member_quota(temp.path(), &service, primary, member).is_none());
         write("other", "9");

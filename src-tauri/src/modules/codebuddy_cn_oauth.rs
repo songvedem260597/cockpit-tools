@@ -1603,3 +1603,15 @@ async fn read_checkin_response(response: reqwest::Response, path: &str) -> Resul
     }
     Err(error)
 }
+
+// The IDE scopes both the post-login account list and token renewal to the
+// enterprise selected by login/account. A personal login has no tenant headers.
+pub(super) fn with_enterprise_headers(
+    request: reqwest::RequestBuilder,
+    enterprise_id: Option<&str>,
+) -> reqwest::RequestBuilder {
+    match enterprise_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => request.header("X-Enterprise-Id", id).header("X-Tenant-Id", id),
+        None => request,
+    }
+}

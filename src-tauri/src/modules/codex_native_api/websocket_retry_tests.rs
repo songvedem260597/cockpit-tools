@@ -28,9 +28,15 @@ mod continuation_tests;
 #[derive(Clone)]
 enum Behavior {
     Continuation { error: Value, delayed: bool, business: Option<Value>, always: bool },
+    RoutingHintToolContinuation { allow_initial_previous: bool },
     QuotaGate { metadata: bool, business: Option<Value>, reused: bool, wait_interrupt: bool },
+    LateInterrupt,
     WaitForInterrupt,
+    HeartbeatsAfterInterrupt,
     Success,
+    StallUpgrade,
+    StallSeparateEndpoint,
+    DelayedResult,
     DropHandshakeAfterRequest,
     Handshake(u16),
     HandshakeBody(u16, Value),
@@ -42,6 +48,7 @@ enum Behavior {
     SuccessThenOverload,
     SuccessThenAlwaysOverload,
     FirstError(Value),
+    FunctionSearch,
     MetadataThenError(Value, Value),
     MetadataThenSuccess(Value),
     Close1009,
@@ -59,6 +66,9 @@ struct Upstream {
 async fn endpoint(state: Arc<Upstream>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
     state.attempts.fetch_add(1, Ordering::SeqCst);
     state.handshakes.lock().unwrap().push(headers.clone());
+    if matches!(state.behavior, Behavior::StallUpgrade) {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
     if let Behavior::Handshake(status) = state.behavior {
         return (
             StatusCode::from_u16(status).unwrap(),
@@ -78,8 +88,19 @@ async fn endpoint(state: Arc<Upstream>, headers: HeaderMap, ws: WebSocketUpgrade
         let Some(Ok(Message::Text(request))) = socket.recv().await else { return; };
         let body: Value = serde_json::from_str(request.as_str()).unwrap();
         state.requests.lock().unwrap().push((headers.clone(), body.clone()));
+        if matches!(state.behavior, Behavior::LateInterrupt) {
+            quota_gate_tests::serve_late_interrupt(&mut socket).await;
+            return;
+        }
+        if matches!(state.behavior, Behavior::DelayedResult) {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
         if matches!(state.behavior, Behavior::Continuation { .. }) {
             continuation_tests::serve(&state, &headers, &mut socket, body).await;
+            return;
+        }
+        if let Behavior::RoutingHintToolContinuation { allow_initial_previous } = state.behavior {
+            continuation_tests::serve_routing_hint_tool(&state, &headers, &mut socket, body, allow_initial_previous).await;
             return;
         }
         if matches!(state.behavior,Behavior::Close1009 | Behavior::CreatedThenClose1009) {
@@ -94,7 +115,7 @@ async fn endpoint(state: Arc<Upstream>, headers: HeaderMap, ws: WebSocketUpgrade
             quota_gate_events(&mut socket, *metadata, business.as_ref(), *wait_interrupt, if state.response_id == "completed" {"quota-active"} else {"quota-backup-active"}).await;
             return;
         }
-        if matches!(state.behavior, Behavior::WaitForInterrupt) {
+        if matches!(state.behavior, Behavior::WaitForInterrupt | Behavior::HeartbeatsAfterInterrupt) {
             socket.send(Message::Text(json!({"type":"response.created","response":{"id":"backup-active","output":[]}}).to_string().into())).await.unwrap();
             loop {
                 match socket.recv().await {
@@ -107,6 +128,13 @@ async fn endpoint(state: Arc<Upstream>, headers: HeaderMap, ws: WebSocketUpgrade
                     Some(Ok(Message::Ping(value))) => { socket.send(Message::Pong(value)).await.unwrap(); }
                     _ => return,
                 }
+            }
+            if matches!(state.behavior, Behavior::HeartbeatsAfterInterrupt) {
+                for _ in 0..40 {
+                    if socket.send(Message::Ping(Vec::new().into())).await.is_err() { return; }
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                return;
             }
             socket.send(Message::Text(json!({"type":"response.completed","response":{"id":"backup-active","status":"completed","output":[]}}).to_string().into())).await.unwrap();
             while socket.recv().await.is_some() {}
@@ -132,6 +160,15 @@ async fn endpoint(state: Arc<Upstream>, headers: HeaderMap, ws: WebSocketUpgrade
                     socket.send(Message::Text(json!({"type":"response.output_text.delta","delta":"hello"}).to_string().into())).await.unwrap();
                 }
                 json!({"type":"error","error":{"code":"server_is_overloaded","type":"service_unavailable_error","message":"overloaded"}})
+            }
+            Behavior::FunctionSearch => {
+                let name = body["tools"][0]["name"].as_str().unwrap_or("unconverted");
+                let item = json!({"type":"function_call","name":name,"id":"fc_test",
+                    "call_id":"call_test","arguments":r#"{"query":"fruit"}"#});
+                let done = json!({"type":"response.output_item.done","output_index":0,"item":item});
+                socket.send(Message::Text(done.to_string().into())).await.unwrap();
+                json!({"type":"response.completed","response":{
+                    "id":state.response_id,"status":"completed","output":[item]}})
             }
             Behavior::FirstError(error) => error.clone(),
             Behavior::MetadataThenError(metadata, error) => {
@@ -298,7 +335,8 @@ async fn parity22_runtime_wrapped_quota_preserves_go_reset_and_scope_before_fail
 
 struct RetryHost {
     bases: [String; 2],
-    policy: ExecutionPolicy,
+    proxy_bindings: Mutex<Option<[&'static str; 2]>>,
+    policy: Mutex<ExecutionPolicy>,
     selections: Mutex<Vec<RouteRequest>>,
     failures: Mutex<Vec<(String, u16, Option<Duration>)>>,
     failure_scopes: Mutex<Vec<bool>>,
@@ -379,25 +417,45 @@ impl Host for RetryHost {
                     "Bearer stale"
                 }),
             );
+            let index = usize::from(account == "b");
+            let binding = self.proxy_bindings.lock().unwrap().map(|pair| pair[index]);
+            // For proxied requests use the fixture listeners as actual HTTP
+            // proxy entries. Both point to the same synthetic upstream origin.
+            let (base_url, client, proxy_url) = if binding.is_some() {
+                let entry = reqwest::Url::parse(&self.bases[index]).unwrap().origin().ascii_serialization();
+                let client = reqwest::Client::builder().no_proxy()
+                    .proxy(reqwest::Proxy::http(&entry).unwrap()).build().unwrap();
+                (format!("http://upstream.invalid/{account}"), client, Some(entry))
+            } else {
+                (self.bases[index].clone(), reqwest::Client::builder().no_proxy().build().unwrap(), None)
+            };
             Ok(Route {
                 session_affinity: None,
                 continuity_account_id: None,
                 installation_profile: None,
                 official_authorization_revision: None,
                 official_registration_id: None,
+                client_tool_search: match request.model.as_str() {
+                    "k3.2-flash" => Some(ResponsesSearch::FunctionFallback),
+                    "search-disabled" => Some(ResponsesSearch::Disabled),
+                    "search-native" => Some(ResponsesSearch::Native),
+                    _ => None,
+                },
                 official_fallback_registration_id: None,
                 official_fallback_authorization_revision: None,
                 authorization_scope_fingerprint: None,
                 official_fallback_failure: None,
-                transport_identity: None,
+                transport_identity: binding.map(|value| TransportIdentity::new(
+                    account.to_owned(), Some(TransportIdentity::binding_id(value)),
+                )),
                 account_id: account.into(),
                 owner_id: format!("owner-{account}"),
-                base_url: self.bases[usize::from(account == "b")].clone(),
+                base_url,
                 model: request.model,
                 headers,
-                client: reqwest::Client::builder().no_proxy().build().unwrap(),
-                proxy_url: None,
-                proxy_route: None,
+                client,
+                proxy_url,
+                proxy_route: binding.map(|_| json!({"kind":"proxy","name":"same label"})),
                 chatgpt: self.refreshable.load(Ordering::Acquire),
                 chatgpt_plan: false,
                 wire_api: WireApi::Responses,
@@ -431,7 +489,7 @@ impl Host for RetryHost {
         Box::pin(async { Ok(self.passthrough.load(Ordering::Acquire)) })
     }
     fn execution_policy(&self) -> BoxFuture<'_, Result<ExecutionPolicy, ServiceError>> {
-        Box::pin(async { Ok(self.policy.clone()) })
+        Box::pin(async { Ok(self.policy.lock().unwrap().clone()) })
     }
     fn reasoning_ceiling<'a>(
         &'a self,
@@ -528,7 +586,7 @@ impl Fixture {
             axum::serve(listener, app).await.unwrap();
         });
         let mut raw_task = None;
-        let first_base = if matches!(first.behavior, Behavior::DropHandshakeAfterRequest) {
+        let first_base = if matches!(first.behavior, Behavior::DropHandshakeAfterRequest | Behavior::StallSeparateEndpoint) {
             let raw = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}/a", raw.local_addr().unwrap());
             let source = first.clone();
@@ -539,6 +597,9 @@ impl Fixture {
                     let mut bytes = [0; 4096];
                     assert!(stream.read(&mut bytes).await.unwrap() > 0);
                     source.attempts.fetch_add(1, Ordering::SeqCst);
+                    if matches!(source.behavior, Behavior::StallSeparateEndpoint) {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    }
                     // The request reached upstream; losing its response is
                     // ambiguous and must still consume the send retry budget.
                     drop(stream);
@@ -555,7 +616,8 @@ impl Fixture {
         };
         let host = Arc::new(RetryHost {
             bases: [first_base, format!("http://{address}/b")],
-            policy,
+            proxy_bindings: Mutex::new(None),
+            policy: Mutex::new(policy),
             selections: Mutex::new(Vec::new()),
             failures: Mutex::new(Vec::new()),
             failure_scopes: Mutex::new(Vec::new()),
@@ -637,6 +699,44 @@ fn policy() -> ExecutionPolicy {
 }
 fn request() -> Value {
     json!({"type":"response.create","model":"model","input":[],"client_metadata":{"session_id":"root","thread_id":"root"}})
+}
+
+#[tokio::test]
+async fn native_websocket_search_converts_on_wire_and_restores_stream_and_terminal() {
+    let fixture = Fixture::start(Behavior::FunctionSearch, policy(), false).await;
+    fixture.host.refreshable.store(false, Ordering::Release);
+    let mut input = request();
+    input["model"] = json!("k3.2-flash");
+    input["tools"] = json!([{"type":"tool_search","execution":"client"}]);
+    let events = fixture.request(input, 2).await;
+    let wire = fixture.first.requests.lock().unwrap()[0].1.clone();
+    fixture.finish().await;
+    assert_eq!(wire["tools"][0]["type"], "function");
+    for item in [&events[0]["item"], &events[1]["response"]["output"][0]] {
+        assert_eq!(item["type"], "tool_search_call");
+        assert_eq!(item["execution"], "client");
+        assert_eq!(item["arguments"]["query"], "fruit");
+        assert_eq!(item["call_id"], "call_test");
+    }
+}
+
+#[tokio::test]
+async fn native_websocket_search_preserves_native_and_respects_explicit_opt_out() {
+    for model in ["search-native", "search-disabled", "model"] {
+        let fixture = Fixture::start(Behavior::Success, policy(), false).await;
+        fixture.host.refreshable.store(false, Ordering::Release);
+        let mut input = request();
+        input["model"] = json!(model);
+        input["tools"] = json!([{"type":"tool_search","execution":"client"}]);
+        fixture.request(input, 1).await;
+        let wire = fixture.first.requests.lock().unwrap()[0].1.clone();
+        fixture.finish().await;
+        if model == "search-disabled" {
+            assert_eq!(wire["tools"], json!([]));
+        } else {
+            assert_eq!(wire["tools"][0]["type"], "tool_search");
+        }
+    }
 }
 
 #[tokio::test]
@@ -1125,6 +1225,129 @@ async fn websocket_new_capacity_code_keeps_failover_and_stops_after_backup_tool_
     assert_eq!(fixture.second.attempts.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.host.selections.lock().unwrap().len(), 2);
     fixture.finish().await;
+}
+
+#[tokio::test]
+async fn websocket_shared_proxy_dial_timeout_compares_bindings_across_loopback_ports() {
+    let shared = "http://User:Pass@proxy.invalid";
+    for (second, switches) in [
+        ("http://User:Pass@PROXY.invalid:80/#renamed", false),
+        ("http://User:Pass@other.invalid:80", true),
+        ("http://Other:Pass@proxy.invalid", true),
+    ] {
+        let fixture = Fixture::start(Behavior::StallSeparateEndpoint, ExecutionPolicy {
+            send_retries: 0,
+            websocket_connect_timeout: Duration::from_millis(250),
+            ..policy()
+        }, false).await;
+        *fixture.host.proxy_bindings.lock().unwrap() = Some([shared, second]);
+        let events = fixture.request(request(), 1).await;
+        if switches {
+            assert_eq!(events[0]["type"], "response.completed", "{events:?}");
+        } else {
+            assert_eq!(events[0]["error"]["code"], "websocket_connect_timeout", "{events:?}");
+        }
+        assert_eq!(fixture.first.attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.second.attempts.load(Ordering::SeqCst), usize::from(switches));
+        assert!(fixture.host.failures.lock().unwrap().is_empty());
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn websocket_shared_proxy_429_still_switches_accounts() {
+    let fixture = Fixture::start(Behavior::Handshake(429), policy(), false).await;
+    *fixture.host.proxy_bindings.lock().unwrap() = Some(["http://proxy.invalid:7890"; 2]);
+    let events = fixture.request(request(), 1).await;
+    assert_eq!(events[0]["type"], "response.completed", "{events:?}");
+    assert_eq!(fixture.first.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.second.attempts.load(Ordering::SeqCst), 1);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn websocket_shared_proxy_connect_failed_does_not_rotate_accounts() {
+    let fixture = Fixture::start(Behavior::Success, ExecutionPolicy {
+        send_retries: 0,
+        ..policy()
+    }, true).await;
+    *fixture.host.proxy_bindings.lock().unwrap() = Some(["http://proxy.invalid:7890"; 2]);
+    let events = fixture.request(request(), 1).await;
+    assert_eq!(events[0]["error"]["code"], "websocket_connect_failed", "{events:?}");
+    assert_eq!(fixture.second.attempts.load(Ordering::SeqCst), 0);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn websocket_dial_budget_includes_backoff_and_ignores_same_exit_accounts() {
+    let fixture = Fixture::start(Behavior::StallUpgrade, ExecutionPolicy {
+        send_retries: 4,
+        retry_base_delay: Duration::from_millis(30),
+        websocket_connect_timeout: Duration::from_millis(130),
+        websocket_connect_budget: Duration::from_millis(245),
+        ..policy()
+    }, false).await;
+    let started = tokio::time::Instant::now();
+    let reply = fixture.request(request(), 1).await;
+    assert_eq!(reply[0]["error"]["code"], "websocket_connect_timeout", "{reply:?}");
+    assert!(reply[0]["error"]["message"].as_str().unwrap().contains("2 attempts"));
+    assert!(started.elapsed() < Duration::from_millis(800));
+    assert_eq!(fixture.first.attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.second.attempts.load(Ordering::SeqCst), 0);
+    assert!(fixture.host.failures.lock().unwrap().is_empty());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn websocket_dial_single_account_wait_is_limited_during_backoff() {
+    let fixture = Fixture::start(Behavior::StallUpgrade, ExecutionPolicy {
+        credential_retries: 1,
+        send_retries: 4,
+        retry_base_delay: Duration::from_millis(900),
+        websocket_connect_timeout: Duration::from_millis(100),
+        websocket_connect_budget: Duration::from_millis(200),
+        ..policy()
+    }, false).await;
+    let started = tokio::time::Instant::now();
+    let reply = fixture.request(request(), 1).await;
+    assert_eq!(reply[0]["error"]["code"], "websocket_connect_timeout", "{reply:?}");
+    assert!(started.elapsed() < Duration::from_millis(700));
+    assert_eq!(fixture.first.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.second.attempts.load(Ordering::SeqCst), 0);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn websocket_dial_never_dispatches_same_exit_after_send_retries() {
+    let fixture = Fixture::start(Behavior::StallUpgrade, ExecutionPolicy {
+        send_retries: 0,
+        websocket_connect_timeout: Duration::from_millis(100),
+        ..policy()
+    }, false).await;
+    let reply = fixture.request(request(), 1).await;
+    assert_eq!(reply[0]["error"]["code"], "websocket_connect_timeout", "{reply:?}");
+    assert_eq!(fixture.first.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.second.attempts.load(Ordering::SeqCst), 0);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn websocket_dial_prefers_fresh_path_and_releases_deadline_after_upgrade() {
+    let fixture = Fixture::start_with_second(
+        Behavior::StallSeparateEndpoint, Behavior::DelayedResult,
+        ExecutionPolicy {
+            websocket_connect_timeout: Duration::from_millis(150),
+            websocket_connect_budget: Duration::from_millis(300),
+            ..policy()
+        }, false,
+    ).await;
+    let events = fixture.request(request(), 1).await;
+    assert_eq!(events[0]["type"], "response.completed", "{events:?}");
+    assert_eq!(fixture.first.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.second.attempts.load(Ordering::SeqCst), 1);
+    let host = fixture.host.clone();
+    fixture.finish().await;
+    assert_eq!(host.reports.lock().unwrap()[0].diagnostics.as_ref().unwrap().attempts.len(), 2);
 }
 
 #[tokio::test]

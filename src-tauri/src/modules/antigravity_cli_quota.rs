@@ -156,6 +156,12 @@ pub(crate) fn parse_cli_version(bytes: &[u8]) -> Option<(String, (u32, u32, u32)
     Some((format!("{major}.{minor}.{patch}"), (major, minor, patch)))
 }
 
+// agy 1.6 also emits a plain-text login prompt even with usage --json.
+pub(super) fn is_usage_sign_in_prompt(lowercase: &str) -> bool {
+    lowercase.contains("please sign in to view account usage")
+        || lowercase.contains("launch the cli without arguments to sign in")
+}
+
 fn command_data<T: DeserializeOwned>(
     bytes: &[u8],
     stderr: &[u8],
@@ -166,6 +172,8 @@ fn command_data<T: DeserializeOwned>(
     let payload = match payload {
         Ok(payload) if success && payload.status == "SUCCESS" => payload,
         other => {
+            let plain_login_prompt = !success && other.is_err()
+                && is_usage_sign_in_prompt(&String::from_utf8_lossy(bytes).to_ascii_lowercase());
             let error = other
                 .ok()
                 .and_then(|payload| payload.error)
@@ -197,6 +205,8 @@ fn command_data<T: DeserializeOwned>(
                 } else if message.contains("authentication required")
                     || message.contains("not authenticated")
                     || message.contains("you are not logged into antigravity")
+                    || is_usage_sign_in_prompt(&message)
+                    || plain_login_prompt
                 {
                     QuotaError::AuthRequired
                 } else if !success
@@ -415,11 +425,37 @@ fn write_account_profile(
         .map_err(|_| QuotaError::Io)
 }
 
-fn verify_profile(path: &Path, email: &str) -> Result<(), QuotaError> {
+fn read_profile_log(path: &Path) -> io::Result<Vec<u8>> {
     let mut log = Vec::new();
-    File::open(path.join("cli.log"))
-        .and_then(|file| file.take(OUTPUT_LIMIT).read_to_end(&mut log))
-        .map_err(|_| QuotaError::IdentityMismatch)?;
+    match File::open(path.join("cli.log")) {
+        Ok(file) => {
+            file.take(OUTPUT_LIMIT).read_to_end(&mut log)?;
+            if !log.trim_ascii().is_empty() {
+                return Ok(log);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    // agy 1.6.4 leaves cli.log empty in the temporary profile. Only the
+    // newest timestamped log can attest to the current account.
+    let mut newest = None;
+    for entry in fs::read_dir(path.join("log"))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|s| s.starts_with("cli-") && s.ends_with(".log")) {
+            newest = newest.max(Some(entry.path()));
+        }
+    }
+    log.clear();
+    File::open(newest.ok_or(io::ErrorKind::NotFound)?)?
+        .take(OUTPUT_LIMIT)
+        .read_to_end(&mut log)?;
+    Ok(log)
+}
+
+fn verify_profile(path: &Path, email: &str) -> Result<(), QuotaError> {
+    let log = read_profile_log(path).map_err(|_| QuotaError::IdentityMismatch)?;
     let identity =
         parse_identity(&String::from_utf8_lossy(&log)).ok_or(QuotaError::IdentityMismatch)?;
     if identity.uses_file_storage && identity.email.eq_ignore_ascii_case(email.trim()) {
@@ -526,6 +562,7 @@ pub(super) async fn profile_command(
 ) -> Result<(tempfile::TempDir, Command), String> {
     let binary = super::antigravity_unified_oauth::resolve_unified_cli().await?;
     let proxy = super::antigravity_proxy::launch_proxy(&account.id).await?;
+    let mode = super::antigravity_unified_oauth::LoginMode::for_token(&account.token);
     let home = tokio::task::spawn_blocking(move || {
         let home = create_profile_home().map_err(|_| QuotaError::Io.code())?;
         let data = super::account::get_data_dir()?;
@@ -535,6 +572,7 @@ pub(super) async fn profile_command(
     .await
     .map_err(|e| e.to_string())??;
     let mut cmd = command(&binary, home.path()).map_err(|e| e.code())?;
+    mode.configure(&mut cmd);
     cmd.envs(antigravity_cli_proxy_pairs(&proxy).into_iter().flatten());
     Ok((home, cmd))
 }
@@ -710,7 +748,9 @@ async fn fetch_with_cli(
         .iter()
         .flatten()
         .find_map(|(name, value)| (name == "https_proxy").then_some(value.as_str()));
+    let mode = super::antigravity_unified_oauth::LoginMode::for_token(&account.token);
     let mut usage = command(binary, home.path())?;
+    mode.configure(&mut usage);
     usage
         .args(["usage", "--json"])
         .envs(proxy.iter().flatten().cloned());
@@ -738,6 +778,7 @@ async fn fetch_with_cli(
 
     let balance = async {
         let mut credits = command(binary, home.path())?;
+        mode.configure(&mut credits);
         credits.args(CREDITS_ARGS).envs(proxy.into_iter().flatten());
         let (status, stdout, stderr) = run(credits, Duration::from_secs(12)).await?;
         let balance = command_data::<CreditsData>(&stdout, &stderr, status.success(), "credits")?;
@@ -1009,6 +1050,23 @@ echo 1.5.29
     }
 
     #[test]
+    fn usage_login_prompt_requires_reauthorization_on_either_cli_stream() {
+        const SIGN_IN: &[u8] = b"Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n";
+        for (stdout, stderr) in [
+            (SIGN_IN, &b""[..]),
+            (&b""[..], SIGN_IN),
+            (&b""[..], &b"Launch the CLI without arguments to sign in."[..]),
+            (&br#"{"status":"ERROR","error":"Please sign in to view account usage."}"#[..], &b""[..]),
+        ] {
+            assert_eq!(normalize_usage(stdout, stderr, false).unwrap_err(), QuotaError::AuthRequired);
+        }
+        assert_ne!(
+            normalize_usage(b"", b"Error: connection timed out", false).unwrap_err(),
+            QuotaError::AuthRequired
+        );
+    }
+
+    #[test]
     fn verification_link_is_separate_from_the_quota_diagnostic() {
         let stderr = b"Error: Verification required.\nVerify account: https://accounts.google.com/check?id=5";
         let kind = normalize_usage(b"", stderr, false).unwrap_err();
@@ -1111,6 +1169,52 @@ echo 1.5.29
         assert!(verify_profile(profile.path(), "QUOTA@example.invalid").is_ok());
         assert_eq!(
             verify_profile(profile.path(), "other@example.invalid"),
+            Err(QuotaError::IdentityMismatch)
+        );
+    }
+
+    #[test]
+    fn falls_back_to_newest_rotated_cli_log_when_cli_log_is_empty_or_missing() {
+        let profile = tempfile::tempdir().unwrap();
+        let log_dir = profile.path().join("log");
+        fs::create_dir_all(&log_dir).unwrap();
+        // Empty cli.log matches agy 1.6.4 behavior.
+        fs::write(profile.path().join("cli.log"), "").unwrap();
+
+        let old_log = "composite_token_storage.go:267] Using file-based token storage\nserver_oauth.go:390] applyAuthResult: email=other@example.invalid, authMethod=consumer\n";
+        let new_log = "composite_token_storage.go:267] Using file-based token storage\nserver_oauth.go:390] applyAuthResult: email=quota@example.invalid, authMethod=consumer\n";
+        fs::write(log_dir.join("cli-20261225_190000.log"), old_log).unwrap();
+        fs::write(log_dir.join("cli-20261225_195050.log"), new_log).unwrap();
+        assert!(verify_profile(profile.path(), "QUOTA@example.invalid").is_ok());
+        assert_eq!(
+            verify_profile(profile.path(), "other@example.invalid"),
+            Err(QuotaError::IdentityMismatch)
+        );
+
+        // Missing cli.log also reads the newest rotated log.
+        fs::remove_file(profile.path().join("cli.log")).unwrap();
+        assert!(verify_profile(profile.path(), "quota@example.invalid").is_ok());
+
+        // Non-empty cli.log must not fall back to rotated logs.
+        fs::write(
+            profile.path().join("cli.log"),
+            "server_oauth.go:390] applyAuthResult: email=other@example.invalid\n",
+        )
+        .unwrap();
+        assert_eq!(
+            verify_profile(profile.path(), "quota@example.invalid"),
+            Err(QuotaError::IdentityMismatch)
+        );
+
+        // Rotated log missing file-storage marker fails closed.
+        fs::remove_file(profile.path().join("cli.log")).unwrap();
+        fs::write(
+            log_dir.join("cli-20261225_195959.log"),
+            "server_oauth.go:390] applyAuthResult: email=quota@example.invalid\n",
+        )
+        .unwrap();
+        assert_eq!(
+            verify_profile(profile.path(), "quota@example.invalid"),
             Err(QuotaError::IdentityMismatch)
         );
     }

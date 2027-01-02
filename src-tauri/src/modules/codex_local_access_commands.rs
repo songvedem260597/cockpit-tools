@@ -6,7 +6,6 @@ fn new_local_access_collection() -> Result<CodexLocalAccessCollection, String> {
         antigravity_account_models: HashMap::new(),
         workbuddy_account_models: HashMap::new(),
 
-
         enabled: false,
         port: allocate_initial_local_port(CODEX_LOCAL_ACCESS_LOCALHOST_BIND_HOST)?,
         api_key: generate_local_api_key(),
@@ -35,6 +34,7 @@ fn new_local_access_collection() -> Result<CodexLocalAccessCollection, String> {
         gateway_mode: CodexLocalAccessGatewayMode::default(),
         capability_fallback: Default::default(),
         multi_agent: Default::default(),
+        acp_limits: Default::default(),
         native_gateway_default_migrated: true,
         upstream_proxy_url: None,
         routing_strategy: CodexLocalAccessRoutingStrategy::default(),
@@ -44,6 +44,7 @@ fn new_local_access_collection() -> Result<CodexLocalAccessCollection, String> {
         account_speeds: HashMap::new(),
         account_concurrency_limits: HashMap::new(),
         model_aliases: Vec::new(),
+        compaction_model: None,
         suppress_oauth_model_alias: false,
         model_pricing_version: DEFAULT_MODEL_PRICING_VERSION,
         model_pricings: Vec::new(),
@@ -54,6 +55,7 @@ fn new_local_access_collection() -> Result<CodexLocalAccessCollection, String> {
         session_affinity_default_enabled_migrated: true,
         responses_websockets_enabled: false,
         chat_client_tool_search: false,
+        chat_skip_old_reasoning: false,
         switch_notice_mode: Default::default(),
         max_retry_credentials: 0,
         max_retry_interval_ms: DEFAULT_MAX_RETRY_INTERVAL_MS,
@@ -445,6 +447,9 @@ pub async fn update_local_access_account_quota_floor(
         if let Some(collection) = &mut runtime.collection {
             collection.account_quota_floors = published.account_quota_floors;
             prune_account_quota_floors(collection);
+            if let Ok(mut coordinator) = quota_reserve_coordinator().lock() {
+                coordinator.sync_pool_floors(collection);
+            }
             collection.updated_at = collection.updated_at.max(published.updated_at);
         }
         if let Some(account) = account {
@@ -468,7 +473,6 @@ pub async fn update_local_access_account_speed(
         let mut runtime = gateway_runtime().lock().await;
         if let Some(collection) = &mut runtime.collection {
             collection.account_speeds = published.account_speeds;
-            prune_account_speeds(collection);
             collection.updated_at = collection.updated_at.max(published.updated_at);
         }
     }
@@ -486,53 +490,106 @@ pub async fn update_local_access_account_concurrency_limit(
     ensure_runtime_loaded_without_start().await?;
     let _update = image_configuration_update_lock().lock().await;
     {
-        let mut runtime = gateway_runtime().lock().await;
+        let runtime = gateway_runtime().lock().await;
         let collection = runtime.collection.as_ref().ok_or("本地接入集合尚未创建")?;
         if !collection.account_ids.contains(&account_id) {
             return Err("CODEX_LOCAL_ACCESS_CONCURRENCY_LIMIT_ACCOUNT_UNAVAILABLE".into());
         }
-        let published = persist_account_concurrency_limit(
-            &local_access_file_path()?,
-            &account_id,
-            max_concurrency,
-        )?;
+    }
+    let published = tokio::task::spawn_blocking(move || {
+        persist_account_concurrency_limit(&local_access_file_path()?, &account_id, max_concurrency)
+    }).await.map_err(|error| error.to_string())??;
+    {
+        let mut runtime = gateway_runtime().lock().await;
         if let Some(collection) = &mut runtime.collection {
             collection.account_concurrency_limits = published.account_concurrency_limits;
-            prune_account_concurrency_limits(collection);
+            normalize_account_concurrency_limits(collection);
             collection.updated_at = collection.updated_at.max(published.updated_at);
+        }
+        if let (Some(handle), Some(current)) = (&runtime.native_handle, &runtime.collection) {
+            handle.set_acp_limits(current);
         }
     }
     emit_local_access_state_updated();
     snapshot_state_without_gateway_reload().await
 }
 
+// The launch preview and model rules editor can be open at the same time.
+// Only patch submitted fields, under the same path lock as other collection writers.
+fn persist_model_rules_at_path(
+    path: &Path,
+    model_aliases: Option<Vec<CodexLocalAccessModelAlias>>,
+    excluded_models: Option<Vec<String>>,
+    compaction_model: Option<String>,
+) -> Result<CodexLocalAccessCollection, String> {
+    let mut published = None;
+    update_string_atomic(path, |current| {
+        let mut fields: serde_json::Map<String, Value> =
+            serde_json::from_str(current.ok_or("本地接入集合尚未创建")?)
+                .map_err(|error| error.to_string())?;
+        if let Some(aliases) = model_aliases {
+            fields.insert("modelAliases".into(), json!(normalize_model_aliases(aliases)));
+        }
+        if let Some(excluded) = excluded_models {
+            fields.insert("excludedModels".into(), json!(normalize_model_rule_list(excluded)));
+        }
+        // Missing keeps the current choice. An explicit empty ID restores inheritance.
+        if let Some(model) = compaction_model {
+            let model = model.trim();
+            if model.is_empty() {
+                fields.remove("compactionModel");
+            } else {
+                fields.insert("compactionModel".into(), json!(model));
+            }
+        }
+        let updated = fields.get("updatedAt").and_then(Value::as_i64).unwrap_or_default();
+        fields.insert("updatedAt".into(), json!(updated.max(now_ms())));
+        let content = serde_json::to_string_pretty(&fields).map_err(|error| error.to_string())?;
+        published = Some(serde_json::from_value(Value::Object(fields))
+            .map_err(|error| error.to_string())?);
+        Ok(content)
+    })?;
+    published.ok_or_else(|| "本地接入集合尚未创建".to_string())
+}
+
 pub async fn update_local_access_model_rules(
-    model_aliases: Vec<CodexLocalAccessModelAlias>,
-    excluded_models: Vec<String>,
+    model_aliases: Option<Vec<CodexLocalAccessModelAlias>>,
+    excluded_models: Option<Vec<String>>,
+    compaction_model: Option<String>,
 ) -> Result<CodexLocalAccessState, String> {
     ensure_runtime_loaded_without_start().await?;
-
-    let maybe_collection = {
-        let runtime = gateway_runtime().lock().await;
-        runtime.collection.clone()
-    };
-
-    let Some(mut collection) = maybe_collection else {
-        return Err("本地接入集合尚未创建".to_string());
-    };
-
-    collection.model_aliases = normalize_model_aliases(model_aliases);
-    collection.excluded_models = normalize_model_rule_list(excluded_models);
-    collection.updated_at = now_ms();
-    save_collection_to_disk(&collection)?;
-
+    let aliases_changed = model_aliases.is_some();
+    let exclusions_changed = excluded_models.is_some();
+    let compaction_changed = compaction_model.is_some();
     {
+        // Serialize disk publication and in-memory publication, never hold the
+        // gateway runtime lock across file I/O.
+        let _update = image_configuration_update_lock().lock().await;
+        let published = tokio::task::spawn_blocking(move || {
+            persist_model_rules_at_path(
+                &local_access_file_path()?, model_aliases, excluded_models, compaction_model,
+            )
+        }).await.map_err(|error| error.to_string())??;
         let mut runtime = gateway_runtime().lock().await;
-        sync_runtime_collection(&mut runtime, collection);
+        let current = runtime.collection.as_mut().ok_or("本地接入集合尚未创建")?;
+        if aliases_changed {
+            current.model_aliases = published.model_aliases;
+        }
+        if exclusions_changed {
+            current.excluded_models = published.excluded_models;
+        }
+        if compaction_changed {
+            current.compaction_model = published.compaction_model;
+        }
+        current.updated_at = current.updated_at.max(published.updated_at);
     }
-
-    ensure_gateway_matches_runtime().await?;
-    snapshot_state().await
+    emit_local_access_state_updated();
+    // Native requests take a fresh execution policy. Changing only the
+    // compaction model does not require restarting or starting the gateway.
+    if aliases_changed || exclusions_changed {
+        ensure_gateway_matches_runtime().await?;
+    }
+    snapshot_state_without_gateway_reload().await
 }
 
 pub async fn update_local_access_model_pricings(
@@ -631,6 +688,7 @@ pub async fn update_local_access_routing_options(
     max_account_concurrency: u16,
     account_concurrency_wait_ms: u64,
     chat_client_tool_search: Option<bool>,
+    chat_skip_old_reasoning: Option<bool>,
     session_identity_mapping_enabled: Option<bool>,
     switch_notice_mode: Option<crate::models::codex_local_access::SwitchNoticeMode>,
 ) -> Result<CodexLocalAccessState, String> {
@@ -646,6 +704,7 @@ pub async fn update_local_access_routing_options(
     };
 
     let search_changed = chat_client_tool_search.is_some_and(|enabled| enabled != collection.chat_client_tool_search);
+    if let Some(enabled) = chat_skip_old_reasoning { collection.chat_skip_old_reasoning = enabled; }
     if let Some(enabled) = chat_client_tool_search {
         collection.chat_client_tool_search = enabled;
     }
@@ -807,8 +866,6 @@ pub async fn update_local_access_upstream_proxy_config(
     ensure_gateway_matches_runtime().await?;
     snapshot_state().await
 }
-
-
 
 pub async fn update_local_access_debug_logs(
     debug_logs: bool,
@@ -2063,6 +2120,7 @@ pub async fn restore_local_access_gateway() {
         runtime.last_error = Some(err.clone());
         logger::log_codex_api_warn(&format!("[CodexLocalAccess] 初始化失败: {}", err));
     } else {
+        wsl::resume_pending();
         schedule_monthly_token_alert_check();
         crate::modules::t3code_provider_bindings::schedule_codex_proxy_sync();
     }

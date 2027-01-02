@@ -5,6 +5,29 @@
 // `commands::codex::<command>`，确保 Tauri command 和内部 Rust 调用路径保持兼容。
 
 #[tauri::command]
+pub async fn codex_local_access_get_overview() -> Result<codex_local_access::CodexServiceOverview, String> {
+    codex_local_access::get_service_overview().await
+}
+
+#[tauri::command]
+pub async fn codex_local_access_is_current() -> Result<bool, String> {
+    // A slow registry read can outlive the UI deadline. Do not stack more
+    // blocking workers behind it when another service notification arrives.
+    static READER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let permit = READER.lock().await;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            crate::modules::codex_instance::default_uses_api_service()
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    })
+    .await
+    .map_err(|_| "CODEX_SERVICE_BINDING_TIMEOUT".to_owned())?
+}
+
+#[tauri::command]
 pub async fn codex_local_access_get_state() -> Result<CodexLocalAccessState, String> {
     codex_local_access::get_local_access_state().await
 }
@@ -131,6 +154,7 @@ pub async fn codex_local_access_save_accounts(
         HashMap<String, CodexLocalAccessImageGenerationPolicy>,
     >,
     chat_client_tool_search: Option<bool>,
+    chat_skip_old_reasoning: Option<bool>,
     session_identity_mapping_enabled: Option<bool>,
     switch_notice_mode: Option<crate::models::codex_local_access::SwitchNoticeMode>,
 ) -> Result<codex_local_access::MemberSaveResult, String> {
@@ -143,6 +167,7 @@ pub async fn codex_local_access_save_accounts(
         image_generation_account_policies,
         Some(HashMap::new()),
         chat_client_tool_search,
+        chat_skip_old_reasoning,
         session_identity_mapping_enabled,
         switch_notice_mode,
     )
@@ -340,6 +365,21 @@ pub async fn codex_local_access_update_account_quota_floor(
 }
 
 #[tauri::command]
+pub(crate) async fn get_codex_prediction_settings() -> Result<config::prediction::Settings, String> {
+    tokio::task::spawn_blocking(config::prediction::current).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn set_codex_prediction_policy(
+    target: config::prediction::Target, choice: config::prediction::Choice,
+) -> Result<config::prediction::Settings, String> {
+    tokio::task::spawn_blocking(move || {
+        let config = config::patch_user_config(|config| config.codex_pool_predictions.set(target, choice))?;
+        Ok(config::prediction::Settings::from(&config))
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 pub async fn codex_local_access_update_account_speed(
     account_id: String,
     speed: Option<CodexAppSpeed>,
@@ -355,12 +395,34 @@ pub async fn codex_local_access_update_account_concurrency_limit(
     codex_local_access::update_local_access_account_concurrency_limit(account_id, max_concurrency).await
 }
 
+use crate::models::codex_local_access::{CodexAcpLimits, CodexAcpStatus};
+
+#[tauri::command]
+pub async fn get_codex_local_access_acp_status() -> Result<CodexAcpStatus, String> {
+    codex_local_access::local_access_acp_status(false).await
+}
+
+#[tauri::command]
+pub async fn update_codex_local_access_acp_limits(
+    limits: CodexAcpLimits,
+) -> Result<CodexAcpStatus, String> {
+    codex_local_access::update_local_access_acp_limits(limits).await
+}
+
+#[tauri::command]
+pub async fn release_codex_local_access_acp_idle() -> Result<CodexAcpStatus, String> {
+    codex_local_access::local_access_acp_status(true).await
+}
+
 #[tauri::command]
 pub async fn codex_local_access_update_model_rules(
-    model_aliases: Vec<CodexLocalAccessModelAlias>,
-    excluded_models: Vec<String>,
+    model_aliases: Option<Vec<CodexLocalAccessModelAlias>>,
+    excluded_models: Option<Vec<String>>,
+    compaction_model: Option<String>,
 ) -> Result<CodexLocalAccessState, String> {
-    codex_local_access::update_local_access_model_rules(model_aliases, excluded_models).await
+    codex_local_access::update_local_access_model_rules(
+        model_aliases, excluded_models, compaction_model,
+    ).await
 }
 
 #[tauri::command]
@@ -389,6 +451,7 @@ pub async fn codex_local_access_update_routing_options(
     max_account_concurrency: u16,
     account_concurrency_wait_ms: u64,
     chat_client_tool_search: Option<bool>,
+    chat_skip_old_reasoning: Option<bool>,
     session_identity_mapping_enabled: Option<bool>,
     switch_notice_mode: Option<crate::models::codex_local_access::SwitchNoticeMode>,
 ) -> Result<CodexLocalAccessState, String> {
@@ -404,6 +467,7 @@ pub async fn codex_local_access_update_routing_options(
         max_account_concurrency,
         account_concurrency_wait_ms,
         chat_client_tool_search,
+        chat_skip_old_reasoning,
         session_identity_mapping_enabled,
         switch_notice_mode,
     )
@@ -499,6 +563,13 @@ pub async fn codex_local_access_update_client_base_url_host(
     client_base_url_host: CodexLocalAccessClientBaseUrlHost,
 ) -> Result<CodexLocalAccessState, String> {
     codex_local_access::update_local_access_client_base_url_host(client_base_url_host).await
+}
+
+#[tauri::command]
+pub(crate) async fn antigravity_api_service(
+    action: codex_local_access::AntigravityApiKeyAction,
+) -> Result<codex_local_access::AntigravityApiServiceState, String> {
+    codex_local_access::antigravity_api_service(action).await
 }
 
 #[tauri::command]
@@ -715,7 +786,7 @@ async fn codex_local_access_activate_internal(
         } else {
             None
         };
-        stop_default_codex_runtime_before_auth_commit(selected, desktop).await?;
+        stop_default_codex_runtime_before_auth_commit(selected, desktop, None).await?;
     } else {
         stop_managed_runtime_for_api_switch(
             desktop,
@@ -770,12 +841,11 @@ async fn codex_local_access_activate_internal(
         default_settings_started.elapsed().as_millis(),
         flow_started.elapsed().as_millis()
     ));
-    state.project_state_deferred = !launch_after_switch && desktop
-        && crate::commands::codex_instance::profile_switch::prepare_desktop_state_after_switch(
-            target_instance_id.clone(), codex_home.clone(), previous_provider,
-        ).await;
+    state.project_state_deferred = crate::commands::codex_instance::profile_switch::prepare_project_state_after_switch(
+        target_instance_id.clone(), codex_home.clone(), previous_provider, desktop, launch_after_switch,
+    ).await;
     let speed_started = Instant::now();
-    if !launch_after_switch {
+    if !launch_after_switch && !crate::modules::codex_config_format::client_initializes_config(&codex_home) {
         codex_speed::write_app_speed_for_launch(&codex_home, api_service_speed.clone(), desktop)?;
     }
     logger::log_info(&format!(
@@ -836,7 +906,7 @@ async fn codex_local_access_activate_internal(
         // 默认与非默认目标均继续进入 `codex_start_instance_internal`，使用与账号总览、
         // 多开实例一致的 profile 准备和客户端启动事务。
         let prepared = Some(crate::commands::codex_instance::PreparedDesktopSwitch {
-            country_check, selection: None,
+            country_check, selection: None, project_state_prepared: desktop && !state.project_state_deferred,
         });
         let launch_error = match if launch_target.is_default {
             crate::commands::codex_instance::codex_start_default_with_prepared_profile(

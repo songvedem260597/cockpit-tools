@@ -230,6 +230,7 @@ pub(super) fn dialog(
             "requestedModel":r["model"],"success":r["outcome"]=="success","httpStatus":r["httpStatus"],
             "requestKind":r["kind"],
             "inputTokens":r["inputTokens"],"outputTokens":r["outputTokens"],"cachedTokens":r["cachedTokens"],"totalTokens":r["totalTokens"],
+            "usageStatus":match r["usageStatus"].as_str() { Some(s @ ("turn" | "unknown")) => json!(s), _ => Value::Null },
             "latencyMs":r["latencyMs"],"firstResponseMs":r["firstResponseMs"],"outputGenerationMs":r["outputGenerationMs"],
             "errorCategory":if r["outcome"]=="canceled"{"client_canceled"}else if r["outcome"]=="incomplete"{"stream_incomplete"}else{""}
         })).collect::<Vec<_>>();
@@ -258,6 +259,7 @@ pub(super) fn speed(
     if endpoint.display_only && endpoint.version < 1 {
         return SpeedRead {
             binding: Some(endpoint.binding.clone()),
+            account_choice: None,
             selection,
             result: Ok(None),
             transient_failure: false,
@@ -317,6 +319,7 @@ pub(super) fn speed(
     let transient_failure = result.is_err();
     SpeedRead {
         binding: Some(endpoint.binding.clone()),
+        account_choice: None,
         selection,
         result,
         transient_failure,

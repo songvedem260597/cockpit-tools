@@ -261,7 +261,7 @@ fn refresh_catalog(profile: &Path, collection: &CodexLocalAccessCollection) -> R
     if sizes.is_empty() {
         return Ok(false);
     }
-    let overrides = codex_account::read_enabled_profile_model_definitions(profile);
+    let overrides = codex_account::read_enabled_profile_model_definitions(profile)?;
     let mut changed = false;
     crate::modules::atomic_write::update_existing_string_atomic(
         &path,
@@ -740,13 +740,15 @@ mod tests {
                 .insert(id.clone(), models.clone());
         }
         let mut catalog = json!({"models":[],"data":[]});
-        append_acp_pool_catalog(&mut catalog, &pool, None);
+        use crate::modules::codex_native_api::workbuddy_cli::{Binding, TEST_PROFILES};
+        let profiles = || vec![Binding::fixture(first), Binding::fixture(second)];
+        TEST_PROFILES.sync_scope(profiles(), || append_acp_pool_catalog(&mut catalog, &pool, None));
         assert_eq!(catalog["models"][0]["context_window"], 960000);
         assert_eq!(catalog["data"][0]["context_window"], 960000);
         let mut key = build_local_access_api_key(None);
         key.inherit_account_pool = Some(false);
         key.account_ids = vec![first.into()];
-        append_acp_pool_catalog(&mut catalog, &pool, Some(&key));
+        TEST_PROFILES.sync_scope(profiles(), || append_acp_pool_catalog(&mut catalog, &pool, Some(&key)));
         assert_eq!(catalog["models"][0]["context_window"], 1000000);
         assert_eq!(catalog["models"][0]["auto_compact_token_limit"], 900000);
         apply(first, &mut models);

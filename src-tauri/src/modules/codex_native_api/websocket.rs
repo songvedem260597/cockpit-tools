@@ -10,7 +10,7 @@ use axum::{
     response::Response,
 };
 use futures_util::{FutureExt, SinkExt, StreamExt};
-use super::diagnostics::ReasoningSnapshot;
+use super::diagnostics::{QuotaFailover, ReasoningSnapshot};
 use super::websocket_io::ClientSocket as WebSocket;
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::protocol::Message as UpstreamMessage;
@@ -25,6 +25,11 @@ use super::{
 
 #[path = "websocket_antigravity.rs"]
 mod antigravity;
+#[path = "websocket_dial.rs"]
+mod dial;
+#[path = "websocket_opening.rs"]
+mod opening;
+use opening::{retry_local_quota_opening, retry_opening_failure, OpeningFailure, OpeningRetries};
 #[path = "websocket_history.rs"]
 mod history;
 #[path = "websocket_protocol.rs"]
@@ -257,7 +262,7 @@ async fn run(
     // Publishing an idle handshake makes response.interrupt possible, but does
     // not prove execution. Retain the bounded pre-business fence after both
     // fresh opens and reused response.create sends, even after MAX_HOLD.
-    let mut probe_reused = pre_business_enabled(&prepared, upstream_local);
+    let mut probe_reused = opened.probe_reused && pre_business_enabled(&prepared, upstream_local);
     let mut reused_handshake = Vec::<(Value, String)>::new();
     let mut reused_bytes = 0usize;
     let mut reused_events = 0usize;
@@ -278,12 +283,11 @@ async fn run(
                     // Make the active ID available for response.interrupt without
                     // treating elapsed time as evidence of model/tool execution.
                     let mut events = Vec::new();
-                    for (mut event, _text) in std::mem::take(&mut reused_handshake) {
-                        if !upstream_http { prepared.multi_agent_context.restore(&mut event); }
-                        let text = event.to_string();
-                        if let Some(context) = prepared.grok_context.as_mut().filter(|_| !upstream_http) {
-                            events.extend(super::grok_wire::restore_event(context, event)?.into_iter().map(|event| { let text = event.to_string(); (event, text) }));
-                        } else { events.push((event, text)); }
+                    for (event, _text) in std::mem::take(&mut reused_handshake) {
+                        for restored in restore_ws_events(&mut prepared, upstream_http, event)? {
+                            let text = restored.to_string();
+                            events.push((restored, text));
+                        }
                     }
                     for (mut event, _text) in events {
                         tracker.first_response_event(&event);
@@ -470,19 +474,22 @@ async fn run(
                                     let may_move_idle_turn = steering.waiting().is_none()
                                         && interrupted_owner.is_none()
                                         && preferred.is_none();
-                                    let mut reconnect = upstream_lost || upstream_idle_lost || upstream_http || route_changed || !transport_bridge::passthrough(&state, &caller, &next).await?;
+                                    let passthrough = transport_bridge::passthrough(&state, &caller, &next).await?;
+                                    let mut reconnect = upstream_lost || upstream_idle_lost || upstream_http || route_changed || !passthrough;
                                     let mut reconnect_reason = if upstream_lost { "upstream_lost" } else if upstream_idle_lost { "upstream_idle_lost" } else if upstream_http { "http_bridge" } else if route_changed { "route_or_connection_headers_changed" } else { "transport_policy_changed" };
                                     let previous = std::mem::replace(&mut prepared, next);
                                     tracker.routed(&caller, &prepared.route, &requested_model);
                                     tracker.routing_identity(&prepared.request);
                                     tracker.track_rebuild(prepared.binding.rebuild_abort_handle());
                                     tracker.prepared_metadata(&prepared);
-                                    // A new upstream socket cannot resolve an HTTP response ID.
+                                    // A new upstream socket cannot resolve a prior socket/HTTP response ID.
                                     // Expand only the authenticated completed chain before sending.
-                                    let from_http = upstream_http && !upstream_local
-                                        && prepared.replay_body()["previous_response_id"].as_str().is_some_and(|id| !id.is_empty())
-                                        && transport_bridge::passthrough(&state, &caller, &prepared).await?;
-                                    if (upstream_idle_lost || from_http)
+                                    let has_previous = prepared.replay_body()["previous_response_id"]
+                                        .as_str()
+                                        .is_some_and(|id| !id.is_empty());
+                                    let from_http = upstream_http && !upstream_local && has_previous && passthrough;
+                                    let fresh_route_reconnect = route_changed && !upstream_lost && !upstream_http && has_previous && passthrough;
+                                    if (upstream_idle_lost || from_http || fresh_route_reconnect)
                                         && !prepare_fresh_socket_replay(
                                             &state,
                                             &mut prepared,
@@ -494,11 +501,7 @@ async fn run(
                                         )
                                         .await?
                                     {
-                                        let error = ServiceError::new(
-                                            400,
-                                            "previous_response_not_found",
-                                            "Cannot restore the previous response on a fresh WebSocket; send a complete response.create without previous_response_id",
-                                        );
+                                        let error = fresh_socket_history_required_error();
                                         let request_event_id = prepared.source_body.get("event_id").cloned();
                                         tracker.fail(&error).await;
                                         prepared = previous;
@@ -518,7 +521,7 @@ async fn run(
                                     if !reconnect {
                                         let mut wire_headers = prepared.headers.clone();
                                         let opening = prepared.execution.clone();
-                                        let mut wire_body = opening.run(prepare_ws_body(&state, &mut prepared, &mut wire_headers)).await?;
+                                        let mut wire_body = opening.run(prepare_ws_body(&state, &mut prepared, &mut wire_headers, &mut tracker.field_compat)).await?;
                                         tracker.field_compat.apply(&prepared.route, &mut wire_body);
                                         if super::multi_agent_compat::is_codex_client(
                                             client_headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("")
@@ -556,12 +559,6 @@ async fn run(
                                                 continue;
                                             }
                                         };
-                                        if !super::multi_agent_compat::has_namespace_conflict(&prepared.body) {
-                                            prepared.multi_agent_context.optimized_namespace |= previous_multi_agent_context.optimized_namespace;
-                                        }
-                                        if wire_body.get("previous_response_id").and_then(Value::as_str).is_some_and(|id| !id.trim().is_empty()) {
-                                            prepared.multi_agent_context.inherit_plaintext(&previous_multi_agent_context);
-                                        }
                                         apply_websocket_endpoint_headers(&mut wire_headers, &prepared.route);
                                         let routing_hint_changed = connection_identity.as_ref().is_some_and(|identity| {
                                             identity.codex_routing_hint.as_ref() != codex_routing_hint(&wire_headers, &prepared.route)
@@ -581,9 +578,39 @@ async fn run(
                                             reconnect = true;
                                             reconnect_reason = "local_quota_reselect";
                                         } else if routing_hint_changed {
-                                            reconnect = true;
-                                            reconnect_reason = "codex_routing_hint_changed";
+                                            if prepare_fresh_socket_replay(
+                                                &state,
+                                                &mut prepared,
+                                                &history,
+                                                &mut tracker,
+                                                &caller,
+                                                &requested_model,
+                                                turn_deadline,
+                                            )
+                                            .await?
+                                            {
+                                                reconnect = true;
+                                                reconnect_reason = "codex_routing_hint_changed";
+                                            } else {
+                                                tracing::info!(target: "codex_api", "[NativeAPI][websocket] request_id={} reconnect=aborted reason=codex_routing_hint_changed code=previous_response_not_found", tracker.diagnostic_request_id());
+                                                let error = fresh_socket_history_required_error();
+                                                let request_event_id = prepared.source_body.get("event_id").cloned();
+                                                tracker.fail(&error).await;
+                                                prepared = previous;
+                                                let mut event = error_event(&error);
+                                                if let Some(id) = request_event_id {
+                                                    event["event_id"] = id;
+                                                }
+                                                timed_client_until(&state, None, client_sink.send(Message::Text(event.to_string().into()))).await?;
+                                                continue;
+                                            }
                                         } else {
+                                            if !super::multi_agent_compat::has_namespace_conflict(&prepared.body) {
+                                                prepared.multi_agent_context.optimized_namespace |= previous_multi_agent_context.optimized_namespace;
+                                            }
+                                            if wire_body.get("previous_response_id").and_then(Value::as_str).is_some_and(|id| !id.trim().is_empty()) {
+                                                prepared.multi_agent_context.inherit_plaintext(&previous_multi_agent_context);
+                                            }
                                             let reasoning = ReasoningSnapshot::capture(&wire_body);
                                             let wire_text = wire_body.to_string();
                                             if wire_text.len() > context_seed::MESSAGE_BYTES
@@ -669,7 +696,7 @@ async fn run(
                                         upstream_local = opened.local;
                                         connection_identity = opened.identity;
                                         opening_retries = opened.opening_retries;
-                                        probe_reused = pre_business_enabled(&prepared, upstream_local);
+                                        probe_reused = opened.probe_reused && pre_business_enabled(&prepared, upstream_local);
                                         reused_hold_deadline = tokio::time::Instant::now();
                                     } else {
                                         reused_turn = true;
@@ -717,7 +744,7 @@ async fn run(
                                                     upstream_local = opened.local;
                                                     connection_identity = opened.identity;
                                                     opening_retries = opened.opening_retries;
-                                                    probe_reused = pre_business_enabled(&prepared, upstream_local);
+                                                    probe_reused = opened.probe_reused && pre_business_enabled(&prepared, upstream_local);
                                                     reused_hold_deadline = tokio::time::Instant::now();
                                                     upstream_deadline = tokio::time::Instant::now() + policy.websocket_initial_timeout;
                                                     continue;
@@ -741,7 +768,7 @@ async fn run(
                                                     upstream_sink = opened.sink; upstream_events.clear(); upstream_stream = opened.stream;
                                                     upstream_http = opened.http; upstream_local = opened.local;
                                                     connection_identity = opened.identity; opening_retries = opened.opening_retries;
-                                                    probe_reused = pre_business_enabled(&prepared, upstream_local);
+                                                    probe_reused = opened.probe_reused && pre_business_enabled(&prepared, upstream_local);
                                                     reused_hold_deadline = tokio::time::Instant::now();
                                                     upstream_deadline = tokio::time::Instant::now() + policy.websocket_initial_timeout;
                                                     continue;
@@ -785,7 +812,7 @@ async fn run(
                                                         upstream_local = opened.local;
                                                         connection_identity = opened.identity;
                                                         opening_retries = opened.opening_retries;
-                                                        probe_reused = pre_business_enabled(&prepared, upstream_local);
+                                                        probe_reused = opened.probe_reused && pre_business_enabled(&prepared, upstream_local);
                                                         reused_hold_deadline = tokio::time::Instant::now();
                                                         upstream_deadline = tokio::time::Instant::now() + policy.websocket_initial_timeout;
                                                         continue;
@@ -831,7 +858,7 @@ async fn run(
                                         if super::grok_errors::applies(&control.route) {
                                             return Err(ServiceError::new(400, "steering_not_supported", "The selected xAI upstream does not support response.steer"));
                                         }
-                                        state.host.check_quota_before_send(&control.route.account_id)?;
+                                        state.host.check_quota_before_send(&control.route.account_id, &caller, &control.route.model)?;
                                         let wire_text = control.body.to_string();
                                         tracker.payload("upstream_request", "websocket", &control.headers, &wire_text);
                                         // No create defaults, synthesized ack, HTTP emulation or replay.
@@ -869,6 +896,9 @@ async fn run(
                                     if upstream_http {
                                         let id = target.unwrap().to_owned();
                                         let incomplete = history.interrupted(&prepared, &id)?;
+                                        tracing::info!(target: "codex_api", request_id=tracker.diagnostic_request_id(),
+                                            upstream="http", phase="interrupted_locally", visible_output=observation.visible_product,
+                                            "[NativeAPI][interrupt]");
                                         // Dropping the boxed HTTP body cancels this turn only. Never
                                         // promote a local interruption to a durable completed response.
                                         upstream_events.clear();
@@ -895,6 +925,9 @@ async fn run(
                                             retain_after_write_loss(result, &mut upstream_stream, &mut upstream_events)?;
                                         }
                                         interrupt_pending = Some((steering.next_control_order(), body.get("event_id").cloned()));
+                                        tracing::info!(target: "codex_api", request_id=tracker.diagnostic_request_id(),
+                                            upstream="websocket", phase="awaiting_terminal", visible_output=observation.visible_product,
+                                            "[NativeAPI][interrupt]");
                                     }
                                 }
                                 _ => {
@@ -906,7 +939,11 @@ async fn run(
                     }
                 }
                 next = next_upstream_event(&mut upstream_stream, &mut upstream_events, upstream_http), if active || (!upstream_http && !upstream_lost && !upstream_idle_lost) => {
-                    upstream_deadline = tokio::time::Instant::now() + policy.websocket_idle_timeout;
+                    // A Pong only confirms the socket is alive. After an explicit
+                    // interrupt, only a protocol event can advance the pending turn.
+                    if interrupt_pending.is_none() && !matches!(&next, Some(Ok(UpstreamMessage::Text(_)))) {
+                        upstream_deadline = tokio::time::Instant::now() + policy.websocket_idle_timeout;
+                    }
                     let loss = match &next {
                         None | Some(Ok(UpstreamMessage::Close(None))) => true,
                         Some(Ok(UpstreamMessage::Close(Some(frame)))) => u16::from(frame.code) != 1009,
@@ -1026,7 +1063,7 @@ async fn run(
                                         upstream_local = opened.local;
                                         connection_identity = opened.identity;
                                         opening_retries = opened.opening_retries;
-                                        probe_reused = pre_business_enabled(&prepared, upstream_local);
+                                        probe_reused = opened.probe_reused && pre_business_enabled(&prepared, upstream_local);
                                         reused_handshake.clear();
                                         reused_events = 0;
                                         reused_bytes = 0;
@@ -1124,9 +1161,14 @@ async fn run(
                         Some(Ok(UpstreamMessage::Pong(_))) | Some(Ok(UpstreamMessage::Frame(_))) => {}
                         Some(Ok(UpstreamMessage::Binary(_))) => return Err(ServiceError::new(502, "invalid_upstream_event", "Upstream Responses WebSocket returned a binary message")),
                         Some(Ok(UpstreamMessage::Text(text))) => {
+                            let mut event: Value = serde_json::from_str(text.as_str()).map_err(|_| ServiceError::new(502, "invalid_upstream_event", "Upstream returned invalid JSON"))?;
+                            if protocol::stale_interrupt_receipt(&event, response_id.as_deref(), interrupt_pending.is_some(), &completed_ids) {
+                                tracing::info!(target: "codex_api", phase="late_control_receipt", "[NativeAPI][interrupt]");
+                                continue;
+                            }
+                            upstream_deadline = tokio::time::Instant::now() + policy.websocket_idle_timeout;
                             reused_received_any_event = true;
                             tracker.network_recovery.recovered();
-                            let mut event: Value = serde_json::from_str(text.as_str()).map_err(|_| ServiceError::new(502, "invalid_upstream_event", "Upstream returned invalid JSON"))?;
                             if super::grok_errors::applies(&prepared.route) {
                                 super::grok_errors::normalize_event(&mut event);
                             }
@@ -1135,6 +1177,8 @@ async fn run(
                             }
                             super::upstream_errors::normalize_response_error(&mut event);
                             if steering.interrupt_rejected(&event, interrupt_pending.as_ref()) {
+                                tracing::info!(target: "codex_api", request_id=tracker.diagnostic_request_id(),
+                                    upstream="websocket", phase="interrupt_rejected", "[NativeAPI][interrupt]");
                                 if let Some((_, Some(id))) = interrupt_pending.take() {
                                     if event.get("event_id").is_none() { event["event_id"] = id; }
                                 }
@@ -1183,7 +1227,15 @@ async fn run(
                                 return Err(error);
                             }
                             if !upstream_local {
-                                if let Some(code) = super::quota_exhaustion::code(&event) {
+                                let quota_code = super::quota_exhaustion::code(&event);
+                                if !upstream_http && !probe_reused
+                                    && (quota_code.is_some()
+                                        || (matches!(event["type"].as_str(), Some("error" | "response.failed"))
+                                            && super::upstream_errors::explicit_error_status(&event) == Some(429)))
+                                {
+                                    tracker.quota_failover(QuotaFailover::NotReplayable);
+                                }
+                                if let Some(code) = quota_code {
                                     let wait = observation.retry_after.max(super::events::retry_after_event(&event));
                                     super::quota_exhaustion::record(&state, &mut tracker, &prepared.route, code, 429, wait, turn_deadline).await?;
                                 }
@@ -1204,7 +1256,7 @@ async fn run(
                                     let mut body = prepared
                                         .execution
                                         .clone()
-                                        .run(prepare_ws_body(&state, &mut prepared, &mut wire_headers))
+                                        .run(prepare_ws_body(&state, &mut prepared, &mut wire_headers, &mut tracker.field_compat))
                                         .await?;
                                     tracker.field_compat.apply(&prepared.route, &mut body);
                                     if tracker.field_compat.rejected_for(&prepared, &body, 400, &event) {
@@ -1219,7 +1271,7 @@ async fn run(
                                         upstream_http = opened.http; upstream_local = opened.local; connection_identity = opened.identity;
                                         opening_retries = opened.opening_retries;
                                         response_id = None; wire = Default::default();
-                                        probe_reused = pre_business_enabled(&prepared, upstream_local); reused_handshake.clear();
+                                        probe_reused = opened.probe_reused && pre_business_enabled(&prepared, upstream_local); reused_handshake.clear();
                                         reused_events = 0; reused_bytes = 0; reused_hold_deadline = tokio::time::Instant::now();
                                         continue;
                                     }
@@ -1236,7 +1288,7 @@ async fn run(
                                         upstream_http = opened.http; upstream_local = opened.local; connection_identity = opened.identity;
                                         opening_retries = opened.opening_retries;
                                         response_id = None;
-                                        probe_reused = pre_business_enabled(&prepared, upstream_local); reused_handshake.clear();
+                                        probe_reused = opened.probe_reused && pre_business_enabled(&prepared, upstream_local); reused_handshake.clear();
                                         reused_events = 0; reused_bytes = 0;
                                         reused_hold_deadline = tokio::time::Instant::now();
                                         continue;
@@ -1252,7 +1304,7 @@ async fn run(
                                     let retry = if !upstream_http && continuation::rejection(&event) {
                                         if !active || interrupt_pending.is_some() { false } else {
                                             while_split_connected(&state, &mut client_sink, &mut client_stream, &mut pending_messages, &mut heartbeat, turn_deadline, None,
-                                                continuation::recover(&state, &mut prepared, &mut tracker, &event, turn_deadline, "reused_socket", full_replay_parent.as_deref())).await?
+                                                continuation::recover(&state, &mut prepared, &mut tracker, &event, turn_deadline, "reused_socket", full_replay_parent.as_deref(), &history)).await?
                                         }
                                     } else {
                                         // Large histories may have no durable checkpoint. Only a
@@ -1314,7 +1366,7 @@ async fn run(
                                         connection_identity = opened.identity;
                                         opening_retries = opened.opening_retries;
                                         response_id = None;
-                                        probe_reused = pre_business_enabled(&prepared, upstream_local);
+                                        probe_reused = opened.probe_reused && pre_business_enabled(&prepared, upstream_local);
                                         reused_handshake.clear();
                                         reused_events = 0; reused_bytes = 0;
                                         reused_hold_deadline = tokio::time::Instant::now();
@@ -1339,12 +1391,11 @@ async fn run(
                                 tracker.record_response_model(&prepared.route, &event);
                             }
                             let mut events = Vec::new();
-                            for (mut event, _text) in std::mem::take(&mut reused_handshake).into_iter().chain(std::iter::once((event, text.to_string()))) {
-                                if !upstream_http { prepared.multi_agent_context.restore(&mut event); }
-                        let text = event.to_string();
-                        if let Some(context) = prepared.grok_context.as_mut().filter(|_| !upstream_http) {
-                                    events.extend(super::grok_wire::restore_event(context, event)?.into_iter().map(|event| { let text = event.to_string(); (event, text) }));
-                                } else { events.push((event, text)); }
+                            for (event, _text) in std::mem::take(&mut reused_handshake).into_iter().chain(std::iter::once((event, text.to_string()))) {
+                                for restored in restore_ws_events(&mut prepared, upstream_http, event)? {
+                                    let text = restored.to_string();
+                                    events.push((restored, text));
+                                }
                             }
                             for (mut event, mut text) in events {
                                 let mut downstream = None;
@@ -1392,6 +1443,12 @@ async fn run(
                                 }
                                 if wire_changed || wire.has_switch_notice() { text = event.to_string(); }
                                 if active && observation.terminal {
+                                    if interrupt_pending.is_some() {
+                                        tracing::info!(target: "codex_api", request_id=tracker.diagnostic_request_id(),
+                                            upstream="websocket", phase="terminal", success=observation.succeeded,
+                                            terminal=super::events::response_terminal_kind(&event),
+                                            visible_output=observation.visible_product, "[NativeAPI][interrupt]");
+                                    }
                                     steering.completed(event.pointer("/response/id").and_then(Value::as_str).or(response_id.as_deref()));
                                     if prepared.continuation_recovered {
                                         tracing::info!(target: "codex_api", "[NativeAPI][continuation] request_id={} recovery=finished success={} status={}",
@@ -1427,6 +1484,15 @@ async fn run(
             }
         }
     }).await;
+    if let Err(error) = &result {
+        if active && !observation.terminal {
+            tracing::info!(target: "codex_api", request_id=tracker.diagnostic_request_id(),
+                upstream=if upstream_http { "http" } else if upstream_local { "local" } else { "websocket" },
+                interrupt_pending=interrupt_pending.is_some(), response_started=response_id.is_some(),
+                visible_output=observation.visible_product, code=error.code, status=error.status,
+                "[NativeAPI][stream_ended_before_terminal]");
+        }
+    }
     if state.stop.stopped() {
         if let Err(error) = result {
             tracker.fail(&error).await;
@@ -1554,8 +1620,7 @@ pub(super) fn websocket_transport_changed(
     next: &super::contract::Route,
 ) -> bool {
     let stable_assertion = previous
-        .transport_identity
-        .as_deref()
+        .transport_pool()
         .is_some_and(|identity| !identity.is_empty())
         && previous.transport_identity == next.transport_identity;
     let endpoint_changed = match (&previous.websocket_endpoint, &next.websocket_endpoint) {
@@ -1680,6 +1745,7 @@ async fn open_response(
     policy: &ExecutionPolicy,
     deadline: Deadline,
     mut retries: OpeningRetries,
+    history: &history::History,
 ) -> Result<
     (
         super::websocket_io::UpstreamSocket,
@@ -1719,7 +1785,7 @@ async fn open_response(
         }
         let mut headers = prepared.headers.clone();
         let opening = prepared.execution.clone();
-        let mut wire_body = opening.run(prepare_ws_body(state, prepared, &mut headers)).await?;
+        let mut wire_body = opening.run(prepare_ws_body(state, prepared, &mut headers, &mut tracker.field_compat)).await?;
         tracker.field_compat.apply(&prepared.route, &mut wire_body);
         let parent = state.reasoning_proofs.parent(prepared, &wire_body);
         prepared.reasoning_ceiling_proof = opening
@@ -1763,27 +1829,35 @@ async fn open_response(
             }
             return Err(retries.last_upstream_failure.clone().unwrap_or(error));
         }
+        let connect_timeout = retries.dial.begin(policy)?;
         let connected = super::transport::connect_websocket_tracked(
             &prepared.route,
             &url,
             headers,
             state.options.max_event_bytes,
             policy.websocket_fragment_timeout,
-            policy.websocket_connect_timeout.min(
+            connect_timeout.min(
                 deadline.cap(opening.prepare_deadline())
                     .saturating_duration_since(tokio::time::Instant::now()),
             ),
             state.stop.clone(),
             |headers| {
                 tracker.begin_attempt("websocket");
+                if retries.dial.switched { tracker.dial_activity(true); }
                 tracker.capability_fallback(prepared.capability_fallback.clone());
                 tracker.upstream_headers(headers);
             },
         )
         .await;
         let (mut upstream, response_headers) = match connected {
-            Ok(value) => value,
+            Ok(value) => {
+                retries.dial.finish(tracker);
+                value
+            }
             Err(error) => {
+                if !dial::is_dial(&error) {
+                    retries.dial.finish(tracker);
+                }
                 if error.upstream_not_sent {
                     tracker.discard_unsent_attempt();
                 } else {
@@ -1983,7 +2057,7 @@ async fn open_response(
                 // if every preceding frame is a proven pre-execution handshake.
                 let continuation_event = within_fence.then(|| continuation::initial_rejection(&initial)).flatten();
                 if let Some(event) = continuation_event {
-                    if continuation::recover(state, prepared, tracker, &event, deadline, "new_socket", None).await? {
+                    if continuation::recover(state, prepared, tracker, &event, deadline, "new_socket", None, history).await? {
                         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), upstream.close()).await;
                         continue;
                     }
@@ -2058,304 +2132,6 @@ async fn open_response(
     }
 }
 
-#[derive(Default)]
-struct OpeningRetries {
-    refreshed: bool,
-    credentials: usize,
-    send: u8,
-    status: u8,
-    bootstrap: u8,
-    cooldown_round: bool,
-    last_upstream_failure: Option<ServiceError>,
-}
-
-/// A local quota gate can skip a candidate only before inference is sent and
-/// only where the same identity and history fences permit account replay.
-async fn retry_local_quota_opening(
-    state: &AppState,
-    prepared: &mut Prepared,
-    tracker: &mut RequestTracker,
-    deadline: Deadline,
-    error: &ServiceError,
-) -> Result<bool, ServiceError> {
-    if error.code != "quota_reserved"
-        || !error.upstream_not_sent
-        || prepared.transport_pinned
-        || prepared.request.target_account_id.is_some()
-    {
-        return Ok(false);
-    }
-    if !mapping::local_quota_prepared_replay_is_safe(prepared)
-        && prepared.execution.policy.account_switch_rebuild
-        && prepared.replay_body().get("previous_response_id").is_some_and(Value::is_string) {
-        // The next turn has not generated output. Expand only a durable,
-        // complete caller/owner-checked parent before considering another owner.
-        match deadline::timeout_at(deadline, mapping::recover_previous(state, prepared)).await {
-            Ok(Ok(())) => {},
-            Ok(Err(error)) if state.stop.stopped() => return Err(error),
-            Ok(Err(_)) => return Ok(false),
-            Err(_) => return Err(super::retry::total_timeout()),
-        }
-    }
-    if !mapping::local_quota_prepared_replay_is_safe(prepared) { return Ok(false); }
-    tracker.release_route();
-    let mut stop = state.stop.clone();
-    let replacement = tokio::select! {
-        _ = stop.wait() => return Err(stopping_error()),
-        result = deadline::timeout_at(deadline, mapping::retry_local_quota_account(state, prepared)) =>
-            result.map_err(|_| super::retry::total_timeout())?,
-    };
-    match replacement {
-        Ok(()) => {
-            tracker.routed(&prepared.caller, &prepared.route, &prepared.request.model);
-            tracker.routing_identity(&prepared.request);
-            tracker.track_rebuild(prepared.binding.rebuild_abort_handle());
-            tracker.prepared_metadata(prepared);
-            Ok(true)
-        }
-        Err(error)
-            if !state.stop.stopped()
-                && tokio::time::Instant::now() < deadline
-                && matches!(error.code, "no_available_account" | "quota_reserved") => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-#[derive(Clone, Copy)]
-enum OpeningFailure {
-    Send,
-    Status,
-    Bootstrap,
-    Fatal,
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn retry_opening_failure(
-    state: &AppState,
-    prepared: &mut Prepared,
-    tracker: &mut RequestTracker,
-    policy: &ExecutionPolicy,
-    deadline: Deadline,
-    retries: &mut OpeningRetries,
-    error: &ServiceError,
-    kind: OpeningFailure,
-    wait: Option<std::time::Duration>,
-) -> Result<bool, ServiceError> {
-    if prepared.route.chatgpt && crate::modules::codex_device_restrictions::explicit_message(&error.message) {
-        return Ok(false);
-    }
-    if !tracker.overload.continuous() {
-        retries.credentials = retries.credentials.max(tracker.upstream_account_ids().len().saturating_sub(1));
-    }
-    if !error.upstream_not_sent {
-        retries.last_upstream_failure = Some(error.clone().with_retry_after(wait.max(error.retry_after)));
-    }
-    if state.stop.stopped() {
-        return Err(stopping_error());
-    }
-    if tokio::time::Instant::now() >= deadline {
-        return Err(super::retry::total_timeout());
-    }
-    let exhausted = if matches!(kind, OpeningFailure::Status) && !error.upstream_not_sent {
-        error.response_error.as_ref().and_then(super::quota_exhaustion::code)
-    } else {
-        None
-    };
-    if let Some(code) = exhausted {
-        super::quota_exhaustion::record(state, tracker, &prepared.route, code, error.status, wait.max(error.retry_after), deadline).await?;
-    }
-    if matches!(kind, OpeningFailure::Fatal) || upstream_connection_lost(error) {
-        return Ok(false);
-    }
-    if prepared.continuation_recovered {
-        return Ok(false);
-    }
-    if error.code == super::upstream_errors::REQUEST_SCOPED {
-        return Ok(false);
-    }
-    let model_capacity = matches!(kind, OpeningFailure::Status)
-        && exhausted.is_none()
-        && error.transient_rate_limit
-        && !error.response_error.as_ref().is_some_and(super::overload::excluded);
-    let overload = (policy.continuous_overload_retry || !error.transient_rate_limit)
-        && matches!(kind, OpeningFailure::Status) && super::overload::failure(error);
-    let failed_route = overload.then(|| {
-        let mut route = prepared.route.clone();
-        route.permit = None;
-        route
-    });
-    let model_unavailable = error.code == "upstream_model_unavailable"
-        || super::upstream_errors::model_unavailable_message(
-            error.status,
-            &error.message,
-            &prepared.route.model,
-        );
-    if matches!(kind, OpeningFailure::Status)
-        && error.status == 401
-        && exhausted.is_none()
-        && !retries.refreshed
-        && !model_unavailable
-        && super::retry::can_refresh_credentials(prepared)
-    {
-        tracker.release_route();
-        let mut stop = state.stop.clone();
-        let refresh = tokio::select! {
-            _ = stop.wait() => return Err(stopping_error()),
-            result = deadline::timeout_at(deadline, mapping::refresh(state, prepared)) => result.map_err(|_| super::retry::total_timeout())?,
-        };
-        retries.refreshed = true;
-        match refresh {
-            Ok(()) => {
-                tracker.routed(&prepared.caller, &prepared.route, &prepared.request.model);
-                tracker.routing_identity(&prepared.request);
-                tracker.track_rebuild(prepared.binding.rebuild_abort_handle());
-                tracker.prepared_metadata(&prepared);
-                return Ok(true);
-            }
-            Err(error)
-                if state.stop.stopped()
-                    || tokio::time::Instant::now() >= deadline
-                    || matches!(error.code, "refresh_owner_changed" | "official_fallback_authorization_changed") =>
-            {
-                return Err(error)
-            }
-            Err(_) => {}
-        }
-    }
-    let backoff = match kind {
-        OpeningFailure::Send if !error.upstream_not_sent && retries.send < policy.send_retries => {
-            retries.send += 1;
-            Some((
-                policy
-                    .retry_base_delay
-                    .saturating_mul(1u32 << u32::from(retries.send.saturating_sub(1).min(8))),
-                policy.send_retry_max_delay,
-            ))
-        }
-        OpeningFailure::Status
-            if matches!(error.status, 408 | 500 | 502 | 503 | 504)
-                && exhausted.is_none()
-                && !model_unavailable
-                && !(policy.continuous_overload_retry && overload)
-                && retries.status < policy.status_retries =>
-        {
-            retries.status += 1;
-            Some((
-                wait.unwrap_or_else(|| {
-                    policy
-                        .status_retry_base_delay
-                        .saturating_mul(1u32 << u32::from(retries.status.saturating_sub(1).min(8)))
-                }),
-                policy.status_retry_max_delay,
-            ))
-        }
-        OpeningFailure::Bootstrap if retries.bootstrap < policy.bootstrap_retries => {
-            retries.bootstrap += 1;
-            Some((policy.retry_base_delay, policy.retry_max_delay))
-        }
-        _ => None,
-    };
-    if let Some((delay, maximum)) = backoff {
-        super::retry::delay(state, delay, maximum, deadline).await?;
-        if error.transport_failure_kind().is_some() {
-            super::retry::renew_transport_after_failure(state, prepared, tracker, error).await?;
-        } else {
-            prepared.execution = prepared.execution.renew_open();
-        }
-        return Ok(true);
-    }
-    if exhausted.is_none() && !overload && matches!(kind, OpeningFailure::Status)
-        && (model_unavailable
-            || matches!(
-                error.status,
-                401 | 402 | 403 | 408 | 429 | 500 | 502 | 503 | 504
-            ))
-    {
-        let mut stop = state.stop.clone();
-        tokio::select! {
-            _ = stop.wait() => return Err(stopping_error()),
-            result = deadline::timeout_at(deadline, async {
-                if error.transient_rate_limit { state.host.route_transient_rate_limited(&prepared.route, &prepared.route.model, wait).await; }
-                else { state.host.route_failed_attempt(&prepared.route, &prepared.route.model, if model_unavailable { 404 } else { error.status }, wait, error.credential_scope, Some(&error.message)).await; }
-            }) => result.map_err(|_| super::retry::total_timeout())?,
-        }
-        tracker.mark_failure_cooldown_recorded(&prepared.route.account_id);
-    }
-    // Authentication failures and throttling must never spend network retries.
-    // A self-contained opening can move to another route; opaque continuation
-    // requests have a hard preferred account and cannot cross owner boundaries.
-    if (exhausted.is_some() || model_unavailable
-        || matches!(
-            error.status,
-            401 | 402 | 403 | 408 | 429 | 500 | 502 | 503 | 504
-        ))
-        && (model_capacity || exhausted.is_some() || error.upstream_not_sent
-            || super::retry::credential_limit_allows(policy, retries.credentials))
-        && super::retry::can_switch_account(prepared)
-    {
-        tracker.release_route();
-        let mut stop = state.stop.clone();
-        let replacement = tokio::select! {
-            _ = stop.wait() => return Err(stopping_error()),
-            result = deadline::timeout_at(deadline, mapping::retry_other_account(state, prepared)) => result.map_err(|_| super::retry::total_timeout())?,
-        };
-        match replacement {
-            Ok(()) => {
-                if let Some(route) = &failed_route {
-                    super::retry::note_failed_route(state,tracker,route,503,wait,error.credential_scope,Some(&error.message),deadline).await?;
-                }
-                if !error.upstream_not_sent { retries.credentials += 1; }
-                retries.send = 0;
-                retries.status = 0;
-                retries.bootstrap = 0;
-                retries.refreshed = false;
-                tracker.routed(&prepared.caller, &prepared.route, &prepared.request.model);
-                tracker.routing_identity(&prepared.request);
-                tracker.track_rebuild(prepared.binding.rebuild_abort_handle());
-                tracker.prepared_metadata(&prepared);
-                return Ok(true);
-            }
-            Err(error) if state.stop.stopped() || tokio::time::Instant::now() >= deadline => {
-                return Err(error)
-            }
-            // Return the original upstream failure if the alternate pool has
-            // been exhausted, including the original first-event JSON bytes.
-            Err(_) => {}
-        }
-    }
-    if let Some(route) = &failed_route {
-        if let Some(recovery) = super::overload::retry(state,prepared,tracker,wait.max(error.retry_after),deadline,policy).await? {
-            if policy.continuous_overload_retry {
-                retries.credentials = usize::from(recovery == super::overload::RetryRoute::Alternate);
-            }
-            if recovery == super::overload::RetryRoute::Alternate {
-                retries.send = 0;
-                retries.status = 0;
-                retries.bootstrap = 0;
-                retries.refreshed = false;
-            }
-            return Ok(true);
-        }
-        super::retry::note_failed_route(state,tracker,route,503,wait,error.credential_scope,Some(&error.message),deadline).await?;
-        return Ok(false);
-    }
-    if !model_capacity && exhausted.is_none()
-        && matches!(kind, OpeningFailure::Status) && !retries.cooldown_round {
-        retries.cooldown_round = true;
-        if super::retry::cooldown_round(state, prepared, tracker, policy, deadline, error.status)
-            .await?
-        {
-            retries.credentials = 0;
-            retries.send = 0;
-            retries.status = 0;
-            retries.bootstrap = 0;
-            retries.refreshed = false;
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 // Keep raw frame boundaries available to preloading. Ordinary response
 // handling still receives each JSON event individually.
 async fn next_upstream_event(
@@ -2415,7 +2191,8 @@ fn upstream_closed(frame: &tokio_tungstenite::tungstenite::protocol::CloseFrame,
 fn lost_transport(error: ServiceError) -> transport_bridge::Transport {
     transport_bridge::Transport {
         sink: None, stream: futures_util::stream::once(async { Err(error) }).boxed(),
-        http: false, local: false, identity: None, opening_retries: OpeningRetries::default(),
+        http: false, local: false, probe_reused: false, identity: None,
+        opening_retries: OpeningRetries::default(),
     }
 }
 
@@ -2479,10 +2256,29 @@ fn first_event_rejection(
     })
 }
 
+fn restore_ws_events(
+    prepared: &mut Prepared,
+    upstream_http: bool,
+    mut event: Value,
+) -> Result<Vec<Value>, ServiceError> {
+    // The HTTP bridge already restores these events before forwarding them.
+    if !upstream_http {
+        prepared.multi_agent_context.restore(&mut event);
+        if let Some(context) = prepared.grok_context.as_mut() {
+            return super::grok_wire::restore_event(context, event);
+        }
+        if let Some(context) = prepared.plan_tools_context.as_mut() {
+            return super::chatgpt_plan_tools::restore_event(context, event);
+        }
+    }
+    Ok(vec![event])
+}
+
 async fn prepare_ws_body(
     state: &AppState,
     prepared: &mut Prepared,
     headers: &mut HeaderMap,
+    budget: &mut super::request_compat::Budget,
 ) -> Result<Value, ServiceError> {
     if prepared.route.chatgpt_plan {
         return Err(ServiceError::new(
@@ -2491,7 +2287,7 @@ async fn prepare_ws_body(
             "ChatGPT plan accounts support HTTP Responses inference only",
         ));
     }
-    let mut body = super::anthropic_compact::expand_wire(state,prepared.body.clone()).await?;
+    let mut body = super::anthropic_compact::expand_wire(state, budget.attempt_body(prepared)).await?;
     if prepared.route.chatgpt {
         body["store"] = Value::Bool(false);
         body["stream"] = Value::Bool(true);
@@ -2520,6 +2316,17 @@ async fn prepare_ws_body(
     if codex_backend { super::codex_cpa_wire::sanitize_input_ids(&mut body); }
     super::codex_wire::finalize_routing_hint(headers, &body, codex_backend, &prepared.route.headers)?;
     prepared.multi_agent_context.capture_final(&body);
+    // Undeclared WebSocket routes keep their negotiated pass-through behavior.
+    prepared.plan_tools_context = if prepared.route.client_tool_search.is_some() {
+        let base_url = prepared.route.websocket_endpoint.as_ref()
+            .map_or(prepared.route.base_url.as_str(), |endpoint| endpoint.base_url.as_str());
+        super::retry::prepare_responses_search(
+            &prepared.route, &mut body,
+            crate::modules::codex_account::is_official_deepseek_base_url(base_url),
+        )?
+    } else {
+        None
+    };
     prepared.binding.retain_transmitted_input_blobs(&body);
     Ok(body)
 }
@@ -2820,6 +2627,7 @@ async fn refresh_rebuild_policy(
                 "Execution policy lookup timed out",
             )
         })??;
+    policy.compaction_model = current.compaction_model;
     policy.account_switch_rebuild = current.account_switch_rebuild;
     policy.continuous_overload_retry = current.continuous_overload_retry;
     Ok(())
@@ -2879,6 +2687,15 @@ async fn prepare_fresh_socket_replay(
     Ok(!prepared.route.chatgpt)
 }
 
+fn fresh_socket_history_required_error() -> ServiceError {
+    let message = "Cannot restore the previous response on a fresh WebSocket; send a complete response.create without previous_response_id";
+    ServiceError::new(400, "previous_response_not_found", message).with_error_details(json!({
+        "code": "previous_response_not_found",
+        "message": message,
+        "full_context_required": true,
+    }))
+}
+
 async fn prepare_next_turn(
     state: &AppState,
     caller: &Caller,
@@ -2891,23 +2708,42 @@ async fn prepare_next_turn(
     let enabled = super::execution::current()
         .is_some_and(|execution| execution.policy.account_switch_rebuild);
     let original = body.clone();
+    // The shared checkpoint can be evicted while this socket still owns the
+    // complete Chat transcript. This is same-owner continuation, independent
+    // of whether the user has enabled rebuilding across accounts.
+    let missing_chat_checkpoint = |error: &ServiceError| {
+        error.code == "continuation_history_incomplete"
+            && previous.route.wire_api == super::contract::WireApi::Chat
+    };
     match mapping::prepare_websocket_preferred(state, caller, headers, body, preferred).await {
         Ok(next) => Ok(next),
         Err(error)
-            if enabled
+            if missing_chat_checkpoint(&error) || (enabled
                 && preferred.is_none()
                 && (error.owner_quota.is_some() || matches!(
                     error.code,
                     "account_binding_unavailable" | "account_cooling" | "no_available_account" | "quota_reserved"
                         | "thread_account_history_required"
-                )) =>
+                ))) =>
         {
             let Some(full) = history.completed_replay(previous, &original)? else {
                 return Err(error);
             };
+            let chat = missing_chat_checkpoint(&error);
+            if chat && state.options.max_body_bytes != usize::MAX
+                && super::request_metrics::json_bytes(&full) > state.options.max_body_bytes
+            {
+                return Err(ServiceError::new(413, "continuation_history_too_large",
+                    "Expanded conversation exceeds the request size limit; existing history was preserved"));
+            }
             let mut next =
-                mapping::prepare_websocket_preferred(state, caller, headers, full.clone(), None)
+                mapping::prepare_websocket_preferred(state, caller, headers, full.clone(), preferred)
                     .await?;
+            if chat && (next.route.wire_api != super::contract::WireApi::Chat
+                || !history::ReplayOwner::from_prepared(previous).matches(&next))
+            {
+                return Err(error);
+            }
             // Keep the original client message for diagnostics and a separate
             // full logical request for retries and connection-local history.
             next.source_body = original;

@@ -64,6 +64,7 @@ pub struct RequestIdentity {
     /// Hard ownership of an upstream resource required by an incremental request.
     pub state_account_id: Option<String>,
     pub(super) thread_choice: Option<thread_choice::Selection>,
+    pub(super) prediction: Option<thread_choice::Prediction>,
     caller: String,
     session_identity_mapping_enabled: bool,
     pub(super) generated_session: bool,
@@ -136,6 +137,33 @@ pub struct Binding {
 }
 
 impl Binding {
+    fn check_observed_owner(
+        &self,
+        existing: Option<&(String, String)>,
+        stage: &'static str,
+        kind: &'static str,
+    ) -> Result<(), ServiceError> {
+        let Some((account, owner)) = existing else {
+            return Ok(());
+        };
+        let mismatch = match (account != &self.account_id, owner != &self.owner_id) {
+            (false, false) => return Ok(()),
+            (true, false) => "account",
+            (false, true) => "owner",
+            (true, true) => "both",
+        };
+        // Only fixed labels are safe to include here. Never log the binding,
+        // the upstream reference (even hashed), or the transcript.
+        tracing::warn!(target: "codex_api", stage, kind, mismatch, "upstream_state_owner_conflict");
+        Err(ServiceError::new(
+            409,
+            "upstream_state_owner_conflict",
+            format!(
+                "Upstream state is already bound to a different owner. Resume with the original account and workspace, or start a new conversation without the old state. [stage={stage} kind={kind} mismatch={mismatch}]"
+            ),
+        ))
+    }
+
     /// Partial-history publication can fall back to the replay plan if the
     /// active generation is missing either the input or the parameters.
     pub(super) fn needs_partial_history_plan(&self) -> bool {
@@ -248,16 +276,48 @@ fn primary_identity(
     header_identity(headers, header)
 }
 
+fn request_parent(
+    headers: &HeaderMap, body: &Value, canonical: Option<&Value>,
+) -> Result<Option<String>, ServiceError> {
+    let flat = body.get("client_metadata");
+    match canonical {
+        Some(meta) => identity_value(meta.get("parent_thread_id")),
+        None => primary_identity(None, flat.and_then(|v| v.get("x-codex-parent-thread-id")), headers, "x-codex-parent-thread-id"),
+    }
+}
+
 // ACP owns its own session. Read the original client IDs only, without opening
 // the Codex account mapping database or rewriting any request identifiers.
 pub(super) fn acp_ids(headers: &HeaderMap, body: &Value) -> Result<(Option<String>, Option<String>), ServiceError> {
     let metadata = canonical_metadata(headers, body)?;
+    let (thread, session, turn) = acp_request_ids(headers, body, metadata.as_ref())?;
+    Ok((thread.or(session), turn))
+}
+
+fn acp_request_ids(headers: &HeaderMap, body: &Value, metadata: Option<&Value>)
+    -> Result<(Option<String>, Option<String>, Option<String>), ServiceError>
+{
     let flat = body.get("client_metadata");
-    let field = |name: &str| metadata.as_ref().and_then(|v| v.get(name));
+    let field = |name: &str| metadata.and_then(|v| v.get(name));
     let thread = primary_identity(field("thread_id"), flat.and_then(|v| v.get("thread_id")), headers, "thread-id")?;
     let session = primary_identity(field("session_id"), flat.and_then(|v| v.get("session_id")), headers, "session-id")?;
     let turn = identity_value(field("turn_id").or_else(|| flat.and_then(|v| v.get("turn_id"))))?;
-    Ok((thread.or(session).or(header_identity(headers, "session_id")?), turn))
+    Ok((thread, session.or(header_identity(headers, "session_id")?), turn))
+}
+
+pub(super) fn acp_choice_context(headers: &HeaderMap, body: &Value, continuation: Option<&str>)
+    -> Result<(Option<String>, Option<String>, bool, bool), ServiceError>
+{
+    let canonical = canonical_metadata(headers, body)?;
+    let (explicit, session, _) = acp_request_ids(headers, body, canonical.as_ref())?;
+    let thread = continuation.map(str::to_owned).or_else(|| explicit.clone()).or(session);
+    // An optional invalid parent cannot invalidate a previously usable ACP session.
+    let parent = request_parent(headers, body, canonical.as_ref()).ok().flatten();
+    let meta = canonical.as_ref().or_else(|| body.get("client_metadata"));
+    let prediction = meta.is_some_and(thread_choice::is_prediction);
+    let origin = thread_choice::origin(parent.as_deref(), canonical.as_ref().or(meta.filter(|_| prediction)));
+    let inherit = explicit.is_some() && explicit == thread;
+    Ok((thread, origin.map(str::to_owned), inherit, prediction))
 }
 
 pub(super) fn is_summary_request(
@@ -558,20 +618,10 @@ impl IdentityStore {
         }
         let mut thread_id = primary_identity(
             canonical.and_then(|v| v.get("thread_id")),
-            flat.and_then(|v| v.get("thread_id")),
-            headers,
-            "thread-id",
+            flat.and_then(|v| v.get("thread_id")), headers, "thread-id",
         )?;
-        let parent_thread_id = if let Some(canonical) = canonical {
-            identity_value(canonical.get("parent_thread_id"))?
-        } else {
-            primary_identity(
-                None,
-                flat.and_then(|v| v.get("x-codex-parent-thread-id")),
-                headers,
-                "x-codex-parent-thread-id",
-            )?
-        };
+        let parent_thread_id = request_parent(headers, body, canonical)?;
+        let explicit_thread = thread_id.is_some();
         let turn_id = if let Some(canonical) = canonical {
             identity_value(canonical.get("turn_id"))?
         } else {
@@ -896,14 +946,17 @@ impl IdentityStore {
         let state_account_id = preferred_account_id.clone();
         // Durable affinities retain handoff history, but do not bypass the host's
         // caller/model-scoped TTL routing cache or its user-controlled switch.
-        // Never borrow a parent choice through a shared root session ID.
-        let thread_choice = if generated_session || parent_thread_id.as_deref() == thread_id.as_deref() {
+        // A generated or session-only ID is not proof of a child thread.
+        let prediction = canonical.or(flat).is_some_and(thread_choice::is_prediction);
+        let origin = thread_choice::origin(parent_thread_id.as_deref(), canonical.or(flat.filter(|_| prediction)));
+        let thread_choice = if generated_session {
             None
         } else {
-            thread_choice::selected(&connection, caller, thread_id.as_deref())?
+            thread_choice::for_request(&connection, caller, thread_id.as_deref(), origin.filter(|_| explicit_thread))?
         };
         Ok(RequestIdentity {
             thread_choice,
+            prediction: thread_choice::prediction(&connection, caller, prediction, origin)?,
             session_id,
             thread_id,
             parent_thread_id,
@@ -1343,15 +1396,7 @@ impl IdentityStore {
                 // provenance remains immutable; it is not a new server resource.
                 continue;
             }
-            if existing.as_ref().is_some_and(|(account, owner)| {
-                account != &binding.account_id || owner != &binding.owner_id
-            }) {
-                return Err(ServiceError::new(
-                    409,
-                    "upstream_state_owner_conflict",
-                    "Upstream state is already bound to a different owner",
-                ));
-            }
+            binding.check_observed_owner(existing.as_ref(), "record", reference.kind)?;
             transaction.execute(
                 "INSERT INTO native_opaque_v1(caller,kind,digest,account,owner,session,thread,turn,expires)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
@@ -1929,4 +1974,67 @@ fn observation_shares_history_until_a_retry_repairs_it() {
     retry.abort_rebuild();
     assert!(before.cancelled.load(Ordering::Acquire));
     assert!(original.steering_scope().generation.is_none());
+}
+
+#[test]
+fn owner_conflicts_distinguish_reference_and_partial_writes_without_exposing_ids() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let store = IdentityStore::open(dir.path().join("identity.sqlite")).unwrap();
+    let binding = Binding {
+        caller: "private-caller".into(),
+        session_identity_mapping_enabled: true,
+        account_id: "private-account".into(),
+        owner_id: "private-owner".into(),
+        session_id: Some("private-session".into()),
+        thread_id: Some("private-thread".into()),
+        turn_id: None,
+        parent_thread_id: None,
+        portable_body: false,
+        input_blobs: vec![],
+        generation: None,
+        pending_input: None,
+        partial_content_seen: Default::default(),
+    };
+    let created = json!({"type":"response.created","response":{"id":"private-response"}});
+    store.observe_event(&binding, &created).unwrap();
+    store.observe_event(&binding, &created).unwrap();
+    let headers = HeaderMap::from_iter([(
+        axum::http::header::HeaderName::from_static("x-codex-turn-state"),
+        axum::http::HeaderValue::from_static("private-turn"),
+    )]);
+    store.observe_headers(&binding, &headers).unwrap();
+    let check = |error: ServiceError, stage: &str, kind: &str, mismatch: &str| {
+        assert_eq!(error.status, 409);
+        assert_eq!(error.code, "upstream_state_owner_conflict");
+        assert!(error.message.contains("new conversation"), "{}", error.message);
+        assert!(error.message.contains(&format!("stage={stage}")));
+        assert!(error.message.contains(&format!("kind={kind}")));
+        assert!(error.message.contains(&format!("mismatch={mismatch}")));
+        assert!(!error.message.contains("private-"));
+    };
+    let mut changed = binding.clone();
+    changed.owner_id = "private-other-owner".into();
+    check(store.observe_headers(&changed, &headers).unwrap_err(), "record", "turn_state", "owner");
+    changed.account_id = "private-other-account".into();
+    check(store.observe_event(&changed, &created).unwrap_err(), "record", "parent_response", "both");
+    changed.owner_id.clone_from(&binding.owner_id);
+    changed.generation = Some(Arc::new(rebuild::Generation {
+        id: "private-generation".into(),
+        base_revision: 0,
+        activate: true,
+        input: Some(vec![json!({"type":"message","role":"user","content":"private-text"})]),
+        parameters: Some(json!({})),
+        output: Default::default(),
+        cancelled: Default::default(),
+    }));
+    let incomplete = json!({"type":"response.incomplete","response":{
+        "status":"incomplete","id":"private-response","output":[]
+    }});
+    check(store.observe_event(&changed, &incomplete).unwrap_err(), "partial_history", "parent_response", "account");
+    // Conflicting writes must leave the actual owner's records intact.
+    store.observe_headers(&binding, &headers).unwrap();
+    store.observe_event(&binding, &created).unwrap();
+    let independent = Binding { caller: "private-other-caller".into(), ..changed };
+    store.observe_headers(&independent, &headers).unwrap();
 }

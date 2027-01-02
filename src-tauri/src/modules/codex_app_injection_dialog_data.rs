@@ -18,6 +18,7 @@ use crate::modules::codex_local_access::{injection_acp_member, AcpLaunchPlatform
 
 #[path = "codex_app_injection_dialog_choice.rs"]
 mod choice;
+pub(super) use choice::footer_choice;
 #[path = "codex_app_injection_dialog_summary.rs"]
 mod summaries;
 
@@ -169,6 +170,12 @@ pub(super) fn read_dialog_data(profile: &Path, query: &DialogQuery) -> Result<Va
 }
 
 #[cfg(test)]
+pub(in crate::modules) fn fixture_footer_choice(profile: &Path, thread: &str) -> Value {
+    super::output_speed::read_output_speed_with_selection(profile, thread, &Default::default())
+        .account_choice.unwrap_or(Value::Null)
+}
+
+#[cfg(test)]
 pub(in crate::modules) fn fixture_dialog(profile: &Path, mut value: Value) -> Value {
     if value.get("binding").is_none() {
         value["binding"] = json!(super::output_speed::binding_snapshot(profile).unwrap());
@@ -218,34 +225,42 @@ pub(super) fn matches_local_service(
     conn: &Connection,
     scope: &RequestScope,
 ) -> Result<bool, String> {
+    Ok(matched_service_config(profile, conn, scope)?.is_some())
+}
+
+pub(super) fn matched_service_config(
+    profile: &Path,
+    conn: &Connection,
+    scope: &RequestScope,
+) -> Result<Option<Value>, String> {
     let Some(path) = conn.path().and_then(|path| Path::new(path).parent()) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(config) = read_small_file(&path.join("codex_local_access.json"))? else {
-        return Ok(false);
+        return Ok(None);
     };
     let config: Value = serde_json::from_str(&config).map_err(|e| e.to_string())?;
     if let Some(keys) = config["apiKeys"].as_array().filter(|keys| !keys.is_empty()) {
         if !keys.iter().any(|key| {
             key["id"].as_str() == Some(&scope.key_id) && key["enabled"].as_bool() != Some(false)
         }) {
-            return Ok(false);
+            return Ok(None);
         }
     }
     let Some(port) = config["port"]
         .as_u64()
         .filter(|port| (1..=65535).contains(port))
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some((base_url, _, _)) = super::recent_account::profile_gateway(profile)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let url = reqwest::Url::parse(&base_url).ok();
-    Ok(url
+    Ok((url
         .and_then(|url| url.port_or_known_default())
         .map(u64::from)
-        == Some(port))
+        == Some(port)).then_some(config))
 }
 
 fn with_budget<T>(
@@ -586,6 +601,7 @@ fn read_page(
     .map(|name| projection(schema, name, 256))
     .collect::<Vec<_>>();
     selected.push(crate::modules::codex_request_summary::acp_generation_column(&schema.logs).into());
+    selected.push(crate::modules::codex_request_summary::usage_status_columns(&schema.logs).into());
     for name in ["http_status", "first_response_ms", "output_generation_ms"] {
         selected.push(if schema.logs.contains(name) {
             format!("l.{name}")
@@ -852,13 +868,6 @@ struct DisplayIdentity {
 struct AcpIdentity {
     id: String,
     email: Option<String>,
-    nickname: Option<String>,
-    plan_type: Option<String>,
-    payment_type: Option<String>,
-    // Used only to resolve the local package. AccountDisplay carries just the label.
-    profile_raw: Option<Value>,
-    quota_raw: Option<Value>,
-    usage_raw: Option<Value>,
     quota: Option<AntigravityTier>,
 }
 
@@ -950,7 +959,14 @@ pub(super) fn read_display_identity(data_dir: &Path, id: &str) -> Option<Account
     }
     let member = injection_acp_member(id);
     let (directory, source) = match member {
-        Some((AcpLaunchPlatform::Workbuddy, source)) => ("workbuddy_accounts", source),
+        Some((AcpLaunchPlatform::Workbuddy, source)) => {
+            let account = crate::modules::codex_native_api::workbuddy_cli::accounts::personal(source)?;
+            return Some(AccountDisplay {
+                name: safe_display_name(Some(account.email)),
+                email: None,
+                plan: text(account.plan_type),
+            });
+        }
         Some((AcpLaunchPlatform::Antigravity, source)) => ("accounts", source),
         None => ("codex_accounts", id),
     };
@@ -970,30 +986,14 @@ pub(super) fn read_display_identity(data_dir: &Path, id: &str) -> Option<Account
         _ => {}
     }
     use crate::modules::secure_account_storage::read_account_file_readonly;
-    if let Some((platform, _)) = member {
+    if member.is_some() {
         let account: AcpIdentity = read_account_file_readonly(&path, &key).ok()?;
         if account.id != source {
             return None;
         }
         let email = safe_display_name(account.email);
-        let (name, plan) = match platform {
-            AcpLaunchPlatform::Workbuddy => (
-                safe_display_name(account.nickname).or_else(|| email.clone()),
-                text(crate::modules::codebuddy_plan::display_label(
-                    account.profile_raw.as_ref(),
-                    account.quota_raw.as_ref(),
-                    account.usage_raw.as_ref(),
-                    account.payment_type.as_deref(),
-                    account.plan_type.as_deref(),
-                )),
-            ),
-            AcpLaunchPlatform::Antigravity => (
-                email.clone(),
-                account
-                    .quota
-                    .and_then(|q| text(q.subscription_tier).or_else(|| text(q.tier_id))),
-            ),
-        };
+        let name = email.clone();
+        let plan = account.quota.and_then(|q| text(q.subscription_tier).or_else(|| text(q.tier_id)));
         return Some(AccountDisplay { name, email, plan });
     }
     let identity: DisplayIdentity = read_account_file_readonly(&path, &key).ok()?;
@@ -1121,15 +1121,15 @@ mod account_display_tests {
         ]}});
         enrich_account_display_names(root, &mut output, None);
         let rows = &output["requests"]["rows"];
-        assert_eq!(rows[0]["accountDisplayName"], "Buddy");
-        assert_eq!(rows[0]["accountPlatform"], "WorkBuddy");
-        assert_eq!(rows[0]["plan"], "PRO");
+        assert_ne!(rows[0]["accountDisplayName"], "Buddy");
+        assert_eq!(rows[0]["accountPlatform"], "CodeBuddy CLI");
+        assert!(rows[0]["plan"].is_null());
         assert_eq!(rows[1]["accountDisplayName"], "ag@example.test");
         assert_eq!(rows[1]["accountPlatform"], "Antigravity");
         assert_eq!(rows[2]["accountDisplayName"], "local@example.test");
         assert!(rows[2]["accountPlatform"].is_null());
         assert_eq!(rows[3]["accountDisplayName"], "recorded@example.test");
-        assert_eq!(rows[4]["accountPlatform"], "WorkBuddy");
+        assert_eq!(rows[4]["accountPlatform"], "CodeBuddy CLI");
         assert!(rows[4]["accountEmail"].is_null());
         assert_eq!(rows[4]["accountReference"].as_str().unwrap().len(), 8);
         assert!(!output.to_string().contains("do-not-expose"));

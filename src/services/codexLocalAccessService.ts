@@ -50,6 +50,22 @@ export function restoreCodexClaudeCodeSettings(): Promise<void> {
   return invoke("codex_local_access_restore_claude_code_settings");
 }
 
+export interface CodexServiceOverview {
+  accessScope: CodexLocalAccessScope;
+  configured: boolean;
+  enabled: boolean;
+  running: boolean;
+  memberCount: number;
+}
+
+export function getCodexServiceOverview(): Promise<CodexServiceOverview> {
+  return invoke("codex_local_access_get_overview");
+}
+
+export function isCodexApiServiceCurrent(): Promise<boolean> {
+  return invoke("codex_local_access_is_current");
+}
+
 export async function getCodexLocalAccessState(): Promise<CodexLocalAccessState> {
   return await invoke("codex_local_access_get_state");
 }
@@ -81,6 +97,7 @@ export async function saveCodexLocalAccessAccounts(
   sessionIdentityMappingEnabled?: boolean,
   switchNoticeMode?: import("../types/codexLocalAccess").SwitchNoticeMode,
   chatClientToolSearch?: boolean,
+  chatSkipOldReasoning?: boolean,
 ): Promise<CodexLocalAccessMemberSaveResult> {
   return await invoke("codex_local_access_save_accounts", {
     accountIds,
@@ -93,6 +110,7 @@ export async function saveCodexLocalAccessAccounts(
     sessionIdentityMappingEnabled: sessionIdentityMappingEnabled ?? null,
     switchNoticeMode: switchNoticeMode ?? null,
     chatClientToolSearch: chatClientToolSearch ?? null,
+    chatSkipOldReasoning: chatSkipOldReasoning ?? null,
   });
 }
 
@@ -318,14 +336,17 @@ export function updateCodexLocalAccessAccountConcurrencyLimit(
   return invoke("codex_local_access_update_account_concurrency_limit", { accountId, maxConcurrency });
 }
 
-export async function updateCodexLocalAccessModelRules(
-  modelAliases: CodexLocalAccessModelAlias[],
-  excludedModels: string[],
+export interface CodexModelRulesPatch {
+  modelAliases?: CodexLocalAccessModelAlias[];
+  excludedModels?: string[];
+  /** Omit to keep the existing choice, or send "" to follow the conversation. */
+  compactionModel?: string;
+}
+
+export function updateCodexLocalAccessModelRules(
+  patch: CodexModelRulesPatch,
 ): Promise<CodexLocalAccessState> {
-  return await invoke("codex_local_access_update_model_rules", {
-    modelAliases,
-    excludedModels,
-  });
+  return invoke("codex_local_access_update_model_rules", { ...patch });
 }
 
 export async function updateCodexLocalAccessModelPricings(
@@ -346,6 +367,7 @@ export async function updateCodexLocalAccessRoutingOptions(payload: {
   sessionAffinityTtlMs: number;
   responsesWebsocketsEnabled: boolean;
   chatClientToolSearch: boolean;
+  chatSkipOldReasoning: boolean;
   switchNoticeMode?: import("../types/codexLocalAccess").SwitchNoticeMode;
   maxRetryCredentials: number;
   maxRetryIntervalMs: number;

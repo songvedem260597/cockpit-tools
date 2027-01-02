@@ -89,6 +89,7 @@ pub struct RoutingIdentity {
 
 #[derive(Clone, Debug)]
 pub struct ExecutionPolicy {
+    pub compaction_model: Option<String>,
     /// Internal host capability. The application always enables it; legacy
     /// capability injection remains available for migration and isolation tests.
     pub account_switch_rebuild: bool,
@@ -119,6 +120,8 @@ pub struct ExecutionPolicy {
     pub keepalive: Duration,
     pub immediate_sse: bool,
     pub websocket_connect_timeout: Duration,
+    pub websocket_connect_budget: Duration,
+    pub chat_skip_old_reasoning: bool,
     pub websocket_initial_timeout: Duration,
     pub websocket_fragment_timeout: Duration,
     pub websocket_idle_timeout: Duration,
@@ -128,6 +131,7 @@ pub struct ExecutionPolicy {
 impl Default for ExecutionPolicy {
     fn default() -> Self {
         Self {
+            compaction_model: None,
             account_switch_rebuild: true,
             open_timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(180),
@@ -150,6 +154,8 @@ impl Default for ExecutionPolicy {
             keepalive: Duration::ZERO,
             immediate_sse: false,
             websocket_connect_timeout: Duration::from_secs(30),
+            websocket_connect_budget: Duration::from_secs(60),
+            chat_skip_old_reasoning: false,
             websocket_initial_timeout: Duration::from_secs(30),
             websocket_fragment_timeout: Duration::from_secs(60),
             websocket_idle_timeout: Duration::from_secs(180),
@@ -167,8 +173,48 @@ impl ExecutionPolicy {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResponsesSearch {
+    Native,
+    Disabled,
+    /// Use a function only when the upstream has no native search support.
+    FunctionFallback,
+}
+
+/// Pool invalidation identifies one client's generation. Dial failover
+/// compares the configured binding, before the per-account loopback router.
+#[derive(PartialEq, Eq)]
+pub struct TransportIdentity {
+    pub pool: String,
+    pub proxy_binding: Option<[u8; 32]>,
+}
+
+impl TransportIdentity {
+    pub fn new(pool: String, proxy_binding: Option<[u8; 32]>) -> Arc<Self> {
+        Arc::new(Self { pool, proxy_binding })
+    }
+
+    pub fn binding_id(raw: &str) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let raw = raw.trim();
+        // HTTP/SOCKS credentials can select different exits. Retain them
+        // in the comparison only. Do not treat opaque catalog IDs as URLs.
+        if raw.split_once("://").is_some_and(|(scheme, _)| {
+            matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https" | "socks5" | "socks5h")
+        }) {
+            if let Ok(mut url) = reqwest::Url::parse(raw) {
+                url.set_fragment(None);
+                return Sha256::digest(url.as_str().trim_end_matches('/').as_bytes()).into();
+            }
+        }
+        Sha256::digest(raw.as_bytes()).into()
+    }
+}
+
 #[derive(Clone)]
 pub struct Route {
+    /// An explicit Responses declaration belongs to this attempt only.
+    pub client_tool_search: Option<ResponsesSearch>,
     /// Local observation only, never a routing instruction or a wire header.
     pub session_affinity: Option<crate::models::codex_local_access::CodexSessionAffinity>,
     pub account_id: String,
@@ -179,7 +225,7 @@ pub struct Route {
     /// Stable installation identity; independent of continuation ownership.
     pub installation_profile: Option<crate::modules::codex_api_identity::InstallationProfile>,
     /// Opaque configuration/credential digest and client generation. Never sent upstream.
-    pub transport_identity: Option<String>,
+    pub transport_identity: Option<Arc<TransportIdentity>>,
     /// SIWC authorization epoch used for this attempt; internal only.
     pub official_authorization_revision: Option<String>,
     pub official_registration_id: Option<String>,
@@ -217,6 +263,10 @@ pub enum RouteServiceTier {
 }
 
 impl Route {
+    pub(super) fn transport_pool(&self) -> Option<&str> {
+        self.transport_identity.as_ref().map(|identity| identity.pool.as_str())
+    }
+
     pub(super) fn uses_codex_session_mapping(&self) -> bool {
         self.chatgpt && !self.chatgpt_plan
     }
@@ -436,6 +486,8 @@ pub struct OfficialFallbackFailure {
 /// An explicitly configured, single-source WorkBuddy native-delegate grant.
 /// Deliberately not Debug/Serialize: the credential is passed only to the private CLI bootstrap.
 pub struct WorkbuddyDelegateSelection {
+    /// Authenticated by the official CLI itself; never pair with a desktop token.
+    pub(crate) standalone_cli: Option<std::sync::Arc<super::workbuddy_cli::Binding>>,
     pub image_generation: bool,
     pub acp_tools: crate::models::codex_local_access::AcpToolCapabilities,
     pub route: Route,
@@ -451,6 +503,13 @@ pub struct WorkbuddyDelegateSelection {
 pub type RouteCommit<'a> = BoxFuture<'a, Option<crate::models::codex_local_access::CodexSessionAffinity>>;
 
 pub trait Host: Send + Sync + 'static {
+    /// The pool may suppress a composer sample without rerouting the user's turn.
+    fn composer_prediction_allowed<'a>(
+        &'a self, _source: Option<&'a str>, _target: &'a Route,
+    ) -> BoxFuture<'a, Result<bool, ServiceError>> {
+        Box::pin(async { Ok(true) })
+    }
+
     /// Only a confirmed pool removal retires a manual choice. A paused,
     /// temporarily unavailable or incompatible member is still in the pool.
     fn thread_choice_removed<'a>(
@@ -511,11 +570,12 @@ pub trait Host: Send + Sync + 'static {
         &self,
         _account_id: &str,
         _snapshot: super::rate_limits::QuotaSnapshot,
+        _model: &str,
         _request_started: std::time::Instant,
     ) {
     }
     fn quota_request_started(&self, _account_id: &str) {}
-    fn check_quota_before_send(&self, _account_id: &str) -> Result<(), ServiceError> { Ok(()) }
+    fn check_quota_before_send(&self, _account_id: &str, _caller: &Caller, _model: &str) -> Result<(), ServiceError> { Ok(()) }
     /// Enqueue a bounded single-flight refresh; never perform I/O synchronously.
     fn request_quota_refresh(&self, _account_id: &str) {}
     /// A runtime policy notification; must not perform blocking I/O.
@@ -635,6 +695,15 @@ pub trait Host: Send + Sync + 'static {
         route: &'a Route,
     ) -> BoxFuture<'a, Result<bool, ServiceError>> {
         Box::pin(async move { Ok(route.wire_api == WireApi::Responses) })
+    }
+    /// Resolve a service-wide model ID in the authenticated caller's namespace.
+    fn scope_compaction_model<'a>(
+        &'a self,
+        _caller: &'a Caller,
+        _requested: &'a str,
+        target: &'a str,
+    ) -> BoxFuture<'a, Result<String, ServiceError>> {
+        Box::pin(async move { Ok(target.to_owned()) })
     }
     fn execution_policy(&self) -> BoxFuture<'_, Result<ExecutionPolicy, ServiceError>> {
         Box::pin(async { Ok(ExecutionPolicy::default()) })

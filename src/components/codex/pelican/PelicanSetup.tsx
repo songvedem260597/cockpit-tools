@@ -1,3 +1,5 @@
+import { PelicanAccountPicker } from './PelicanAccountPicker';
+import { parsePelicanModels, pelicanPreferenceKey, savePelicanModel, sortedPelicanModels } from './pelicanModelDefaults';
 import { PelicanProviderSetup } from './PelicanProviderSetup';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -12,7 +14,6 @@ import {
 } from '../../../services/codexPelicanService';
 import { useDurableUiSetting } from '../../../hooks/useDurableUiSetting';
 import { CODEX_PELICAN_PINNED_PROMPT_KEY, saveDurableUiSetting } from '../../../utils/durableUiSettings';
-import { isCodexApiKeyAccount, isCodexWebSessionAccount } from '../../../types/codex';
 import type { CodexWakeupModelPreset } from '../../../types/codexWakeup';
 import {
   CODEX_PELICAN_DEFAULT_PROMPT,
@@ -23,8 +24,7 @@ import {
 import { SingleSelectDropdown } from '../../SingleSelectDropdown';
 import { ModalErrorMessage, useModalErrorState } from '../../ModalErrorMessage';
 import { pelicanError } from './pelicanUtils';
-import { defaultPelicanConcurrency, parsePelicanConcurrency, pelicanAccountContext } from './pelicanSetupModel';
-import { PelicanAccountSummary } from './PelicanAccountSummary';
+import { defaultPelicanConcurrency, parsePelicanConcurrency, eligiblePelicanAccounts } from './pelicanSetupModel';
 import { PELICAN_BENCHMARKS, PELICAN_BENCHMARK_IDS, pelicanBenchmark, pelicanBenchmarkLabel, type PelicanBenchmark } from './pelicanBenchmarks';
 import { PelicanReference } from './PelicanReference';
 
@@ -46,7 +46,7 @@ export function PelicanSetup({ mask }: { mask: (value: string) => string }) {
   const [providersValid, setProvidersValid] = useState(true);
   const accounts = useCodexAccountStore((state) => state.accounts);
   const starting = useCodexPelicanStore((state) => state.starting);
-  const [selected, setSelected] = useState(() => new Set(selectedAccountIdsStore));
+  const selected = useMemo(() => new Set(selectedAccountIdsStore), [selectedAccountIdsStore]);
   const draft = useCodexPelicanStore((state) => state.draft);
   const updateDraft = useCodexPelicanStore((state) => state.updateDraft);
   const { model, effort } = draft;
@@ -59,7 +59,10 @@ export function PelicanSetup({ mask }: { mask: (value: string) => string }) {
     String(providerMode ? draft.concurrency : defaultPelicanConcurrency(selectedAccountIdsStore.length)),
   );
   const concurrencyManuallyEdited = useRef(false);
-  const [search, setSearch] = useState('');
+  const savedModel = parsePelicanModels(useDurableUiSetting(pelicanPreferenceKey(testMode)));
+  const currentEffort = fingerprintMode ? fingerprintEffort : effort;
+  const pinnedModel = savedModel.pinned;
+  const modelPinned = pinnedModel?.model === model.trim() && pinnedModel?.effort === currentEffort;
   const [presets, setPresets] = useState<CodexWakeupModelPreset[]>([]);
   const [localBusy, setBusy] = useState(false);
   const [preparingImages, setPreparingImages] = useState(false);
@@ -72,35 +75,9 @@ export function PelicanSetup({ mask }: { mask: (value: string) => string }) {
   const formRef = useRef<HTMLFormElement>(null);
   const error = useModalErrorState();
 
-  useEffect(() => {
-    setSelected(new Set(selectedAccountIdsStore));
-  }, [selectedAccountIdsStore]);
-
-  const eligible = useMemo(
-    () => accounts.filter((account) => !isCodexApiKeyAccount(account) && !isCodexWebSessionAccount(account)),
-    [accounts],
-  );
-  const choices = useMemo(
-    () => eligible.map((account) => ({
-      account,
-      context: pelicanAccountContext(account, account.id, account.email),
-    })),
-    [eligible],
-  );
-  const query = search.trim().toLowerCase();
-  const filtered = choices.filter(({ account, context }) =>
-    [account.email, ...context, ...(account.tags ?? [])].join(' ').toLowerCase().includes(query),
-  );
+  const eligible = useMemo(() => eligiblePelicanAccounts(accounts), [accounts]);
   const selectedIds = eligible.filter((account) => selected.has(account.id)).map((account) => account.id);
   const totalFingerprintTargets = selectedIds.length + providerTargets.length;
-
-  const updateSelectedAccounts = (updater: (previous: Set<string>) => Set<string>) => {
-    setSelected((previous) => {
-      const next = updater(previous);
-      setSelectedAccountIdsStore?.([...next]);
-      return next;
-    });
-  };
 
   useEffect(() => {
     if (providerMode && !fingerprintMode) return;
@@ -114,7 +91,7 @@ export function PelicanSetup({ mask }: { mask: (value: string) => string }) {
     let disposed = false;
     void getCodexWakeupState().then((state) => {
       if (disposed) return;
-      setPresets(state.model_presets);
+      setPresets(sortedPelicanModels(state.model_presets));
       // Presets are optional choices; loading them must not override the default or user input.
     }).catch((cause) => { if (!disposed) error.set(pelicanError(cause, t)); });
     return () => { disposed = true; };
@@ -223,6 +200,41 @@ export function PelicanSetup({ mask }: { mask: (value: string) => string }) {
     } catch (cause) { error.set(pelicanError(cause, t)); }
     finally { setBusy(false); }
   };
+
+  const toggleModelPin = async () => {
+    if (busy || !model.trim()) return;
+    fieldChanged();
+    setBusy(true);
+    try {
+      await savePelicanModel(testMode, 'pinned', modelPinned ? undefined : {
+        model: model.trim(), effort: currentEffort,
+      });
+    } catch {
+      error.set(t('common.quickActions.failed'));
+    } finally { setBusy(false); }
+  };
+  const presetPicker = <div className="pelican-model-options">
+    {presets.length > 0 && <SingleSelectDropdown
+      value={presets.find(preset => preset.model === model)?.id ?? ''}
+      options={presets.map(preset => ({
+        value: preset.id, label: preset.name || preset.model, title: preset.model,
+        searchText: [preset.name, preset.model].join(' '),
+      }))}
+      search={{ label: t('workspaceUi.searchModels'), emptyLabel: t('workspaceUi.noMatches') }}
+      placeholder={t('pelican.model')} ariaLabel={t('pelican.model')} disabled={busy}
+      onChange={id => {
+        const preset = presets.find(entry => entry.id === id);
+        if (!preset) return;
+        setModel(preset.model);
+        if (!fingerprintMode) setEffort(preset.default_reasoning_effort);
+        fieldChanged();
+      }}
+    />}
+    <button type="button" className="btn btn-secondary btn-sm" aria-pressed={modelPinned}
+      disabled={busy || !model.trim()} onClick={() => void toggleModelPin()}>
+      {t(modelPinned ? 'pelican.unpinModel' : 'pelican.pinModel')}
+    </button>
+  </div>;
 
   const matchedBenchmark = pelicanBenchmark(prompt);
   const currentBenchmark = customMode ? 'custom' : matchedBenchmark;
@@ -336,19 +348,7 @@ export function PelicanSetup({ mask }: { mask: (value: string) => string }) {
                   onChange={(event) => { setModel(event.target.value); fieldChanged(); }}
                 />
                 {fieldError === 'model' && <span className="pelican-field-error" role="alert">{t('pelican.required')}</span>}
-                {presets.length > 0 && (
-                  <SingleSelectDropdown
-                    value={presets.find((preset) => preset.model === model)?.id ?? ''}
-                    options={presets.map((preset) => ({ value: preset.id, label: preset.name }))}
-                    placeholder={t('pelican.model')}
-                    ariaLabel={t('pelican.model')}
-                    disabled={busy}
-                    onChange={(id) => {
-                      const preset = presets.find((entry) => entry.id === id);
-                      if (preset) { setModel(preset.model); setEffort(preset.default_reasoning_effort); fieldChanged(); }
-                    }}
-                  />
-                )}
+                {presetPicker}
               </label>
             )}
             <label>{t('pelican.effort')}
@@ -446,19 +446,7 @@ export function PelicanSetup({ mask }: { mask: (value: string) => string }) {
                   onChange={(event) => { setModel(event.target.value); fieldChanged(); }}
                 />
                 {fieldError === 'model' && <span className="pelican-field-error" role="alert">{t('pelican.required')}</span>}
-                {presets.length > 0 && (
-                  <SingleSelectDropdown
-                    value={presets.find((preset) => preset.model === model)?.id ?? ''}
-                    options={presets.map((preset) => ({ value: preset.id, label: preset.name }))}
-                    placeholder={t('pelican.model')}
-                    ariaLabel={t('pelican.model')}
-                    disabled={busy}
-                    onChange={(id) => {
-                      const preset = presets.find((entry) => entry.id === id);
-                      if (preset) { setModel(preset.model); fieldChanged(); }
-                    }}
-                  />
-                )}
+                {presetPicker}
               </label>
             )}
             <label>{t('pelican.effort')}
@@ -511,65 +499,9 @@ export function PelicanSetup({ mask }: { mask: (value: string) => string }) {
         />
       )}
 
-      {showAccountPicker && (
-        <>
-          <div className="pelican-section-heading">
-            <strong>{t('pelican.accounts')} ({selectedIds.length}/{eligible.length})</strong>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={busy || !filtered.length}
-              onClick={() => {
-                const allSelected = filtered.every(({ account }) => selected.has(account.id));
-                updateSelectedAccounts((previous) => {
-                  const next = new Set(previous);
-                  filtered.forEach(({ account }) => (allSelected ? next.delete(account.id) : next.add(account.id)));
-                  return next;
-                });
-                fieldChanged();
-              }}
-            >
-              {t('common.selectAll')}
-            </button>
-          </div>
-          <input
-            type="search"
-            value={search}
-            placeholder={t('pelican.search')}
-            aria-label={t('pelican.search')}
-            onChange={(event) => setSearch(event.target.value)}
-          />
-          <div className="pelican-account-list" data-field="accounts" tabIndex={-1} aria-invalid={fieldError === 'accounts'}>
-            {!eligible.length && <p>{t('pelican.emptyAccounts')}</p>}
-            {filtered.map(({ account, context }) => (
-              <label className="pelican-account-choice" key={account.id}>
-                <input
-                  type="checkbox"
-                  checked={selected.has(account.id)}
-                  disabled={busy}
-                  onChange={() => {
-                    updateSelectedAccounts((previous) => {
-                      const next = new Set(previous);
-                      if (next.has(account.id)) next.delete(account.id);
-                      else next.add(account.id);
-                      return next;
-                    });
-                    fieldChanged();
-                  }}
-                />
-                <span className="pelican-account-identity">
-                  <span>{mask(account.email || account.id)}</span>
-                  {context.length > 0 && <small className="pelican-account-context">{context.map(mask).join(' · ')}</small>}
-                  {account.tags?.length ? <small className="pelican-account-tags">{account.tags.join(' · ')}</small> : null}
-                </span>
-                <PelicanAccountSummary account={account} />
-              </label>
-            ))}
-          </div>
-          {fieldError === 'accounts' && <span className="pelican-field-error" role="alert">{t('pelican.selectAccounts')}</span>}
-          <p className="pelican-muted">{t('pelican.accountHelp')}</p>
-        </>
-      )}
+      {showAccountPicker && <PelicanAccountPicker accounts={eligible} selected={selected}
+        onChange={next => { setSelectedAccountIdsStore([...next]); fieldChanged(); }}
+        mask={mask} busy={busy} invalid={fieldError === 'accounts'} />}
 
       {fingerprintMode && (
         <details className="pelican-fp-advanced" open={fingerprintOptions.image || fingerprintOptions.tokenizer}>

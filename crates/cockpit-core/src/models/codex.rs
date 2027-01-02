@@ -66,6 +66,21 @@ pub struct CodexAccount {
     pub api_provider_name: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub api_supports_websockets: bool,
+    // Read the projection requirements without granting this CLI ownership of them.
+    #[serde(default, skip_serializing)]
+    pub(crate) api_wire_api: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub(crate) api_instance_access_mode: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub(crate) bound_oauth_account_id: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub(crate) api_credential_ref: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub(crate) api_credential_kind: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub(crate) upstream_grok_account_id: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub(crate) api_image_generation_account_ids: Vec<String>,
     #[serde(default)]
     pub bound_oauth_use_local_gateway: bool,
     pub user_id: Option<String>,
@@ -76,6 +91,9 @@ pub struct CodexAccount {
     pub agent_identity: Option<CodexAgentIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_name: Option<String>,
+    /// User label. An explicit empty string suppresses legacy tag fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_alias: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_structure: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -102,6 +120,9 @@ pub struct CodexAccount {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_updated_at: Option<i64>,
     pub tags: Option<Vec<String>>,
+    /// Pin only for display ordering; never affects routing or priority.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
     pub created_at: i64,
     pub last_used: i64,
 }
@@ -139,6 +160,12 @@ pub struct CodexAgentIdentity {
 /// Codex 配额数据（5小时配额 + 周配额）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodexQuota {
+    /// Observation time of each allowance in Unix milliseconds. A partial
+    /// gateway report must not move the other window's cost cutoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hourly_sampled_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_sampled_at_ms: Option<i64>,
     /// 5小时配额百分比 (0-100)
     pub hourly_percentage: i32,
     /// 5小时配额重置时间 (Unix timestamp)
@@ -196,13 +223,19 @@ pub struct CodexAuthFile {
         skip_serializing_if = "Option::is_none"
     )]
     pub agent_identity: Option<CodexAgentIdentity>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_access_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refresh: Option<serde_json::Value>, // 可以是字符串或数字
 }
 
 /// auth.json 中的 tokens 字段
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodexAuthTokens {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_provenance: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_owner_id: Option<serde_json::Value>,
     pub id_token: String,
     pub access_token: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -290,6 +323,13 @@ impl CodexAccount {
             api_provider_id: None,
             api_provider_name: None,
             api_supports_websockets: false,
+            api_wire_api: None,
+            api_instance_access_mode: None,
+            bound_oauth_account_id: None,
+            api_credential_ref: None,
+            api_credential_kind: None,
+            upstream_grok_account_id: None,
+            api_image_generation_account_ids: Vec::new(),
             bound_oauth_use_local_gateway: false,
             user_id: None,
             plan_type: None,
@@ -297,6 +337,7 @@ impl CodexAccount {
             organization_id: None,
             agent_identity: None,
             account_name: None,
+            account_alias: None,
             account_structure: None,
             account_note: None,
             auto_switch_thresholds: None,
@@ -311,6 +352,7 @@ impl CodexAccount {
             quota_error: None,
             usage_updated_at: None,
             tags: None,
+            pinned: false,
             created_at: now,
             last_used: now,
         }
@@ -354,5 +396,36 @@ impl CodexAccount {
 
     pub fn update_last_used(&mut self) {
         self.last_used = chrono::Utc::now().timestamp();
+    }
+}
+
+#[cfg(test)]
+mod pinned_tests {
+    use super::*;
+
+    #[test]
+    fn pinned_defaults_false_and_round_trips_true() {
+        let mut account = CodexAccount::new(
+            "account-1".into(),
+            "one@example.com".into(),
+            CodexTokens {
+                id_token: String::new(),
+                access_token: String::new(),
+                refresh_token: None,
+            },
+        );
+        let default_value = serde_json::to_value(&account).unwrap();
+        assert!(default_value.get("pinned").is_none());
+
+        account.pinned = true;
+        let pinned_value = serde_json::to_value(&account).unwrap();
+        assert_eq!(pinned_value["pinned"], true);
+        let decoded: CodexAccount = serde_json::from_value(pinned_value).unwrap();
+        assert!(decoded.pinned);
+
+        let mut unpinned = serde_json::to_value(&account).unwrap();
+        unpinned.as_object_mut().unwrap().remove("pinned");
+        let decoded: CodexAccount = serde_json::from_value(unpinned).unwrap();
+        assert!(!decoded.pinned);
     }
 }

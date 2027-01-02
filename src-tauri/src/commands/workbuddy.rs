@@ -134,8 +134,15 @@ pub async fn import_workbuddy_from_local(app: AppHandle) -> Result<Vec<Workbuddy
 }
 
 #[tauri::command]
-pub fn export_workbuddy_accounts(account_ids: Vec<String>) -> Result<String, String> {
-    workbuddy_account::export_accounts(&account_ids)
+pub async fn export_workbuddy_accounts(
+    account_ids: Vec<String>,
+    include_report: Option<bool>,
+) -> Result<crate::modules::account_export::Response, String> {
+    tokio::task::spawn_blocking(move || {
+        workbuddy_account::export_accounts(&account_ids)?.response(include_report.unwrap_or(false))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -180,7 +187,7 @@ pub async fn refresh_all_workbuddy_tokens(app: AppHandle) -> Result<i32, String>
     let started_at = Instant::now();
     logger::log_info("[WorkBuddy Command] 手动批量刷新开始");
 
-    let results = workbuddy_account::refresh_all_tokens().await?;
+    let results = workbuddy_account::refresh_all_tokens(false, None).await?;
     let success_count = results.iter().filter(|(_, item)| item.is_ok()).count();
     let failed_count = results.len().saturating_sub(success_count);
 

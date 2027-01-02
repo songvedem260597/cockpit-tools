@@ -7,6 +7,7 @@ export type Page =
   | 'overview'
   | 'gemini-desktop'
   | 'antigravity-usage'
+  | 'antigravity-forecast'
   | 'codex'
   | 'claude'
   | 'claude-cli'
@@ -19,6 +20,7 @@ export type Page =
   | 'grok'
   | 'codebuddy'
   | 'codebuddy-cn'
+  | 'codebuddy-cli'
   | 'qoder'
   | 'qoder-cn'
   | 'zcode'
@@ -50,6 +52,7 @@ export const MAIN_WINDOW_NAVIGABLE_PAGES: readonly Page[] = [
   'overview',
   'gemini-desktop',
   'antigravity-usage',
+  'antigravity-forecast',
   'codex',
   'claude',
   'claude-cli',
@@ -62,6 +65,7 @@ export const MAIN_WINDOW_NAVIGABLE_PAGES: readonly Page[] = [
   'grok',
   'codebuddy',
   'codebuddy-cn',
+  'codebuddy-cli',
   'qoder',
   'qoder-cn',
   'zcode',

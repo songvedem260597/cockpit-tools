@@ -1,11 +1,13 @@
-import { useModernAccounts } from './platform/AccountAppearance';
 import type { TFunction } from 'i18next';
 import type { AgQuotaDisplayItem } from '../presentation/platformAccountPresentation';
 import { formatResetTimeDisplay, getQuotaClass } from '../utils/account';
 import { useStaticCountdownNow } from '../hooks/useStaticCountdownNow';
 import { parseStaticCountdownTargetMs } from '../utils/staticCountdownClock';
 
+import { localWindowLabel, type LocalWindows } from '../hooks/useAntigravityAccountWindows';
+
 interface Props {
+  localWindows?: LocalWindows;
   items: AgQuotaDisplayItem[];
   modelItems?: AgQuotaDisplayItem[];
   isList?: boolean;
@@ -30,13 +32,13 @@ function compactResetText(fullReset: string): string {
 export function AntigravityQuotaSection({
   items,
   modelItems = [],
+  localWindows,
   isList = false,
   isNeedsReauth = false,
   nowMs,
   quotaUnsupported = false,
   t,
 }: Props) {
-  const modern = useModernAccounts();
   const fallbackTargets = nowMs == null
     ? [...items, ...modelItems].map((item) => parseStaticCountdownTargetMs(item.resetTime))
     : [];
@@ -63,6 +65,7 @@ export function AntigravityQuotaSection({
     const percentage = item?.blockedByWeekly ? undefined : item?.percentage;
     const quotaClass = percentage == null ? 'neutral' : getQuotaClass(percentage);
     const fullReset = blockedReason || (item?.resetTime ? formatResetTimeDisplay(item.resetTime, t, effectiveNowMs) : '');
+    const local = item ? localWindowLabel(item, localWindows, t) : null;
     const shortReset = blockedReason || (fullReset ? compactResetText(fullReset) : '');
 
     return (
@@ -74,7 +77,7 @@ export function AntigravityQuotaSection({
           {label}
         </span>
         <div className="ag-quota-cell-meter">
-          <div className="ag-quota-bar-track" aria-hidden="true">
+          <div className="ag-quota-bar-track" title={local?.title} aria-hidden="true">
             {percentage != null && (
               <div
                 className={`ag-quota-bar-fill ${quotaClass}`}
@@ -117,7 +120,7 @@ export function AntigravityQuotaSection({
     if (!hasShortWindow) {
       return renderCell(weekly, weeklyTitle, weeklyItem, { fullWidth: totalCells === 1 });
     }
-    if (isList || !modern) {
+    if (isList) {
       return [renderCell(short, shortTitle, shortItem), renderCell(weekly, weeklyTitle, weeklyItem)];
     }
     return (

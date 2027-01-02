@@ -1,4 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
+import { message } from '@tauri-apps/plugin-dialog';
+import { isRecentCodexSwitch } from './utils/codexDesktopLogin';
+import { useCodexAccountStore } from './stores/useCodexAccountStore';
 import { invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
 import { Bell, Boxes, Bot, LoaderCircle, Settings } from 'lucide-react';
@@ -16,6 +19,7 @@ import { useCodexQuotaSync } from './hooks/useCodexQuotaSync';
 import { useLiteAutoRefresh } from './hooks/useLiteAutoRefresh';
 import { initWakeupNotificationListener } from './utils/wakeupNotificationListener';
 
+const AntigravityQuotaForecastPage = lazy(() => import('./pages/AntigravityQuotaForecastPage'));
 const AntigravityTokenUsagePage = lazy(() =>
   import('./pages/AntigravityTokenUsagePage').then((module) => ({ default: module.AntigravityTokenUsagePage })),
 );
@@ -53,7 +57,7 @@ type LiteConfig = { language?: string; theme?: string };
 
 const PLATFORM_STORAGE_KEY = 'cockpit-lite.platform';
 const ANTIGRAVITY_PAGE_STORAGE_KEY = 'cockpit-lite.antigravity-page';
-const ANTIGRAVITY_PAGES: readonly Page[] = ['overview', 'instances', 'antigravity-usage', 'wakeup', 'verification'];
+const ANTIGRAVITY_PAGES: readonly Page[] = ['overview', 'instances', 'antigravity-usage', 'antigravity-forecast', 'wakeup', 'verification'];
 
 const LITE_SECTIONS: readonly LiteSection[] = [
   'codex',
@@ -92,6 +96,22 @@ export default function LiteApp() {
 
   useLiteAutoRefresh();
   useCodexQuotaSync();
+
+  useEffect(() => {
+    let warningOpen = false;
+    return subscribeTauriEvent<string>('codex:desktop-login-mismatch', async ({ payload }) => {
+      if (warningOpen || !isRecentCodexSwitch(useCodexAccountStore.getState().currentAccount, payload)) return;
+      warningOpen = true;
+      try {
+        await message(t('codex.switchProgress.desktopMismatchHint'), {
+          title: t('codex.switchProgress.desktopMismatch'),
+          kind: 'warning',
+        });
+      } finally {
+        warningOpen = false;
+      }
+    });
+  }, [t]);
 
   useEffect(() => {
     return subscribeTauriEvent<boolean>('window:close_requested', ({ payload }) => {
@@ -216,6 +236,9 @@ export default function LiteApp() {
           ) : null}
           {section === 'antigravity' && antigravityPage === 'antigravity-usage' ? (
             <AntigravityTokenUsagePage onNavigate={navigateAntigravity} />
+          ) : null}
+          {section === 'antigravity' && antigravityPage === 'antigravity-forecast' ? (
+            <AntigravityQuotaForecastPage onNavigate={navigateAntigravity} />
           ) : null}
           {section === 'antigravity' && antigravityPage === 'wakeup' ? (
             <WakeupTasksPage onNavigate={navigateAntigravity} />

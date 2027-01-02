@@ -1,11 +1,9 @@
 //! Local prerequisites only. Never send account credentials or contact a model.
-use super::workbuddy_delegate_runtime::discover_cli;
 use crate::modules::codex_local_access::AcpLaunchPlatform as Platform;
 use tauri::Emitter;
 
 pub(crate) fn issue(code: &str) -> Option<Platform> {
     match code {
-        "workbuddy_cli_unavailable" | "workbuddy_delegate_unsupported" => Some(Platform::Workbuddy),
         "antigravity_acp_cli_missing"
         | "antigravity_acp_cli_unavailable"
         | "antigravity_acp_http_required" => Some(Platform::Antigravity),
@@ -15,7 +13,7 @@ pub(crate) fn issue(code: &str) -> Option<Platform> {
 
 pub(super) fn message(platform: Platform) -> String {
     let key = match platform {
-        Platform::Workbuddy => "acpRuntime.workbuddy",
+        Platform::Workbuddy => "codebuddyCliLogin.runtime",
         Platform::Antigravity => "acpRuntime.antigravity",
     };
     crate::modules::i18n::translate(
@@ -27,9 +25,9 @@ pub(super) fn message(platform: Platform) -> String {
 
 async fn check(platform: Platform, force: bool) -> Result<bool, String> {
     match platform {
-        Platform::Workbuddy => tokio::task::spawn_blocking(|| discover_cli().is_ok())
-            .await
-            .map_err(|error| error.to_string()),
+        // Binding a personal login checks its own Node and CLI package.
+        // A desktop installer cannot repair a missing CLI authorization.
+        Platform::Workbuddy => Ok(true),
         Platform::Antigravity => {
             let status = crate::modules::antigravity_cli_install::status(force).await;
             match status.state.as_str() {
@@ -55,7 +53,7 @@ pub(crate) fn open_help(platform: Platform, focus: bool) {
         return;
     };
     let app_name = match platform {
-        Platform::Workbuddy => "workbuddy",
+        Platform::Workbuddy => return,
         Platform::Antigravity => "antigravity_cli",
     };
     let window = app.clone();
@@ -109,7 +107,7 @@ mod tests {
             "workbuddy_cli_unavailable",
             "workbuddy_delegate_unsupported",
         ] {
-            assert_eq!(issue(code), Some(Platform::Workbuddy));
+            assert_eq!(issue(code), None);
         }
         for code in [
             "antigravity_acp_cli_missing",

@@ -53,6 +53,11 @@ static BACKGROUND_PERMIT: LazyLock<Semaphore> =
 static QUEUE_CHANGED: LazyLock<Notify> = LazyLock::new(Notify::new);
 static BACKGROUND_EPOCH: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+pub(crate) fn scheduled_refresh_count() -> u64 {
+    *NEXT_GENERATION.lock().unwrap()
+}
+
 pub(crate) fn background_epoch() -> u64 {
     BACKGROUND_EPOCH.load(Ordering::SeqCst)
 }
@@ -128,6 +133,7 @@ pub(crate) async fn refresh_account_with_priority(
         Box::pin(crate::modules::codex_quota::refresh_account_quota_unqueued(
             &account_id,
             runtime_snapshot.as_deref(),
+            priority,
         ))
         .await
     })

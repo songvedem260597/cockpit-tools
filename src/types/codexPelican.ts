@@ -50,6 +50,7 @@ export interface FingerprintSampleSummary {
   status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | string;
   expectedCount: number;
   acceptedCount: number;
+  reasoningTokens?: number;
   lang: string;
   imageMode: boolean;
   ttftMs?: number;
@@ -158,6 +159,8 @@ export interface FingerprintArtifact {
 
 export interface FingerprintDataStatus {
   ready: boolean;
+  calibrated: boolean;
+  supportedModels: string[];
   detectorSha256?: string;
   builtAt?: string;
   modelCount?: number;

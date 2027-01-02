@@ -80,7 +80,7 @@ import * as workbuddyService from './workbuddyService';
 import * as workbuddyAiService from './workbuddyAiService';
 import * as minimaxCodeService from './minimaxCodeService';
 import type { InstanceLaunchMode } from '../types/instance';
-import type { ClaudeAccount } from '../types/claude';
+import { isClaudeDesktopOAuthAccount, normalizeClaudeAuthMode, type ClaudeAccount } from '../types/claude';
 
 const DATA_TRANSFER_SCHEMA = 'cockpit-tools.data-transfer';
 const DATA_TRANSFER_VERSION = 1;
@@ -307,7 +307,7 @@ interface AccountRegistry {
   byId: Record<PlatformId, Map<string, TransferAccountRecord>>;
 }
 
-const ACCOUNT_LOADERS: Record<PlatformId, AccountLoader> = {
+const ACCOUNT_LOADERS: Record<PlatformId, AccountLoader | null> = {
   antigravity: async () => (await accountService.listAccounts()) as unknown as TransferAccountRecord[],
   antigravity_ide: async () =>
     (await accountService.listAccounts()) as unknown as TransferAccountRecord[],
@@ -323,6 +323,7 @@ const ACCOUNT_LOADERS: Record<PlatformId, AccountLoader> = {
   cursor: async () => (await cursorService.listCursorAccounts()) as unknown as TransferAccountRecord[],
   grok: async () => (await grokService.listGrokAccounts()) as unknown as TransferAccountRecord[],
   codebuddy: async () => (await codebuddyService.listCodebuddyAccounts()) as unknown as TransferAccountRecord[],
+  codebuddy_cli: null, // Independent CLI homes are not part of desktop account transfers.
   codebuddy_cn: async () =>
     (await codebuddyCnService.listCodebuddyCnAccounts()) as unknown as TransferAccountRecord[],
   qoder: async () => (await qoderService.listQoderAccounts()) as unknown as TransferAccountRecord[],
@@ -403,6 +404,9 @@ function firstLegacySample(value: unknown): Record<string, unknown> | null {
   if (Array.isArray(value)) {
     return value.find((item) => isRecord(item)) ?? null;
   }
+  if (isRecord(value) && Array.isArray(value.accounts)) {
+    return value.accounts.find((item) => isRecord(item)) ?? null;
+  }
   return isRecord(value) ? value : null;
 }
 
@@ -439,11 +443,19 @@ function buildAccountRegistry(
 async function loadAccountRegistry(): Promise<AccountRegistry> {
   const entries: Array<readonly [PlatformId, TransferAccountRecord[]]> = [];
   for (const platform of ALL_PLATFORM_IDS) {
-    const accounts = await ACCOUNT_LOADERS[platform]();
+    const load = ACCOUNT_LOADERS[platform];
+    if (!load) continue;
+    const accounts = await load();
     entries.push([platform, accounts] as const);
   }
 
   return buildAccountRegistry(entries);
+}
+
+function claudeIdentityKind(account: TransferAccountRecord) {
+  if (isClaudeDesktopOAuthAccount(account as unknown as ClaudeAccount)) return 'desktop_oauth';
+  const mode = normalizeClaudeAuthMode(normalizeString(account.auth_mode));
+  return mode === 'setup_token' ? 'oauth' : mode;
 }
 
 function buildAccountRef(platform: PlatformId, account: TransferAccountRecord): DataTransferAccountRef | null {
@@ -472,6 +484,18 @@ function buildAccountRef(platform: PlatformId, account: TransferAccountRecord): 
       ref.apiBaseUrl = normalizeString(account.api_base_url) ?? undefined;
       ref.apiProviderId = normalizeString(account.api_provider_id) ?? undefined;
       ref.apiProviderName = normalizeString(account.api_provider_name) ?? undefined;
+      break;
+    case 'claude_manager':
+      ref.loginProvider = claudeIdentityKind(account);
+      if (ref.loginProvider === 'api_key' || ref.loginProvider === 'desktop_gateway') {
+        // These IDs are derived from the credential and endpoint by the store.
+        ref.authId = account.id;
+      }
+      ref.email = normalizeString(account.email) ?? undefined;
+      ref.accountId = normalizeString(account.account_uuid) ?? undefined;
+      ref.organizationId = normalizeString(account.organization_uuid) ?? undefined;
+      ref.apiProviderId = normalizeString(account.api_provider_id) ?? undefined;
+      ref.apiBaseUrl = normalizeString(account.api_base_url) ?? undefined;
       break;
     case 'zed':
       ref.email = normalizeString(account.email) ?? undefined;
@@ -567,6 +591,30 @@ function scoreAccountRef(ref: DataTransferAccountRef, account: TransferAccountRe
       addStringScore(ref.apiProviderId, account.api_provider_id, 8);
       addStringScore(ref.apiBaseUrl, account.api_base_url, 6);
       break;
+    case 'claude_manager':
+      if (ref.loginProvider && ref.loginProvider !== claudeIdentityKind(account)) return 0;
+      if (ref.authId) return ref.authId === account.id ? 32 : 0;
+      if (ref.accountId && account.account_uuid && !stringEquals(ref.accountId, account.account_uuid)) {
+        return 0;
+      }
+      if (
+        ref.organizationId &&
+        account.organization_uuid &&
+        !stringEquals(ref.organizationId, account.organization_uuid)
+      ) {
+        return 0;
+      }
+      if (ref.email && account.email && !stringEquals(ref.email, account.email)) {
+        return 0;
+      }
+      // Provider metadata is shared by many users. Require a member match first.
+      addStringScore(ref.accountId, account.account_uuid, 24);
+      addStringScore(ref.email, account.email, 10);
+      if (score <= 0) return 0;
+      addStringScore(ref.apiProviderId, account.api_provider_id, 8);
+      addStringScore(ref.apiBaseUrl, account.api_base_url, 6);
+      addStringScore(ref.organizationId, account.organization_uuid, 12);
+      break;
     case 'zed':
       addStringScore(ref.userId, account.user_id, 24);
       addStringScore(ref.githubLogin, account.github_login, 14);
@@ -654,6 +702,8 @@ function resolveAccountRef(
 
   return bestId;
 }
+
+export { buildAccountRef, scoreAccountRef, resolveAccountRef, buildAccountRegistry };
 
 function mapAccountIdsToRefs(
   platform: PlatformId,
@@ -1070,7 +1120,7 @@ async function exportConfigBundle(registry: AccountRegistry): Promise<DataTransf
     (async () => {
       const entries: Array<[string, ExportedAccountGroup[]]> = [];
       for (const platform of ALL_PLATFORM_IDS) {
-        if (platform === 'antigravity' || platform === 'antigravity_ide' || platform === 'codex' || !isAccountPlatform(platform)) {
+        if (platform === 'antigravity' || platform === 'antigravity_ide' || platform === 'codex' || !isAccountPlatform(platform) || !ACCOUNT_LOADERS[platform]) {
           continue;
         }
         const groups = await getPlatformGroups(platform);
@@ -1409,6 +1459,7 @@ function detectLegacyPlatform(value: unknown): PlatformId | null {
     return 'zcode';
   }
   if ('uid' in sample || 'enterprise_id' in sample || 'dosage_notify_code' in sample) {
+    if (stringContains(sample.domain, 'workbuddy.ai')) return 'workbuddy_ai';
     if (stringContains(sample.domain, 'workbuddy')) return 'workbuddy';
     if (stringContains(sample.domain, 'minimax')) return 'minimaxcode';
     if (stringContains(sample.domain, 'codebuddy.cn')) return 'codebuddy_cn';

@@ -222,9 +222,32 @@ async fn native_run_model_provider_chat_test(
         ] {
             builder = add_model_provider_test_header(builder, name, value);
         }
-        let response = builder.json(&json!({"model":client_model,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":request.prompt}]}],"instructions":"","stream":true,"store":false,"max_output_tokens":256,
-            "metadata":{"agtools_source":"codex_model_provider_batch_test","agtools_test_run_id":request.run_id,"agtools_provider_id":request.provider_id,"agtools_provider_name":request.provider_name,"agtools_provider_api_key_id":request.api_key_id,"agtools_provider_api_key_name":request.api_key_name,"agtools_wire_api":request.wire_api,"agtools_test_model":request.model_id,"agtools_client_model":client_model,"agtools_client_request_id":client_request_id}}))
-            .send().await.map_err(|error|format!("Native provider test failed: {error}"))?;
+        let mut body = json!({
+            "model": client_model,
+            "input": [{
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": request.prompt}]
+            }],
+            "instructions": "", "stream": true, "store": false, "max_output_tokens": 256,
+        });
+        // Native Responses upstreams may reject metadata. The local request
+        // headers already identify this probe, so do not inject it there.
+        if model_provider_test_uses_provider_gateway(&request) {
+            body["metadata"] = json!({
+                "agtools_source": "codex_model_provider_batch_test",
+                "agtools_test_run_id": request.run_id,
+                "agtools_provider_id": request.provider_id,
+                "agtools_provider_name": request.provider_name,
+                "agtools_provider_api_key_id": request.api_key_id,
+                "agtools_provider_api_key_name": request.api_key_name,
+                "agtools_wire_api": request.wire_api,
+                "agtools_test_model": request.model_id,
+                "agtools_client_model": client_model,
+                "agtools_client_request_id": client_request_id,
+            });
+        }
+        let response = builder.json(&body).send().await
+            .map_err(|error| format!("Native provider test failed: {error}"))?;
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.map_err(|error| error.to_string())?;
@@ -351,8 +374,8 @@ async fn native_start_profile_listener(
     host.profile_dir = Some(profile.to_path_buf());
     let host = Arc::new(host);
     let source = Arc::downgrade(&host);
-    let handle = native_api::start(
-        address, host, native_profile_identity_path(profile, runtime_id)?, options,
+    let handle = native_api::start_with_acp(
+        address, host, native_profile_identity_path(profile, runtime_id)?, options, Some(collection),
     ).await?;
     Ok((handle, source))
 }
@@ -465,8 +488,9 @@ async fn native_ensure_provider_profile(
                         official_catalog_json_for_provider_gateway(account)?.as_deref(),
                         Some(account),
                     )?;
+                } else {
+                    codex_account::reapply_experimental_model_policy_if_enabled(profile)?;
                 }
-                codex_account::reapply_experimental_model_policy_if_enabled(profile)?;
                 reapply_deepseek_profile_config_overrides(profile, account)?;
                 prepare_provider_gateway_web_search(profile, account)?;
                 if !crate::modules::codex_remote_service::is_known_account(account)

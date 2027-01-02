@@ -42,7 +42,7 @@ type NotificationOptions = {
   actionErrorDetails?: string;
   downloadUrl?: string;
   onPrimaryAction?: () => Promise<void> | void;
-  onRestartUpdate?: () => Promise<void>;
+  onRestartUpdate?: () => Promise<void | false>;
   onSkipUpdate?: () => Promise<void> | void;
 };
 
@@ -51,7 +51,6 @@ function notification(optionsOrState: 'installing' | 'ready' | NotificationOptio
     ? { actionState: optionsOrState }
     : optionsOrState;
   let closeCount = 0;
-  let pressEscape: (() => void) | undefined;
   const openedUrls: string[] = [];
   const icon = () => null;
   const component = loadHookModule(new URL('./UpdateNotification.tsx', import.meta.url), {
@@ -63,14 +62,10 @@ function notification(optionsOrState: 'installing' | 'ready' | NotificationOptio
         openedUrls.push(url);
       },
     },
-    '../hooks/useEscClose': {
-      useEscClose(visible: boolean, onClose: () => void) {
-        pressEscape = visible ? onClose : undefined;
-      },
-    },
     '../utils/updaterReleaseNotes': { prependUpdaterReleaseHighlights: () => '' },
   });
   const props = {
+    visible: true,
     actionState: options.actionState,
     actionVersion: '1.5.11',
     requiresInstall: options.requiresInstall,
@@ -98,7 +93,15 @@ function notification(optionsOrState: 'installing' | 'ready' | NotificationOptio
     buttonByText(text: string) {
       return findButtonByText(component.flush(), text);
     },
-    escape() { pressEscape?.(); },
+    escape() { component.flush()?.props.children.props.onDismiss?.(); },
+    setVisible(visible: boolean) { props.visible = visible; return component.flush(); },
+    showManualFallback(downloadUrl: string) {
+      props.actionState = 'available';
+      props.manualDownloadOnly = true;
+      props.actionError = 'update_notification.installPathUnavailable';
+      props.updateInfo.download_url = downloadUrl;
+      component.flush();
+    },
     closeCount: () => closeCount,
     openedUrls: () => openedUrls,
     unmount() { component.unmount(); },
@@ -153,6 +156,27 @@ test('manualDownloadOnly opens the release URL and closes without invoking in-ap
   dialog.unmount();
 });
 
+test('declined Windows pre-install check unlocks the dialog and offers only the release page', async () => {
+  const release = 'https://github.com/jlcodes99/cockpit-tools/releases/tag/v1.5.11';
+  const dialog = notification({
+    actionState: 'ready',
+    requiresInstall: true,
+    downloadUrl: 'https://example.invalid/old-setup.exe',
+    onRestartUpdate: async () => false as const,
+  });
+  await dialog.button('btn btn-primary').onClick();
+  dialog.showManualFallback(release);
+  assert.equal(dialog.button('modal-close').disabled, false);
+  assert.equal(dialog.buttonByText('update_notification.restartNow'), undefined);
+  assert.equal(dialog.buttonByText('update_notification.retryDownload'), undefined);
+  const download = dialog.buttonByText('update_notification.action');
+  assert.ok(download);
+  await download.onClick();
+  assert.deepEqual(dialog.openedUrls(), [release]);
+  assert.equal(dialog.closeCount(), 1);
+  dialog.unmount();
+});
+
 test('install failure exposes Retry Download and fallback Download Now with Escape enabled', async () => {
   let primaryActionCount = 0;
   const dialog = notification({
@@ -203,6 +227,18 @@ test('post-install relaunch failure keeps Restart CTA and unlocks Escape if retr
 
   assert.equal(restartAttempts, 1);
   assert.equal(dialog.button('modal-close').disabled, false);
+  dialog.escape();
+  assert.equal(dialog.closeCount(), 1);
+  dialog.unmount();
+});
+
+test('a hidden update retains its action state without leaving a keyboard or scroll barrier', () => {
+  const dialog = notification('ready');
+  assert.equal(dialog.setVisible(false), null);
+  dialog.escape();
+  assert.equal(dialog.closeCount(), 0);
+  dialog.setVisible(true);
+  assert.ok(dialog.buttonByText('update_notification.restartNow'));
   dialog.escape();
   assert.equal(dialog.closeCount(), 1);
   dialog.unmount();

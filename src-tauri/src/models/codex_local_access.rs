@@ -423,6 +423,10 @@ fn default_websocket_connect_timeout_ms() -> u64 {
     30 * 1000
 }
 
+fn default_websocket_connect_budget_ms() -> u64 {
+    60 * 1000
+}
+
 fn default_websocket_initial_message_timeout_ms() -> u64 {
     30 * 1000
 }
@@ -496,6 +500,8 @@ pub struct CodexLocalAccessTimeouts {
     pub sidecar_stream_keepalive_seconds: u16,
     #[serde(default = "default_websocket_connect_timeout_ms")]
     pub websocket_connect_timeout_ms: u64,
+    #[serde(default = "default_websocket_connect_budget_ms")]
+    pub websocket_connect_budget_ms: u64,
     #[serde(default = "default_websocket_initial_message_timeout_ms")]
     pub websocket_initial_message_timeout_ms: u64,
     #[serde(default = "default_websocket_fragment_timeout_ms")]
@@ -534,6 +540,7 @@ impl Default for CodexLocalAccessTimeouts {
             sidecar_stream_open_max_attempts: default_sidecar_stream_open_max_attempts(),
             sidecar_stream_keepalive_seconds: default_sidecar_stream_keepalive_seconds(),
             websocket_connect_timeout_ms: default_websocket_connect_timeout_ms(),
+            websocket_connect_budget_ms: default_websocket_connect_budget_ms(),
             websocket_initial_message_timeout_ms: default_websocket_initial_message_timeout_ms(),
             websocket_fragment_timeout_ms: default_websocket_fragment_timeout_ms(),
             websocket_idle_timeout_ms: default_websocket_idle_timeout_ms(),
@@ -791,6 +798,8 @@ pub const CODEX_CAPABILITY_IDS: &[&str] = &[
     "custom",
     "namespace",
     "tool_search_client",
+    "responses_tool_search",
+    "code_mode_only",
     "tool_search",
     "web_search",
     "image_generation",
@@ -869,6 +878,73 @@ impl Default for CodexLocalAccessMultiAgentConfig {
             compat_models: Vec::new(),
         }
     }
+}
+
+/// Resource policy for the shared WorkBuddy and Antigravity session manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexAcpLimits {
+    pub max_resident: u16,
+    pub max_concurrent: u16,
+    /// Zero means no platform-specific cap; the shared limit still applies.
+    pub workbuddy_max_concurrent: u16,
+    pub antigravity_max_concurrent: u16,
+    pub workbuddy_idle_minutes: u16,
+    pub antigravity_idle_minutes: u16,
+}
+
+impl Default for CodexAcpLimits {
+    fn default() -> Self {
+        Self {
+            max_resident: 8,
+            max_concurrent: 8,
+            workbuddy_max_concurrent: 0,
+            antigravity_max_concurrent: 0,
+            workbuddy_idle_minutes: 15,
+            antigravity_idle_minutes: 60,
+        }
+    }
+}
+
+impl CodexAcpLimits {
+    pub(crate) fn is_valid(&self) -> bool {
+        (1..=64).contains(&self.max_resident)
+            && (1..=self.max_resident).contains(&self.max_concurrent)
+            && self.workbuddy_max_concurrent <= 64
+            && self.antigravity_max_concurrent <= 64
+            && self.workbuddy_idle_minutes <= 60
+            && self.antigravity_idle_minutes <= 60
+    }
+
+    // An invalid optional section must not quarantine the entire account pool.
+    // Command input is deserialized strictly and validated before writing.
+    pub(crate) fn from_stored(value: &serde_json::Value) -> Option<Self> {
+        Self::deserialize(value).ok().filter(Self::is_valid)
+    }
+}
+
+fn deserialize_acp_limits<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<CodexAcpLimits, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(CodexAcpLimits::from_stored(&value).unwrap_or_else(|| {
+        crate::modules::logger::log_codex_api_warn(
+            "本地接入的 ACP 限制配置无效，本次使用默认值，保留原配置直到重新保存该设置",
+        );
+        CodexAcpLimits::default()
+    }))
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexAcpStatus {
+    pub limits: CodexAcpLimits,
+    pub running: bool,
+    pub resident: usize,
+    pub executing: usize,
+    pub waiting: usize,
+    pub releasable: usize,
+    pub released: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1013,6 +1089,8 @@ pub struct CodexLocalAccessCollection {
     pub capability_fallback: CodexLocalAccessCapabilityFallbackConfig,
     #[serde(default)]
     pub multi_agent: CodexLocalAccessMultiAgentConfig,
+    #[serde(default, deserialize_with = "deserialize_acp_limits")]
+    pub acp_limits: CodexAcpLimits,
     /// Marks the one-time switch to the native default. Later user choices survive upgrades.
     #[serde(default)]
     pub native_gateway_default_migrated: bool,
@@ -1038,6 +1116,9 @@ pub struct CodexLocalAccessCollection {
     pub account_concurrency_limits: HashMap<String, u16>,
     #[serde(default)]
     pub model_aliases: Vec<CodexLocalAccessModelAlias>,
+    /// Public model ID for Codex summaries on the native gateway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_model: Option<String>,
     /// 仅实例供应商网关使用：不把模型别名写进 sidecar 的 `oauth-model-alias`。
     /// 该别名只用于把对话请求改写到 API Key 供应商；写进 OAuth 通道会把经 ChatGPT 账号
     /// 执行的请求（例如生图转发）改成上游模型名，被 ChatGPT 后端以「不支持该模型」拒绝。
@@ -1062,6 +1143,8 @@ pub struct CodexLocalAccessCollection {
     /// Opt in to the native Chat adapter's local tool discovery bridge.
     #[serde(default)]
     pub chat_client_tool_search: bool,
+    #[serde(default)]
+    pub chat_skip_old_reasoning: bool,
     /// Zero (including older configurations without this field) uses the eligible pool.
     #[serde(default)]
     pub max_retry_credentials: u16,
@@ -1255,6 +1338,8 @@ pub struct CodexLocalAccessUsageTrendPoint {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexLocalAccessAccountWindowQuery {
+    #[serde(default)]
+    pub sample_at: Option<i64>,
     pub account_id: String,
     pub window_key: String,
     pub start_at: i64,
@@ -1264,6 +1349,7 @@ pub struct CodexLocalAccessAccountWindowQuery {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexLocalAccessAccountWindowStats {
+    pub sample_cost_usd: Option<f64>,
     pub account_id: String,
     pub window_key: String,
     pub request_count: u64,
@@ -1630,6 +1716,8 @@ pub struct CodexSessionAffinity {
 #[serde(rename_all = "camelCase")]
 pub struct CodexLocalAccessRequestAttempt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_failover: Option<crate::modules::codex_native_api::diagnostics::QuotaFailover>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_outcome: Option<crate::modules::codex_native_api::diagnostics::ClientOutcome>,
     /// Derived for the local detail dialog only, never part of request storage.
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
@@ -1866,6 +1954,8 @@ pub struct CodexLocalAccessProfileAttachment {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexLocalAccessState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workbuddy_cli: Option<WorkbuddyCliStatus>,
     pub project_state_deferred: bool,
     /// Only set on the activation response. The service and profile were already switched.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1900,6 +1990,69 @@ pub struct CodexLocalAccessState {
     #[serde(default)]
     pub recovery_suppressed_account_ids: Vec<String>,
     pub quota_reserve_status: Option<CodexLocalAccessQuotaReserveStatus>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkbuddyCliStatus {
+    // Retain the original one-profile status for existing clients.
+    pub member_id: Option<String>,
+    pub in_pool: bool,
+    pub version: Option<String>,
+    pub setup_error: Option<&'static str>,
+    pub members: Vec<WorkbuddyCliMemberStatus>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkbuddyCliMemberStatus {
+    pub member_id: String,
+    pub in_pool: bool,
+    pub setup_error: Option<&'static str>,
+    pub credits: WorkbuddyCliCredits,
+}
+
+/// Only the recognized credit categories and their numeric billing facts
+/// cross the UI boundary. Never forward provider package names or raw rows.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkbuddyCliCreditGroup {
+    pub kind: &'static str,
+    pub remaining: f64,
+    pub total: Option<f64>,
+    pub reset_at_ms: Option<i64>,
+    pub expires_at_ms: Option<i64>,
+}
+
+/// The desktop OAuth account is a separate source.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkbuddyCliCredits {
+    /// Per-profile sequence for ordering command replies, events and polls.
+    pub revision: u64,
+    pub queued: bool,
+    /// Authentication failures on the inference channel affect eligibility;
+    /// a billing-only permission denial does not.
+    #[serde(skip)]
+    pub login_unavailable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_type: Option<String>,
+    pub remaining: Option<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<WorkbuddyCliCreditGroup>,
+    pub expiring_24h: Option<f64>,
+    pub next_expiry_at: Option<i64>,
+    pub updated_at: Option<i64>,
+    pub stale: bool,
+    pub refreshing: bool,
+    pub error: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkbuddyCliCreditRow {
+    pub member_id: String,
+    pub credits: WorkbuddyCliCredits,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

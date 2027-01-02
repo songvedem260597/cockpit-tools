@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { AlarmClock, BarChart3, Layers, ShieldCheck, UserRound } from 'lucide-react';
+import { AlarmClock, BarChart3, CalendarRange, Layers, ShieldCheck, UserRound } from 'lucide-react';
 import type { Page } from '../types/navigation';
 import { AntigravityIcon } from './icons/AntigravityIcon';
 
@@ -19,6 +19,7 @@ export function OverviewTabsHeader({ active, onNavigate, subtitle, title }: Prop
     { key: 'overview', label: t('overview.title', 'Tổng quan tài khoản'), icon: <UserRound className="tab-icon" /> },
     { key: 'instances', label: t('instances.title', 'Nhiều phiên bản'), icon: <Layers className="tab-icon" /> },
     { key: 'antigravity-usage', label: t('antigravityTokenUsage.tab', 'Mức sử dụng'), icon: <BarChart3 className="tab-icon" /> },
+    { key: 'antigravity-forecast', label: t('antigravityTokenUsage.forecast.tab'), icon: <CalendarRange className="tab-icon" /> },
     { key: 'wakeup', label: t('wakeup.title', 'Nhiệm vụ đánh thức'), icon: <AlarmClock className="tab-icon" /> },
     { key: 'verification', label: t('wakeup.verification.title', 'Yêu cầu xác minh'), icon: <ShieldCheck className="tab-icon" /> },
   ];

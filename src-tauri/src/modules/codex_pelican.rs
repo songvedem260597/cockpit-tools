@@ -1,4 +1,4 @@
-//! User-triggered, account-isolated HTML generation. No startup work or automatic retries.
+//! Account-isolated manual tests and opt-in scheduled checks.
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -9,10 +9,12 @@ use tokio::sync::{watch, Notify, Semaphore};
 
 #[path = "codex_pelican_store.rs"]
 mod store;
+#[path = "codex_pelican_monitor.rs"]
+pub mod monitor;
 #[path = "codex_pelican_provider.rs"]
 mod provider;
 pub use provider::{
-    list_targets as provider_targets, ProviderSource, ProviderTarget, ProviderTargetInfo,
+    list_targets as provider_targets, ProviderSource, ProviderTarget,
 };
 
 #[path = "codex_pelican_fingerprint_types.rs"]

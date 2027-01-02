@@ -4,7 +4,7 @@ use super::{
     run_store::{error, RunStore},
     CodexWakeupStaggerProgress, CodexWakeupState, CodexWakeupTask,
 };
-use crate::models::codex::CodexQuota;
+use crate::models::codex::{CodexAccount, CodexQuota};
 use crate::modules::{codex_account, codex_wakeup_scheduler};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
@@ -158,6 +158,26 @@ fn follower_gate(q: &CodexQuota, updated: i64, now: i64) -> ItemGate {
     ItemGate::Ready
 }
 
+fn stagger_account_gate(account: &CodexAccount, pos: u32, now: i64) -> ItemGate {
+    if codex_account::is_account_background_auth_blocked(account) {
+        return ItemGate::Skip("skipped_auth_required");
+    }
+    if pos == 0 {
+        return if account
+            .quota
+            .as_ref()
+            .is_none_or(|q| blocked_until(q, now).is_some())
+        {
+            ItemGate::Defer
+        } else {
+            ItemGate::Ready
+        };
+    }
+    account.quota.as_ref().map_or(ItemGate::Ready, |q| {
+        follower_gate(q, account.usage_updated_at.unwrap_or(0), now)
+    })
+}
+
 #[derive(Default, PartialEq, Clone)]
 struct Anchor {
     consumed: i64,
@@ -195,6 +215,51 @@ impl Anchor {
         Ok(())
     }
 
+    fn observe_early_reset(
+        &mut self,
+        db: &Connection,
+        task: &CodexWakeupTask,
+        q: &CodexQuota,
+        now: i64,
+        manual: bool,
+    ) -> rusqlite::Result<()> {
+        let Some(event) = q.early_primary_reset else {
+            return Ok(());
+        };
+        // The app may have slept past the original deadline.
+        if self.primary == Some(event.previous_reset_at) {
+            self.primary = None;
+        }
+        if event.observed_at <= self.consumed.max(task.created_at)
+            || event.observed_at > now
+            || task.schedule.quota_reset_window.as_deref() == Some("secondary_window")
+        {
+            return Ok(());
+        }
+        // A manual start or the anchor's own preflight can cover this reset.
+        // Only use task-wide history before the first staggered round. Later
+        // last_run_at values can come from followers, not the anchor itself.
+        let covered = manual
+            || db
+                .query_row(
+                    "SELECT i.dispatched_at FROM stagger_rounds r
+                     JOIN stagger_items i ON i.round_id=r.round_id AND i.position=0
+                     WHERE r.task_id=?1 AND r.anchor_account_id=?2
+                     ORDER BY r.anchor_reset_at DESC LIMIT 1",
+                    params![task.id, task.account_ids[0]],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .unwrap_or(task.last_run_at)
+                .is_some_and(|sent| sent >= event.observed_at);
+        if covered {
+            self.consumed = event.observed_at;
+        } else {
+            self.primary = Some(event.observed_at);
+        }
+        Ok(())
+    }
+
     // Keep an elapsed reset through quota refresh, delay and blocking windows.
     // Of multiple overdue observations only the newest may open a round.
     fn observe(&mut self, task: &CodexWakeupTask, q: &CodexQuota, now: i64) -> Option<(i64, i64)> {
@@ -206,7 +271,7 @@ impl Anchor {
         for (saved, observed, enabled) in [
             (
                 &mut self.primary,
-                q.hourly_reset_time,
+                q.scheduled_primary_reset(),
                 window != Some("secondary_window") && q.hourly_window_present != Some(false),
             ),
             (
@@ -258,6 +323,9 @@ pub(in crate::modules) fn next_run_at(task: &CodexWakeupTask, now: i64) -> Optio
     let quota = codex_account::load_account(&task.account_ids[0])?.quota?;
     let db = super::run_store().ok()?.open().ok()?;
     let mut anchor = Anchor::read(&db, task).ok()?;
+    anchor
+        .observe_early_reset(&db, task, &quota, now, false)
+        .ok()?;
     let (_, planned) = anchor.observe(task, &quota, now)?;
     Some(effective_due(
         planned,
@@ -420,6 +488,7 @@ fn advance_anchor(
 ) -> rusqlite::Result<()> {
     let mut anchor = Anchor::read(db, task)?;
     let before = anchor.clone();
+    anchor.observe_early_reset(db, task, q, now, false)?;
     if let Some((reset, planned)) = anchor.observe(task, q, now).filter(|(_, due)| *due <= now) {
         let seconds = interval(task);
         let first = effective_due(planned, last_dispatch(db, task)?, seconds);
@@ -485,7 +554,7 @@ fn claim_one(
         ItemGate::Ready => {}
         ItemGate::Defer => return Ok(None),
         ItemGate::Skip(code) => {
-            if pos > 0 {
+            if pos > 0 || code == "skipped_auth_required" {
                 db.execute(
                     "UPDATE stagger_items SET status='skipped',result_code=?3
                             WHERE round_id=?1 AND position=?2 AND status='pending'",
@@ -508,6 +577,28 @@ fn claim_one(
     Ok((changed == 1).then_some(Claim { id, account_id }))
 }
 
+// The saved reset schedules the whole round even if its first account can
+// no longer authenticate. Gate each dispatch separately, including position 0.
+fn claim_due_account(
+    db: &Connection,
+    task: &CodexWakeupTask,
+    anchor: Option<&CodexAccount>,
+    now: i64,
+) -> Result<Option<Claim>, String> {
+    if let Some(quota) = anchor.and_then(|account| account.quota.as_ref()) {
+        advance_anchor(db, task, quota, now).map_err(error)?;
+    }
+    claim_one(db, task, now, |pos, id| {
+        if pos == 0 {
+            return Ok(anchor.map_or(ItemGate::Defer, |account| stagger_account_gate(account, 0, now)));
+        }
+        let Some(account) = codex_account::load_account_checked(id)? else {
+            return Ok(ItemGate::Skip("skipped_account_deleted"));
+        };
+        Ok(stagger_account_gate(&account, pos, now))
+    })
+}
+
 pub(in crate::modules) fn tick(task_id: &str) -> Result<Tick, String> {
     let _lock = super::TASKS_LOCK.lock().map_err(|_| "CODEX_WAKEUP_LOCK")?;
     let _file = super::task_state::lock_task_state()?;
@@ -520,31 +611,13 @@ pub(in crate::modules) fn tick(task_id: &str) -> Result<Tick, String> {
         return Ok(Tick::Idle);
     };
     let anchor = codex_account::load_account_checked(&task.account_ids[0])?;
-    let quota = anchor.as_ref().and_then(|a| a.quota.as_ref());
     let now = super::now_ts();
     let mut db = super::run_store()?.open()?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(error)?;
     recover(&tx, task_id).map_err(error)?;
-    if let Some(q) = quota {
-        advance_anchor(&tx, task, q, now).map_err(error)?;
-    }
-    let claim = claim_one(&tx, task, now, |pos, id| {
-        if pos == 0 {
-            return Ok(if quota.is_none_or(|q| blocked_until(q, now).is_some()) {
-                ItemGate::Defer
-            } else {
-                ItemGate::Ready
-            });
-        }
-        let Some(account) = codex_account::load_account_checked(id)? else {
-            return Ok(ItemGate::Skip("skipped_account_deleted"));
-        };
-        Ok(account.quota.as_ref().map_or(ItemGate::Ready, |q| {
-            follower_gate(q, account.usage_updated_at.unwrap_or(0), now)
-        }))
-    })?;
+    let claim = claim_due_account(&tx, task, anchor.as_ref(), now)?;
     let outcome = if let Some(claim) = claim {
         let claimed = super::task_state::claim_in_state(&mut state, task_id, None, true, now)
             .ok_or_else(super::cancelled_error)?;
@@ -606,6 +679,7 @@ fn start_manual_round_in(
     if let Some(q) = quota {
         let mut anchor = Anchor::read(db, task)?;
         let before = anchor.clone();
+        anchor.observe_early_reset(db, task, q, now, true)?;
         if let Some((reset, _)) = anchor.observe(task, q, now).filter(|(_, due)| *due <= now) {
             anchor.consumed = anchor.consumed.max(reset);
             anchor.observe(task, q, now);
@@ -699,6 +773,33 @@ pub(in crate::modules) fn finish_claim(claim: &Claim, success: bool) -> Result<(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(error)?;
     finish(&tx, &claim.id, success).map_err(error)?;
+    tx.commit().map_err(error)
+}
+
+fn skip_dispatched(db: &Connection, claim_id: &str, code: &str) -> rusqlite::Result<()> {
+    let round = db
+        .query_row(
+            "SELECT round_id FROM stagger_items WHERE claim_id=?1 AND status='dispatching'",
+            [claim_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    if let Some(round) = round {
+        db.execute(
+            "UPDATE stagger_items SET status='skipped',result_code=?2 WHERE claim_id=?1 AND status='dispatching'",
+            params![claim_id, code],
+        )?;
+        complete(db, &round)?;
+    }
+    Ok(())
+}
+
+pub(in crate::modules) fn skip_claim(claim: &Claim, code: &str) -> Result<(), String> {
+    let mut db = super::run_store()?.open()?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(error)?;
+    skip_dispatched(&tx, &claim.id, code).map_err(error)?;
     tx.commit().map_err(error)
 }
 
@@ -1051,6 +1152,95 @@ mod tests {
     }
 
     #[test]
+    fn delayed_early_reset_survives_restart_and_keeps_the_next_real_reset() {
+        let (_dir, store) = store();
+        let mut t = task();
+        t.schedule.quota_reset_delay_minutes = Some(1);
+        let mut q = quota(18100);
+        q.early_primary_reset = Some(crate::models::codex::CodexEarlyPrimaryReset {
+            observed_at: 100,
+            previous_reset_at: 200,
+        });
+        let db = store.open().unwrap();
+        advance_anchor(&db, &t, &quota(200), 90).unwrap();
+        advance_anchor(&db, &t, &q, 159).unwrap();
+        assert!(claim(&db, &t, 159).is_none());
+        drop(db);
+        let db = store.open().unwrap();
+        advance_anchor(&db, &t, &q, 160).unwrap();
+        assert_eq!(send(&db, &t, 160, true), "z");
+        let first = progress(&db, &t).unwrap().unwrap();
+        q.hourly_reset_time = Some(200);
+        advance_anchor(&db, &t, &q, 260).unwrap();
+        assert_eq!(progress(&db, &t).unwrap().unwrap(), first);
+        assert_eq!(send(&db, &t, 760, true), "b");
+        advance_anchor(&db, &t, &quota(18100), 18160).unwrap();
+        assert_eq!(send(&db, &t, 18160, true), "z");
+        assert_eq!(progress(&db, &t).unwrap().unwrap().anchor_reset_at, 18100);
+    }
+
+    #[test]
+    fn early_reset_during_a_follower_run_opens_a_round_but_anchor_preflight_does_not() {
+        let (_dir, store) = store();
+        let db = store.open().unwrap();
+        let mut t = task();
+        advance_anchor(&db, &t, &quota(100), 100).unwrap();
+        let mut q = quota(18120);
+        q.early_primary_reset = Some(crate::models::codex::CodexEarlyPrimaryReset {
+            observed_at: 120,
+            previous_reset_at: 10000,
+        });
+        // The anchor refreshed its own quota before sending at 130.
+        assert_eq!(send(&db, &t, 130, true), "z");
+        t.last_run_at = Some(140);
+        advance_anchor(&db, &t, &q, 150).unwrap();
+        assert_eq!(send(&db, &t, 730, true), "b");
+
+        // The next early reset belongs to the anchor, not the follower whose
+        // completion updated the task-wide last_run_at at 750.
+        q.early_primary_reset = Some(crate::models::codex::CodexEarlyPrimaryReset {
+            observed_at: 740,
+            previous_reset_at: 18120,
+        });
+        q.hourly_reset_time = Some(18740);
+        t.last_run_at = Some(750);
+        advance_anchor(&db, &t, &q, 760).unwrap();
+        let pending = progress(&db, &t).unwrap().unwrap();
+        assert_eq!(pending.anchor_reset_at, 740);
+        assert_eq!(pending.next_due_at, Some(1330));
+        assert!(claim(&db, &t, 1329).is_none());
+        assert_eq!(send(&db, &t, 1330, true), "z");
+    }
+
+    #[test]
+    fn manual_round_during_early_reset_delay_does_not_restart_at_either_deadline() {
+        let (_dir, store) = store();
+        let mut t = task();
+        t.schedule.quota_reset_delay_minutes = Some(5);
+        let mut q = quota(18100);
+        q.early_primary_reset = Some(crate::models::codex::CodexEarlyPrimaryReset {
+            observed_at: 100,
+            previous_reset_at: 300,
+        });
+        let db = store.open().unwrap();
+        advance_anchor(&db, &t, &quota(300), 90).unwrap();
+        advance_anchor(&db, &t, &q, 100).unwrap();
+        assert!(claim(&db, &t, 100).is_none());
+        let manual = start_manual_round_in(&db, &t, Some(&q), 150).unwrap();
+        dispatched(&db, &manual.id, 150).unwrap();
+        finish(&db, &manual.id, true).unwrap();
+        t.last_run_at = Some(150);
+        let round = progress(&db, &t).unwrap().unwrap();
+        drop(db);
+        let db = store.open().unwrap();
+        for at in [400, 600] {
+            advance_anchor(&db, &t, &q, at).unwrap();
+            assert_eq!(progress(&db, &t).unwrap(), Some(round.clone()));
+        }
+        assert_eq!(send(&db, &t, 750, true), "b");
+    }
+
+    #[test]
     fn manual_start_opens_round_consumes_past_anchor_and_queues_followers() {
         let (_dir, store) = store();
         let db = store.open().unwrap();
@@ -1079,5 +1269,70 @@ mod tests {
         let p2 = progress(&db, &t).unwrap().unwrap();
         assert_eq!(p2.next_account_id.as_deref(), Some("a"));
         assert_eq!(p2.next_due_at, Some(1_000 + step * 2));
+    }
+
+    #[test]
+    fn stagger_gate_skips_blocked_anchor_and_follower_without_starving_followers() {
+        use crate::models::codex::{CodexQuotaErrorInfo, CodexTokens};
+
+        let make = |id: &str| {
+            let mut account = CodexAccount::new(
+                id.into(),
+                format!("{id}@example.invalid"),
+                CodexTokens {
+                    id_token: "fixture-id".into(),
+                    access_token: "fixture-access".into(),
+                    refresh_token: Some("fixture-refresh".into()),
+                },
+            );
+            account.quota = Some(quota(5000));
+            account
+        };
+
+        let healthy = make("healthy");
+        assert_eq!(stagger_account_gate(&healthy, 0, 1000), ItemGate::Ready);
+        assert_eq!(stagger_account_gate(&healthy, 1, 1000), ItemGate::Ready);
+
+        let mut revoked = make("revoked");
+        revoked.requires_reauth = true;
+        assert_eq!(
+            stagger_account_gate(&revoked, 0, 1000),
+            ItemGate::Skip("skipped_auth_required")
+        );
+        assert_eq!(
+            stagger_account_gate(&revoked, 1, 1000),
+            ItemGate::Skip("skipped_auth_required")
+        );
+
+        let mut deactivated = make("deactivated");
+        deactivated.quota_error = Some(CodexQuotaErrorInfo {
+            code: Some("deactivated_workspace".into()),
+            message: "API 返回错误 401 Unauthorized [error_code:deactivated_workspace]".into(),
+            timestamp: 1,
+        });
+        assert_eq!(
+            stagger_account_gate(&deactivated, 0, 1000),
+            ItemGate::Skip("skipped_auth_required")
+        );
+        assert_eq!(
+            stagger_account_gate(&deactivated, 1, 1000),
+            ItemGate::Skip("skipped_auth_required")
+        );
+
+        // Start without an active round. The revoked anchor still supplies the reset.
+        let (_dir, store) = store();
+        let db = store.open().unwrap();
+        let t = task();
+        revoked.quota = Some(quota(100));
+        assert!(claim_due_account(&db, &t, Some(&revoked), 100).unwrap().is_none());
+        let p = progress(&db, &t).unwrap().unwrap();
+        assert_eq!(p.skipped_count, 1);
+        assert_eq!(p.next_account_id.as_deref(), Some("b"));
+        let next = claim_one(&db, &t, 700, |pos, _| {
+            Ok(stagger_account_gate(&healthy, pos, 700))
+        })
+        .unwrap()
+        .expect("healthy follower must not be starved by blocked anchor");
+        assert_eq!(next.account_id, "b");
     }
 }

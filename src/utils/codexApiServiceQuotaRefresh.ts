@@ -1,4 +1,5 @@
-import { isCodexApiKeyAccount, isCodexNewApiAccount, type CodexAccount } from '../types/codex';
+import { supportsCodexQuotaRefresh } from './codexAutoRefreshPlanScope';
+import type { CodexAccount } from '../types/codex';
 import { codexApiServiceAcpSource } from './codexApiServiceAccountView';
 
 export async function refreshCodexApiServiceQuotas(
@@ -7,8 +8,7 @@ export async function refreshCodexApiServiceQuotas(
   refresh: {
     codex: (ids: string[]) => Promise<number>;
     antigravity: (id: string) => Promise<void>;
-    workbuddy: (id: string) => Promise<unknown>;
-    reloadWorkbuddy: () => Promise<void>;
+    workbuddyCli: (id: string) => Promise<boolean>;
   },
 ) {
   const byId = new Map(accounts.map(account => [account.id, account]));
@@ -21,7 +21,7 @@ export async function refreshCodexApiServiceQuotas(
       continue;
     }
     const account = byId.get(id);
-    if (account && (!isCodexApiKeyAccount(account) || isCodexNewApiAccount(account))) codexIds.push(id);
+    if (account && supportsCodexQuotaRefresh(account)) codexIds.push(id);
   }
 
   const total = codexIds.length + sources.length;
@@ -39,14 +39,17 @@ export async function refreshCodexApiServiceQuotas(
   await Promise.all(Array.from({ length: Math.min(5, sources.length) }, async () => {
     for (const source of pending) {
       try {
-        await refresh[source.platform](source.id);
+        if (source.platform === 'workbuddy') {
+          if (await refresh.workbuddyCli(source.id)) success++;
+          continue;
+        }
+        await refresh.antigravity(source.id);
         success++;
       } catch (error) {
         firstError ??= error;
       }
     }
   }));
-  if (sources.some(source => source.platform === 'workbuddy')) await refresh.reloadWorkbuddy();
   if (!success && firstError != null) throw firstError;
   return { success, total };
 }

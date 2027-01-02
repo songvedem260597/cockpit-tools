@@ -27,6 +27,8 @@ pub(super) enum Phase {
     Reading,
     Waiting,
     Switching,
+    Reconnecting,
+    SwitchingExit,
     Quota,
     Auth,
     Unavailable,
@@ -45,6 +47,8 @@ impl Phase {
             Self::Reading => "reading",
             Self::Waiting => "waiting",
             Self::Switching => "switching",
+            Self::Reconnecting => "reconnecting",
+            Self::SwitchingExit => "switchingExit",
             Self::Quota => "quota",
             Self::Auth => "auth",
             Self::Unavailable => "unavailable",
@@ -95,6 +99,7 @@ impl Phase {
 
 struct Row {
     id: u64,
+    total_started: i64,
     started: i64,
     platform: &'static str,
     model: String,
@@ -159,7 +164,7 @@ impl Subscription {
             };
             result[thread.to_string()] = json!({
                 "retryAt":retry,
-                "change":row.change.map(Phase::key),"started":row.started,
+                "change":row.change.map(Phase::key),"started":row.started,"totalStarted":row.total_started,
                 "platform":row.platform,"model":row.model,"phase":row.phase.key(),"warm":row.warm
             });
         }
@@ -227,7 +232,15 @@ impl Activity {
     }
 
     pub fn show(&self, phase: Phase) {
-        self.show_since(phase, self.started);
+        let stage = matches!(phase, Phase::Switching | Phase::Quota | Phase::Auth
+            | Phase::Reconnecting | Phase::SwitchingExit);
+        self.show_since(phase, if stage { chrono::Utc::now().timestamp_millis() } else { self.started });
+    }
+
+    // A native request can spend minutes retrying the original account before
+    // its first switch. Keep the first switch timestamp across further attempts.
+    pub(super) fn show_switch(&self, phase: Phase) {
+        self.show_since(phase, chrono::Utc::now().timestamp_millis());
     }
 
     pub fn waiting_since(&self, last_output: i64) {
@@ -260,7 +273,13 @@ impl Activity {
                         return false;
                     }
                     row.phase = phase;
-                    row.change = if phase == Phase::Rebuilding {
+                    if matches!(phase, Phase::Switching | Phase::Quota | Phase::Auth
+                        | Phase::Reconnecting | Phase::SwitchingExit) {
+                        row.started = started;
+                    }
+                    row.change = if matches!(phase, Phase::Reconnecting | Phase::SwitchingExit) {
+                        None
+                    } else if phase == Phase::Rebuilding {
                         row.change.or(change)
                     } else {
                         change.or(row.change)
@@ -272,6 +291,7 @@ impl Activity {
                 self.thread,
                 Row {
                     id: self.id,
+                    total_started: self.started,
                     started,
                     change,
                     platform: self.platform,
@@ -329,6 +349,55 @@ impl Drop for Activity {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_switch_excludes_time_spent_on_the_original_account() {
+        let temp = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4().to_string();
+        let profile = LocalProfile::fixture(temp.path().into(), temp.path().into(), &id);
+        let mut ui = Subscription::new(temp.path());
+        for phase in [Phase::Switching, Phase::Auth, Phase::Quota] {
+            let mut activity = Activity::new(&profile, &id, "Codex", "").unwrap();
+            activity.started = 1;
+            assert_eq!(ui.snapshot(), json!({}));
+            activity.show_switch(phase);
+            let first = ui.snapshot();
+            assert!(first[&id]["started"].as_i64().unwrap() > activity.started);
+            assert_eq!(first[&id]["phase"], phase.key());
+            // Later attempts must not restart the visible timer.
+            activity.show_since(phase, i64::MAX);
+            assert_eq!(ui.snapshot(), first);
+        }
+        assert_eq!(ui.snapshot(), json!({}));
+    }
+
+    #[tokio::test]
+    async fn dial_stage_clock_restarts_only_for_an_actual_transition() {
+        let temp = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4().to_string();
+        let home = temp.path().join("gateway");
+        let profile = LocalProfile::fixture(home.clone(), temp.path().into(), &id);
+        let mut ui = Subscription::new(&home);
+        let mut a = Activity::new(&profile, &id, "Codex", "fixture").unwrap();
+        a.started = 100;
+        a.show_since(Phase::Reconnecting, 200);
+        a.show_since(Phase::Reconnecting, 300);
+        assert_eq!(ui.snapshot()[&id]["started"], 200);
+        a.show_since(Phase::SwitchingExit, 400);
+        let switched = ui.snapshot();
+        assert_eq!(switched[&id]["started"], 400);
+        assert_eq!(switched[&id]["totalStarted"], 100);
+        assert_eq!(switched[&id]["phase"], "switchingExit");
+        a.show_since(Phase::Reconnecting, 410);
+        a.show_since(Phase::Reconnecting, 450);
+        let retry = ui.snapshot();
+        assert_eq!(retry[&id]["phase"], "reconnecting");
+        assert_eq!(retry[&id]["started"], 410);
+        assert_eq!(retry[&id]["totalStarted"], 100);
+        assert!(retry[&id]["change"].is_null());
+        a.show_since(Phase::Quota, 500);
+        assert_eq!(ui.snapshot()[&id]["change"], "quota");
+    }
+
     #[tokio::test]
     async fn acp_activity_tracks_one_turn_and_clears_on_cancel() {
         let temp = tempfile::tempdir().unwrap();

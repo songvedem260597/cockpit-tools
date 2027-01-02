@@ -97,6 +97,52 @@ fn set_owner_usable(host: &mut NativeHostBridge) {
         .hourly_percentage = 60;
 }
 
+#[tokio::test]
+async fn compaction_model_respects_key_prefix_alias_and_model_permissions() {
+    use native_contract::Host;
+    let (_root, mut host, mut request) = fixture(None);
+    set_owner_usable(&mut host);
+    let upstream = request.model.clone();
+    let pool = host.collection_override.as_mut().unwrap();
+    normalize_collection_api_keys(pool);
+    let key = &mut pool.api_keys[0];
+    key.model_prefix = Some("team/".into());
+    key.allowed_models = vec!["main".into(), "relay/summary".into()];
+    let scoped = native_contract::Caller { id: key.id.clone(), label: "team".into() };
+    pool.model_aliases.push(CodexLocalAccessModelAlias {
+        source_model: upstream.clone(), alias: "relay/summary".into(), fork: true,
+    });
+    let target = host.scope_compaction_model(&scoped, "team/main", "relay/summary").await.unwrap();
+    assert_eq!(target, "team/relay/summary");
+    request.model = target;
+    let route = host.route(&scoped, request.clone()).await.unwrap();
+    assert_eq!(route.model, upstream);
+    drop(route);
+
+    for invalid in ["main", "other/main", "team/forbidden"] {
+        let err = host.scope_compaction_model(&scoped, invalid, "relay/summary").await.unwrap_err();
+        assert_eq!(err.code, "model_not_allowed");
+    }
+    request.model = host.scope_compaction_model(&scoped, "team/main", "forbidden").await.unwrap();
+    let err = host.route(&scoped, request).await.err().unwrap();
+    assert_eq!(err.code, "model_not_allowed");
+}
+
+#[tokio::test]
+async fn remote_compaction_skips_deepseek_even_when_its_catalog_advertises_the_model() {
+    let (_root, mut host, mut request) = fixture(None);
+    set_owner_usable(&mut host);
+    host.account_overrides.get_mut("pool-b").unwrap().api_base_url =
+        Some("https://api.deepseek.com/v1".into());
+    request.preferred_account_id = None;
+    request.required_capabilities.push("compact".into());
+    let route = native_contract::Host::route(&host, &caller(), request.clone()).await.unwrap();
+    assert_eq!(route.account_id, "pool-a");
+    drop(route);
+    request.excluded_account_ids.push("pool-a".into());
+    assert!(native_contract::Host::route(&host, &caller(), request).await.is_err());
+}
+
 #[test]
 fn api_oauth_pool_distinguishes_refresh_outage_from_reauthorization() {
     for reason in [
@@ -612,6 +658,47 @@ async fn owner_quota_reserved_allowance_and_static_denials_keep_their_own_errors
 }
 
 #[tokio::test]
+async fn account_concurrency_timeout_records_the_effective_local_policy() {
+    let (_root, host, _) = fixture(None);
+    let accounts = [
+        host.account_overrides["pool-a"].clone(),
+        host.account_overrides["pool-b"].clone(),
+    ];
+    let mut settings = host.collection_override.clone().unwrap();
+    settings.max_account_concurrency = 2;
+    settings.account_concurrency_wait_ms = 5;
+    settings.account_concurrency_limits.insert("pool-b".into(), 1);
+    let mut permits = Vec::new();
+    for account in [&accounts[0], &accounts[0], &accounts[1]] {
+        let single = std::slice::from_ref(account);
+        let (_, permit, _) = native_acquire_account_concurrency_permit(&host, &settings, single, true)
+            .await
+            .unwrap();
+        permits.push(permit.unwrap());
+    }
+    for (pool, expected) in [
+        (&accounts[..1], "limit=2, source=global"),
+        (&accounts[1..], "limit=1, source=override"),
+        (&accounts[..], "candidates=2"),
+    ] {
+        let error = native_acquire_account_concurrency_permit(&host, &settings, pool, true)
+            .await
+            .err()
+            .expect("all slots held");
+        assert_eq!((error.status, error.code), (429, "account_busy"));
+        assert!(error.message.contains(&format!("wait_ms=5, {expected}")));
+        assert!(!error.message.contains("pool-"));
+        assert_eq!(host.account_waiters.load(Ordering::Acquire), 0);
+    }
+    settings.account_concurrency_limits.insert("pool-a".into(), 0);
+    let (_, permit, queued) =
+        native_acquire_account_concurrency_permit(&host, &settings, &accounts[..1], true)
+            .await
+            .unwrap();
+    assert!(permit.is_none() && !queued);
+}
+
+#[tokio::test]
 async fn owner_quota_queued_exhaustion_rechecks_evidence_and_releases_permits() {
     for (confirmed, rebuild) in [(true, false), (true, true), (false, false)] {
         let (_root, mut host, request) = fixture(None);
@@ -684,7 +771,7 @@ async fn owner_quota_queued_exhaustion_rechecks_evidence_and_releases_permits() 
 
 // Run tests which use the application's database path in a separate process.
 // Changing the environment of the parallel test harness would leak state.
-fn isolated_owner_test_dir(test_path: &str) -> Option<PathBuf> {
+pub(crate) fn isolated_owner_test_dir(test_path: &str) -> Option<PathBuf> {
     const CHILD_DATA_DIR: &str = "COCKPIT_OWNER_QUOTA_TEST_CHILD_DIR";
     let Some(data_dir) = std::env::var_os(CHILD_DATA_DIR) else {
         let data_dir = tempfile::tempdir().unwrap();
@@ -863,12 +950,13 @@ async fn partial_account_read_affinity_save_keeps_persisted_member_and_scoped_ke
     // This child exercises only the member save, independently of background cleanup.
     GATEWAY_COLLECTION_ACCOUNT_SANITIZE_COMPLETED.store(true, Ordering::SeqCst);
     let save = |ids| save_local_access_accounts_with_official_bindings(
-        ids, None, None, Some(false), None, None, None, Some(true), None, None,
+        ids, None, None, Some(false), None, None, None, Some(true), Some(true), None, None,
     );
     save(ids.clone()).await.unwrap();
     let stored = load_collection_from_disk().unwrap().unwrap();
     assert!(!stored.session_affinity);
     assert!(stored.chat_client_tool_search);
+    assert!(stored.chat_skip_old_reasoning);
     assert_eq!(stored.account_ids, ids);
     assert_eq!(stored.api_keys[0].account_ids, ["pool-b"]);
     assert_eq!(
@@ -1658,7 +1746,7 @@ async fn conversation_choice_overrides_affinity_only_for_its_thread_and_rebuilds
 
 #[test]
 fn conversation_choice_dialog_rechecks_scope_revision_and_account_metadata() {
-    use crate::modules::codex_app_injection::dialog_data::{fixture_dialog, parse_query};
+    use crate::modules::codex_app_injection::dialog_data::{fixture_dialog, fixture_footer_choice, parse_query};
     let Some(data) = isolated_owner_test_dir(concat!(
         module_path!(),
         "::conversation_choice_dialog_rechecks_scope_revision_and_account_metadata"
@@ -1711,6 +1799,8 @@ fn conversation_choice_dialog_rechecks_scope_revision_and_account_metadata() {
     let overview = json!({"requestToken":"test","threadId":thread,"scope":"chat","period":"week","view":"overview"});
     let view = fixture_dialog(&profile, overview.clone());
     assert_eq!(view["available"], true, "{view}");
+    let footer = || fixture_footer_choice(&profile, &thread);
+    assert_eq!(footer(), json!({"binding":view["binding"],"revision":0,"selected":null}));
     assert_eq!(
         view["accountChoice"],
         json!({"revision":0,"selected":null}),
@@ -1782,6 +1872,37 @@ fn conversation_choice_dialog_rechecks_scope_revision_and_account_metadata() {
     let saved = fixture_dialog(&profile, request.clone());
     assert_eq!(saved["accountChoice"]["selected"], items[0], "{saved}");
     assert_eq!(saved["accountChoice"]["revision"], 1);
+    let pinned = footer();
+    assert_eq!(pinned["selected"]["fiveHour"], 60);
+    assert_eq!(pinned["revision"], 1);
+    assert!(pinned["selected"].get("reference").is_none());
+    assert!(!pinned.to_string().contains("pool-a"));
+    assert!(!pinned.to_string().contains("fixture"));
+    assert_eq!(fixture_footer_choice(&profile, &uuid::Uuid::new_v4().to_string())["selected"], Value::Null);
+    // An ordinary 429 and a different member's exhausted quota do not affect
+    // this choice. A confirmed included-quota failure beats the old 60% sample.
+    let host = Arc::new(bridge);
+    {
+        let mut runtime = gateway_runtime().try_lock().unwrap();
+        runtime.running = true;
+        runtime.collection = Some(serde_json::from_value(config.clone()).unwrap());
+        runtime.native_health_source = Some(Arc::downgrade(&host));
+    }
+    let wait = Some(Duration::from_secs(60));
+    {
+        let mut states = host.cooldowns.lock().unwrap();
+        native_upsert_cooldown(&mut states, "pool-a", "gpt-6.3-astra", 429, wait, false, Instant::now());
+        native_mark_quota_exhausted(&mut states, "pool-b", wait, Instant::now());
+    }
+    assert_eq!(footer()["selected"]["exhausted"], false);
+    let included = native_oauth_quota_key("pool-a", "gpt-6.3-astra");
+    native_mark_quota_exhausted_at_key(&mut host.cooldowns.lock().unwrap(), included.clone(), wait, Instant::now());
+    let limited = footer();
+    assert_eq!(limited["selected"]["fiveHour"], 60);
+    assert_eq!(limited["selected"]["exhausted"], true);
+    assert_eq!(limited["selected"]["reserveExhausted"], false);
+    host.cooldowns.lock().unwrap().get_mut(&included).unwrap().until = Instant::now();
+    assert_eq!(footer()["selected"]["exhausted"], false);
     assert_eq!(
         fixture_dialog(&profile, overview.clone())["accountChoice"],
         saved["accountChoice"]
@@ -1799,6 +1920,7 @@ fn conversation_choice_dialog_rechecks_scope_revision_and_account_metadata() {
         "binding_changed"
     );
     let after = fixture_dialog(&profile, overview);
+    assert_eq!(footer()["selected"], Value::Null);
     assert_eq!(
         after["accountChoice"],
         json!({"revision":1, "selected":null})
@@ -1809,6 +1931,7 @@ fn conversation_choice_dialog_rechecks_scope_revision_and_account_metadata() {
         fixture_dialog(&profile, reset)["accountChoice"],
         json!({"revision":2,"selected":null})
     );
+    assert_eq!(footer()["revision"], 2);
 }
 
 #[test]
@@ -1953,13 +2076,13 @@ async fn acp_member_save_commits_ready_members_and_never_clears_pool_on_failed_r
     }
     let missing = "workbuddy-oauth:missing".to_string();
     let save = |ids| save_local_access_accounts_with_official_bindings(
-        ids, None, None, None, None, None, None, None, None, None,
+        ids, None, None, None, None, None, None, None, None, None, None,
     );
     let partial = save(vec!["pool-a".into(), missing.clone(), "pool-b".into()]).await.unwrap();
     let payload = serde_json::to_value(partial).unwrap();
     assert_eq!(payload["collection"]["accountIds"], json!(["pool-a", "pool-b"]));
     assert_eq!(payload["skippedAccounts"], json!([{
-        "accountId": missing, "reason": "WORKBUDDY_DELEGATE_SOURCE_UNAVAILABLE",
+        "accountId": missing, "reason": "workbuddy_cli_login_required",
     }]));
     let saved = load_collection_from_disk().unwrap().unwrap();
     assert_eq!(saved.account_ids, ["pool-a", "pool-b"]);
@@ -2272,12 +2395,20 @@ async fn provider_search_responses_http_preserves_only_negotiated_discovery_and_
             .unwrap()
             .api_base_url = Some(base.clone());
     }
-    for enabled in [true, false] {
+    for (advertised, declaration, enabled) in [
+        (true, None, true),
+        (false, None, false),
+        (false, Some("search"), true),
+        (false, Some("code_mode_only"), true),
+        (false, None, false),
+    ] {
+        gateway.host.bridge.lock().await.account_overrides.get_mut("pool-b")
+            .unwrap().api_responses_tools = declaration.map(str::to_owned);
         crate::modules::codex_provider_tool_search::fixture(
             &base,
             "fixture-unused-api-key",
             "responses",
-            json!({"data":[{"id":model,"supports_search_tool":enabled}]}),
+            json!({"data":[{"id":model,"supports_search_tool":advertised}]}),
         );
         let models: Value = gateway
             .client
@@ -2296,6 +2427,7 @@ async fn provider_search_responses_http_preserves_only_negotiated_discovery_and_
             .find(|row| row["slug"] == model)
             .unwrap();
         assert_eq!(astra["supports_search_tool"], enabled);
+        assert_eq!(astra["tool_mode"] == "code_mode_only", declaration == Some("code_mode_only"));
         let thread = uuid::Uuid::new_v4().to_string();
         let response = gateway.client.post(format!("http://{}/v1/responses",gateway.service.addr))
             .bearer_auth("fixture-primary-key").header("session-id",&thread).header("thread-id",&thread)
@@ -2407,3 +2539,6 @@ async fn astra_audio_rejected_candidate_keeps_cursor_and_session_until_accepted(
     assert_eq!(host.bindings.lock().await.entries[key.as_str()].account, "pool-b");
     assert_eq!(host.routing_cursors.lock().unwrap().len(), 1);
 }
+
+#[path = "codex_pool_quota_floor_tests.rs"]
+mod floor_tests;

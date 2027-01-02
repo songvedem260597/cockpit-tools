@@ -264,6 +264,7 @@ fn save_collection_to_path(
 ) -> Result<(), String> {
     update_string_atomic(path, |current| {
         let mut next = collection.clone();
+        let mut unreadable_acp_limits = None;
         next.gateway_mode = CodexLocalAccessGatewayMode::Native;
         next.native_gateway_default_migrated = true;
         next.image_generation_main_model =
@@ -331,6 +332,9 @@ fn save_collection_to_path(
                                 .map_err(|error| format!("读取最新生图型号目录失败: {}", error))?;
                         copy_image_model_catalog_fields(&mut next, &latest);
                     }
+                    // A stale full snapshot cannot undo a newer selection or restore a cleared ID.
+                    next.compaction_model = current.get("compactionModel")
+                        .and_then(Value::as_str).map(str::to_owned);
                     // Only the dedicated image settings transaction changes this field.
                     // Normalize the newest disk value, not an older stats snapshot.
                     next.image_generation_main_model = normalize_image_generation_main_model(
@@ -356,6 +360,16 @@ fn save_collection_to_path(
                             .map_err(|_| "MULTI_AGENT_STORAGE".to_string())?;
                         prune_multi_agent_references(&mut next);
                     }
+                    // Unrelated edits must not repair or erase a malformed
+                    // section with the defaults used at runtime.
+                    if let Some(value) = current.get("acpLimits") {
+                        match CodexAcpLimits::from_stored(value) {
+                            Some(limits) => next.acp_limits = limits,
+                            None => unreadable_acp_limits = Some(value.clone()),
+                        }
+                    } else {
+                        next.acp_limits = CodexAcpLimits::default();
+                    }
                     next.account_quota_floors = current.get("accountQuotaFloors").cloned()
                         .map(serde_json::from_value).transpose().map_err(|error| error.to_string())?
                         .unwrap_or_default();
@@ -363,11 +377,10 @@ fn save_collection_to_path(
                     next.account_speeds = current.get("accountSpeeds").cloned()
                         .map(serde_json::from_value).transpose().map_err(|error| error.to_string())?
                         .unwrap_or_default();
-                    prune_account_speeds(&mut next);
                     next.account_concurrency_limits = current.get("accountConcurrencyLimits").cloned()
                         .map(serde_json::from_value).transpose().map_err(|error| error.to_string())?
                         .unwrap_or_default();
-                    prune_account_concurrency_limits(&mut next);
+                    normalize_account_concurrency_limits(&mut next);
                     if let Some(updated_at) = current.get("updatedAt").and_then(Value::as_i64) {
                         next.updated_at = next.updated_at.max(updated_at);
                     }
@@ -409,6 +422,13 @@ fn save_collection_to_path(
         // disk choice. This also closes joining-vs-engine-switch races.
         enforce_chatgpt_plan_image_policy(&mut next, &[]);
         native_validate_chatgpt_plan_mode(&next, next.gateway_mode)?;
+        if let Some(raw_limits) = unreadable_acp_limits {
+            let mut document = serde_json::to_value(&next)
+                .map_err(|error| format!("序列化本地接入配置失败: {error}"))?;
+            document["acpLimits"] = raw_limits;
+            return serde_json::to_string_pretty(&document)
+                .map_err(|error| format!("序列化本地接入配置失败: {error}"));
+        }
         serde_json::to_string_pretty(&next)
             .map_err(|error| format!("序列化本地接入配置失败: {error}"))
     })
@@ -1645,6 +1665,11 @@ fn normalize_timeouts(timeouts: &mut CodexLocalAccessTimeouts) -> bool {
         defaults.websocket_connect_timeout_ms,
         LOCAL_ACCESS_TIMEOUT_MAX_MS,
     );
+    timeouts.websocket_connect_budget_ms = clamp_timeout_ms(
+        timeouts.websocket_connect_budget_ms,
+        defaults.websocket_connect_budget_ms,
+        LOCAL_ACCESS_TIMEOUT_MAX_MS,
+    );
     timeouts.websocket_initial_message_timeout_ms = clamp_timeout_ms(
         timeouts.websocket_initial_message_timeout_ms,
         defaults.websocket_initial_message_timeout_ms,
@@ -1931,8 +1956,7 @@ fn sanitize_collection_structure(
     changed |= normalize_bound_oauth_quota_reserve(&mut collection.bound_oauth_quota_reserve, has_bound_oauth_account);
 
     changed |= prune_account_quota_floors(collection);
-    changed |= prune_account_speeds(collection);
-    changed |= prune_account_concurrency_limits(collection);
+    changed |= normalize_account_concurrency_limits(collection);
 
     let original_custom_routing_rules = std::mem::take(&mut collection.custom_routing_rules);
     let normalized_custom_routing_rules = normalize_custom_routing_rules(
@@ -1962,25 +1986,14 @@ fn sanitize_collection_structure(
     collection.model_aliases = normalized_model_aliases;
 
     let original_model_pricings = std::mem::take(&mut collection.model_pricings);
-    let normalized_model_pricings = normalize_model_pricings(original_model_pricings.clone());
-    if normalized_model_pricings != original_model_pricings {
-        changed = true;
-    }
-    collection.model_pricings = if collection.model_pricing_version < DEFAULT_MODEL_PRICING_VERSION
-    {
-        drop_superseded_default_56_model_pricings(normalized_model_pricings)
-    } else {
-        normalized_model_pricings
-    };
+    collection.model_pricings = configured_model_pricings(
+        collection.model_pricing_version,
+        original_model_pricings.clone(),
+    );
     if collection.model_pricings != original_model_pricings {
         changed = true;
     }
     if collection.model_pricing_version < DEFAULT_MODEL_PRICING_VERSION {
-        // Versions before 3 require a full reseed; subsequent price updates
-        // discard only recognized old defaults above and preserve user rates.
-        if collection.model_pricing_version < 3 {
-            collection.model_pricings = Vec::new();
-        }
         collection.model_pricing_version = DEFAULT_MODEL_PRICING_VERSION;
         changed = true;
     }
@@ -2113,7 +2126,7 @@ fn sanitize_collection_with_accounts(
     if let Some(bound_id) = collection.bound_oauth_account_id.as_deref() {
         if !keep_reference(bound_id, &valid_bound_oauth_account_ids) {
             collection.bound_oauth_account_id = None;
-            changed |= normalize_bound_oauth_quota_reserve(&mut collection.bound_oauth_quota_reserve, false);
+            normalize_bound_oauth_quota_reserve(&mut collection.bound_oauth_quota_reserve, false);
             changed = true;
         }
     }
@@ -2296,6 +2309,7 @@ async fn ensure_runtime_loaded_without_start_with_profile_restore(
                 gateway_mode: CodexLocalAccessGatewayMode::default(),
                 capability_fallback: Default::default(),
         multi_agent: Default::default(),
+                acp_limits: Default::default(),
                 native_gateway_default_migrated: true,
                 upstream_proxy_url: None,
                 routing_strategy: CodexLocalAccessRoutingStrategy::default(),
@@ -2305,6 +2319,7 @@ async fn ensure_runtime_loaded_without_start_with_profile_restore(
                 account_speeds: HashMap::new(),
                 account_concurrency_limits: HashMap::new(),
                 model_aliases: Vec::new(),
+                compaction_model: None,
                 suppress_oauth_model_alias: false,
                 model_pricing_version: DEFAULT_MODEL_PRICING_VERSION,
                 model_pricings: Vec::new(),
@@ -2315,6 +2330,7 @@ async fn ensure_runtime_loaded_without_start_with_profile_restore(
                 session_affinity_default_enabled_migrated: true,
                 responses_websockets_enabled: false,
                 chat_client_tool_search: false,
+                chat_skip_old_reasoning: false,
                 switch_notice_mode: Default::default(),
                 max_retry_credentials: 0,
                 max_retry_interval_ms: DEFAULT_MAX_RETRY_INTERVAL_MS,

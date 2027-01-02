@@ -3,6 +3,7 @@ const path = require('node:path');
 
 const root = path.resolve(__dirname, '..');
 const vi = JSON.parse(fs.readFileSync(path.join(root, 'src/locales/vi.json'), 'utf8'));
+const en = JSON.parse(fs.readFileSync(path.join(root, 'src/locales/en.json'), 'utf8'));
 const cjkPattern = /[\u3400-\u9fff]/u;
 
 function walk(value, keyPath, matches) {
@@ -16,8 +17,8 @@ function walk(value, keyPath, matches) {
   }
 }
 
-function getValue(key) {
-  return key.split('.').reduce((value, part) => value?.[part], vi);
+function getValue(key, locale = vi) {
+  return key.split('.').reduce((value, part) => value?.[part], locale);
 }
 
 const files = [
@@ -33,6 +34,13 @@ const files = [
 ];
 
 const missing = new Set();
+for (const key of ['workspaceUi.left5h', 'workspaceUi.leftWeek', 'antigravityTokenUsage.forecast.tab',
+  'codex.switchProgress.desktopMismatch', 'codex.switchProgress.desktopMismatchHint']) {
+  for (const [lang, locale] of Object.entries({ vi, en })) {
+    const value = getValue(key, locale);
+    if (typeof value !== 'string' || !value.trim() || value === key) missing.add(lang + '.' + key);
+  }
+}
 for (const relativePath of files) {
   const absolutePath = path.join(root, relativePath);
   if (!fs.existsSync(absolutePath)) continue;

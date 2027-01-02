@@ -72,6 +72,8 @@ mod run_store;
 pub(super) mod stagger;
 #[path = "codex_wakeup_task_state.rs"]
 mod task_state;
+#[path = "codex_wakeup_sessions.rs"]
+mod sessions;
 pub use task_state::{
     authorize_task_dispatch, claim_task_run, mark_task_run_failed, try_task_run_lease,
 };
@@ -218,6 +220,8 @@ pub struct CodexWakeupTask {
     #[serde(default)]
     pub use_api_service_pool: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ids: Option<Vec<uuid::Uuid>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -340,6 +344,7 @@ pub struct CodexWakeupOverview {
 
 #[derive(Debug, Clone)]
 pub struct TaskRunContext {
+    pub(crate) session_task: Option<Arc<CodexWakeupTask>>,
     pub(crate) stagger_claim_id: Option<String>,
     pub trigger_type: String,
     pub task_id: Option<String>,
@@ -2101,18 +2106,55 @@ fn normalize_schedule(raw: &CodexWakeupSchedule) -> CodexWakeupSchedule {
     }
 }
 
-pub(crate) fn is_pool_wakeup_account(account: &CodexAccount) -> bool {
-    !account.is_api_key_auth() && !account.is_web_session_auth()
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PoolWakeupResolution {
+    Ready(Vec<String>),
+    NoConfiguredAccounts,
+    AllAuthBlocked,
 }
 
-pub(crate) fn resolve_pool_wakeup_account_ids() -> Result<Vec<String>, String> {
+pub(crate) fn is_pool_wakeup_account(account: &CodexAccount) -> bool {
+    !account.is_api_key_auth()
+        && !account.is_web_session_auth()
+        && !codex_account::is_account_background_auth_blocked(account)
+}
+
+pub(crate) fn resolve_pool_wakeup_accounts(
+    confirmed: Option<&HashSet<String>>,
+) -> Result<PoolWakeupResolution, String> {
     let mut eligible = Vec::new();
+    let mut saw_wakeup_member = false;
     for id in codex_local_access::configured_active_pool_member_ids()? {
-        if codex_account::load_account_checked(&id)?.as_ref().is_some_and(is_pool_wakeup_account) {
+        if confirmed.is_some_and(|ids| !ids.contains(&id)) {
+            continue;
+        }
+        let Some(account) = codex_account::load_account_checked(&id)? else {
+            continue;
+        };
+        if account.is_api_key_auth() || account.is_web_session_auth() {
+            continue;
+        }
+        saw_wakeup_member = true;
+        if !codex_account::is_account_background_auth_blocked(&account) {
             eligible.push(id);
         }
     }
-    Ok(eligible)
+    if !eligible.is_empty() {
+        Ok(PoolWakeupResolution::Ready(eligible))
+    } else if saw_wakeup_member {
+        Ok(PoolWakeupResolution::AllAuthBlocked)
+    } else {
+        Ok(PoolWakeupResolution::NoConfiguredAccounts)
+    }
+}
+
+pub(crate) fn resolve_pool_wakeup_account_ids() -> Result<Vec<String>, String> {
+    match resolve_pool_wakeup_accounts(None)? {
+        PoolWakeupResolution::Ready(ids) => Ok(ids),
+        PoolWakeupResolution::AllAuthBlocked | PoolWakeupResolution::NoConfiguredAccounts => {
+            Ok(Vec::new())
+        }
+    }
 }
 
 /// Keep only non-empty account ids that still exist in the Codex account store.
@@ -2273,6 +2315,10 @@ fn normalize_task(raw: &CodexWakeupTask) -> CodexWakeupTask {
         enabled: raw.enabled,
         account_ids,
         use_api_service_pool: raw.use_api_service_pool,
+        session_ids: raw.session_ids.as_ref().map(|ids| {
+            let mut seen = HashSet::new();
+            ids.iter().copied().filter(|id| seen.insert(*id)).collect()
+        }),
         prompt,
         model,
         model_display_name,
@@ -2429,6 +2475,11 @@ pub fn load_overview() -> Result<CodexWakeupOverview, String> {
 }
 
 pub fn save_state(next_state: &CodexWakeupState) -> Result<CodexWakeupState, String> {
+    for task in &next_state.tasks {
+        if task.session_ids.is_some() {
+            sessions::validate(task)?;
+        }
+    }
     let _lock = TASKS_LOCK.lock().map_err(|_| "获取 Codex 唤醒任务锁失败")?;
     let _file_lock = task_state::lock_task_state()?;
     let current_state = read_state_file()?;
@@ -3316,7 +3367,7 @@ pub async fn run_batch(
         &mut execution_config.model_display_name,
     );
     let existing_accounts = run_state_task(codex_account::list_indexed_account_ids).await?;
-    let cleaned_ids: Vec<String> = account_ids
+    let mut cleaned_ids: Vec<String> = account_ids
         .into_iter()
         .map(|item| item.trim().to_string())
         .filter(|item| !item.is_empty())
@@ -3331,8 +3382,18 @@ pub async fn run_batch(
         .map(|item| item.trim().to_string())
         .filter(|item| !item.is_empty())
         .unwrap_or_else(|| DEFAULT_PROMPT.to_string());
+    let mut runtime = wakeup_runtime_status();
+    let session_ids = if let Some(task) = context.session_task.as_deref() {
+        let sessions = sessions::validate(task)?;
+        if cleaned_ids != task.account_ids {
+            return Err(sessions::translate("sessionWakeup.wrongAccount"));
+        }
+        cleaned_ids.resize(sessions.len(), cleaned_ids[0].clone());
+        runtime.source = Some("desktop_session".into());
+        runtime.message = Some(sessions::translate("codex.instances.sessionResume.title"));
+        sessions
+    } else { &[] };
     let total = cleaned_ids.len();
-    let runtime = wakeup_runtime_status();
     let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let cancel_flag = resolve_cancel_flag(cancel_scope_id)?;
     emit_progress(
@@ -3355,7 +3416,7 @@ pub async fn run_batch(
 
     for (index, account_id) in cleaned_ids.into_iter().enumerate() {
         if is_scope_cancelled(cancel_flag.as_ref()) {
-            let record = create_cancelled_record(
+            let mut record = create_cancelled_record(
                 &run_id,
                 &context,
                 &account_id,
@@ -3363,6 +3424,9 @@ pub async fn run_batch(
                 &execution_config,
                 None,
             );
+            if let Some(thread) = session_ids.get(index) {
+                record.account_context_text = Some(sessions::thread_label(*thread));
+            }
             failure_count += 1;
             emit_progress(
                 app,
@@ -3396,15 +3460,14 @@ pub async fn run_batch(
             None,
             None,
         );
-        let record = Box::pin(run_single_account(
-            &run_id,
-            &context,
-            &account_id,
-            &prompt,
-            &execution_config,
-            cancel_flag.as_ref(),
-        ))
-        .await;
+        let record = if let Some(task) = &context.session_task {
+            Box::pin(sessions::run(task, session_ids[index], &run_id, &context, &prompt,
+                &execution_config, cancel_flag.as_ref())).await
+        } else {
+            Box::pin(run_single_account(
+                &run_id, &context, &account_id, &prompt, &execution_config, cancel_flag.as_ref(),
+            )).await
+        };
         if record.success {
             success_count += 1;
         } else if record.failed() {
@@ -3502,6 +3565,22 @@ pub fn update_task_after_run(
     run_store()?.save_run(task)
 }
 
+pub(crate) fn mark_task_run_skipped_auth(claimed: &CodexWakeupTask) -> Result<(), String> {
+    let _lock = TASKS_LOCK.lock().map_err(|_| "获取 Codex 唤醒任务锁失败")?;
+    let _file_lock = task_state::lock_task_state()?;
+    let mut state = read_state_file()?;
+    if let Some(task) = task_state::claimed_task_mut(&mut state, claimed) {
+        task.last_status = Some("skipped_auth_required".into());
+        task.last_message = None;
+        task.last_success_count = Some(0);
+        task.last_failure_count = Some(0);
+        task.last_duration_ms = None;
+        task.updated_at = now_ts();
+        run_store()?.save_run(task)?;
+    }
+    Ok(())
+}
+
 pub fn get_task(task_id: &str) -> Result<Option<CodexWakeupTask>, String> {
     Ok(load_state()?
         .tasks
@@ -3542,6 +3621,7 @@ mod wakeup_stack_tests {
             model_reasoning_effort: None,
         };
         let context = TaskRunContext {
+            session_task: None,
             stagger_claim_id: None,
             trigger_type: "scheduled".to_string(),
             task_id: Some("task-1".to_string()),
@@ -3583,5 +3663,36 @@ mod wakeup_stack_tests {
             "oversized futures:\n{}",
             failures.join("\n")
         );
+    }
+
+    #[test]
+    fn pool_wakeup_skips_auth_blocked_accounts() {
+        use crate::models::codex::{CodexQuotaErrorInfo, CodexTokens};
+
+        let make = |id: &str| {
+            CodexAccount::new(
+                id.into(),
+                format!("{id}@example.invalid"),
+                CodexTokens {
+                    id_token: "fixture-id".into(),
+                    access_token: "fixture-access".into(),
+                    refresh_token: Some("fixture-refresh".into()),
+                },
+            )
+        };
+
+        let healthy = make("healthy");
+        let mut reauth = make("reauth");
+        reauth.requires_reauth = true;
+        let mut deactivated = make("deactivated");
+        deactivated.quota_error = Some(CodexQuotaErrorInfo {
+            code: Some("account_deactivated".into()),
+            message: "API 返回错误 403 Forbidden [error_code:account_deactivated]".into(),
+            timestamp: 1,
+        });
+
+        assert!(is_pool_wakeup_account(&healthy));
+        assert!(!is_pool_wakeup_account(&reauth));
+        assert!(!is_pool_wakeup_account(&deactivated));
     }
 }

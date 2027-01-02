@@ -132,10 +132,10 @@ impl Runtime {
             batch.items.len()
         };
         let tokenizer = config.tokenizer;
+        let data = cache::pin_for_manual(tokenizer).await?;
         let groups = tokio::task::spawn_blocking(move || groups(&config, count, prepared))
             .await
             .map_err(|_| INVALID)??;
-        let data = cache::pin(tokenizer).await?;
         let runtime = Self {
             data,
             challenges: (0..batch.items.len())
@@ -246,7 +246,9 @@ fn body(
     let effort = if probe {
         None
     } else {
-        effort.map(str::trim).filter(|e| !e.is_empty() && *e != "default")
+        effort
+            .map(str::trim)
+            .filter(|e| !e.is_empty() && *e != "default")
     };
     match api {
         Api::Responses => {
@@ -315,6 +317,23 @@ struct Target {
     quota: Mutex<Option<PelicanQuotaSnapshot>>,
 }
 impl Target {
+    async fn account(id: &str, model: String, effort: Option<String>) -> Result<Self, String> {
+        let account = access::prepare_pelican_fingerprint(id).await?;
+        let profile = if account.independent() {
+            "official-authorization"
+        } else {
+            "official-oauth"
+        };
+        Ok(Self {
+            route: Route::Account(Box::new(account)),
+            api: Api::Responses,
+            model,
+            effort,
+            profile: profile.into(),
+            quota: Mutex::new(None),
+        })
+    }
+
     async fn prepare(
         item: &Item,
         batch_id: &str,
@@ -360,17 +379,7 @@ impl Target {
                 profile,
             )
         } else {
-            let account = access::prepare_pelican_fingerprint(&item.account_id).await?;
-            let profile = if account.independent() {
-                "official-authorization"
-            } else {
-                "official-oauth"
-            };
-            (
-                Route::Account(Box::new(account)),
-                Api::Responses,
-                profile.to_owned(),
-            )
+            return Self::account(&item.account_id, model, effort).await;
         };
         Ok(Self {
             route,
@@ -446,6 +455,118 @@ fn median(mut v: Vec<f64>) -> Option<f64> {
     }
 }
 
+fn model_verdict(
+    claimed: (&str, &str),
+    prediction: &str,
+    family: &str,
+    probability: f64,
+    minimum: u8,
+) -> &'static str {
+    if probability < f64::from(minimum) / 100.0 {
+        "low_confidence"
+    } else if prediction == claimed.0 {
+        "match"
+    } else if family == claimed.1 {
+        "same_family"
+    } else {
+        "mismatch"
+    }
+}
+
+// Scheduled checks never register an ActiveBatch or store prompts, replies or credentials.
+// A partial or uncalibrated ranking is informative in the manual view only.
+#[derive(Debug)]
+pub(super) struct Reading {
+    pub verdict: String,
+    pub prediction: Option<String>,
+    pub probability: Option<f64>,
+}
+
+impl Reading {
+    pub fn skipped(reason: &str) -> Self {
+        Self {
+            verdict: reason.into(),
+            prediction: None,
+            probability: None,
+        }
+    }
+
+    fn scored(claimed: (&str, &str), analysis: &Analysis, minimum: u8) -> Self {
+        if analysis.decision == Decision::NotModel {
+            return Self::skipped("not_model");
+        }
+        if analysis.decision != Decision::Scored
+            || analysis.used_outputs != 3
+            || analysis.prediction.trim().is_empty()
+        {
+            return Self::skipped("unscorable");
+        }
+        let Some(probability) = analysis.probability.filter(|p| {
+            (0.0..=1.0).contains(p)
+                && analysis.probability_status == core::ProbabilityStatus::ReferenceCalibrated
+        }) else {
+            return Self::skipped("uncalibrated");
+        };
+        Self {
+            verdict: model_verdict(
+                claimed,
+                &analysis.prediction,
+                &analysis.family_prediction,
+                probability,
+                minimum,
+            )
+            .into(),
+            prediction: Some(analysis.prediction.clone()),
+            probability: Some(probability),
+        }
+    }
+}
+
+pub(super) async fn scheduled(
+    id: &str,
+    model: &str,
+    effort: &str,
+    minimum: u8,
+) -> Result<Reading, String> {
+    let Ok(data) = cache::pin(false).await else {
+        return Ok(Reading::skipped("reference_unavailable"));
+    };
+    if !data.detector.has_calibration() {
+        return Ok(Reading::skipped("uncalibrated"));
+    }
+    let Some(claimed) = data.detector.match_model(model) else {
+        // No comparison is possible. Avoid billing three probes for an unlisted model.
+        return Ok(Reading::skipped("unlisted"));
+    };
+    if !monitor::model_is_available(model).await {
+        return Ok(Reading::skipped("preset_unavailable"));
+    }
+    let challenges = prepare_challenges(1)?.pop().ok_or(INVALID)?;
+    let target = Box::pin(Target::account(id, model.into(), Some(effort.into()))).await?;
+    let replies = futures::future::join_all(
+        challenges
+            .iter()
+            .map(|c| target.request(&c.prompt, None, Some(c.expected_count), |_| {})),
+    )
+    .await;
+    let mut outputs = Vec::with_capacity(3);
+    for (challenge, reply) in challenges.iter().zip(replies) {
+        let reply = reply?;
+        if reply.error.is_some() {
+            return Ok(Reading::skipped("failed"));
+        }
+        outputs.push(core::Output {
+            text: reply.accepted_text,
+            expected_count: challenge.expected_count as u64,
+        });
+    }
+    let detector = data.detector.clone();
+    let analysis = tokio::task::spawn_blocking(move || detector.analyze(&outputs, true))
+        .await
+        .map_err(|_| "pelican.error.workerFailed")?;
+    Ok(Reading::scored(claimed, &analysis, minimum))
+}
+
 fn summarize(
     summary: &mut FingerprintSummary,
     analysis: &Analysis,
@@ -502,14 +623,17 @@ fn summarize(
         }
         (Decision::Unscorable, _) => "unscorable",
         (_, None) => "unlisted",
-        _ if analysis.probability.is_none_or(|p| p < 0.75) => {
-            summary.warnings.push("low_confidence".into());
-            "low_confidence"
-        }
-        (_, Some((id, _))) if analysis.prediction == id => "match",
-        (_, Some((_, family))) if analysis.family_prediction == family => "same_family",
-        _ => "mismatch",
+        (_, Some(expected)) => model_verdict(
+            expected,
+            &analysis.prediction,
+            &analysis.family_prediction,
+            analysis.probability.unwrap_or_default(),
+            75,
+        ),
     };
+    if verdict == "low_confidence" {
+        summary.warnings.push("low_confidence".into());
+    }
     summary.match_verdict = Some(verdict.into());
     summary.median_ttft_ms = median(
         summary
@@ -530,6 +654,16 @@ fn summarize(
     let mut value = json!(analysis);
     value["candidates"] = json!(candidates);
     value
+}
+
+// Only the numbered challenges belong in the fingerprint reasoning metric.
+// Later tokenizer probes contribute to billing, but are not challenge samples.
+fn sample_reasoning_tokens(usage: &Value) -> Option<u64> {
+    [usage, &usage["output_tokens_details"], &usage["completion_tokens_details"]]
+        .into_iter()
+        .find_map(|part| {
+            part["reasoning_tokens"].as_u64().or_else(|| part["reasoningTokens"].as_u64())
+        })
 }
 
 #[derive(Default)]
@@ -667,6 +801,7 @@ pub(super) async fn run(job: &ActiveBatch, index: usize, batch: &Batch) -> Resul
         let _ = job.update(|b| {
             if let Some(fp) = b.items[index].fingerprint.as_mut() {
                 let s = &mut fp.samples[c.index];
+                s.reasoning_tokens = r.usage.as_ref().and_then(sample_reasoning_tokens);
                 s.accepted_count = r.count;
                 s.status = if r.error.is_none() {
                     "completed"
@@ -842,6 +977,86 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires DUBIAS_REF and DUBIAS_DATA"]
+    fn scheduled_strict_scoring_with_official_outputs() {
+        use std::{fs, path::PathBuf};
+        let data = PathBuf::from(std::env::var_os("DUBIAS_DATA").unwrap());
+        let upstream = PathBuf::from(std::env::var_os("DUBIAS_REF").unwrap());
+        let detector = core::Detector::from_bytes(
+            &fs::read(data.join("bundle.json")).unwrap(),
+            &fs::read(data.join("shared_detector.bin")).unwrap(),
+        )
+        .unwrap();
+        let cases: Value = serde_json::from_slice(
+            &fs::read(upstream.join("sdk/conformance/analyze.json")).unwrap(),
+        )
+        .unwrap();
+        let mut scored = 0;
+        let mut skipped = 0;
+        for case in cases["cases"].as_array().unwrap() {
+            let outputs: Vec<core::Output> =
+                serde_json::from_value(case["outputs"].clone()).unwrap();
+            let analysis = detector.analyze(&outputs, true);
+            let other = detector.match_model("gpt-5.5").unwrap();
+            let reading = Reading::scored(other, &analysis, 75);
+            if case["expected"]["decision"] != "scored" {
+                assert!(reading.probability.is_none());
+                assert!(reading.prediction.is_none());
+                skipped += 1;
+                continue;
+            }
+            let expected = case["expected"]["prediction"].as_str().unwrap();
+            let claimed = detector.match_model(expected).unwrap();
+            assert_eq!(reading.prediction.as_deref(), Some(expected));
+            assert_eq!(reading.verdict, "mismatch");
+            assert_eq!(Reading::scored(claimed, &analysis, 75).verdict, "match");
+            assert_eq!(
+                Reading::scored(claimed, &analysis, 100).verdict,
+                "low_confidence"
+            );
+            scored += 1;
+        }
+        assert!(scored > 0 && skipped > 0);
+    }
+
+    #[test]
+    fn scheduled_fingerprint_requires_complete_calibrated_evidence() {
+        let mut analysis: Analysis = serde_json::from_value(json!({
+            "decision":"scored", "prediction":"model", "prediction_name":"Model",
+            "family_prediction":"family", "family_prediction_name":"Family",
+            "results":[], "probability":0.75, "probability_status":"reference_calibrated",
+            "used_outputs":3, "diagnostics":[], "method":"test",
+            "model_version":{"base_sha256":"fixture"},
+            "evidence":{"insufficient":false,"label":"","reason":"","method":"test"}
+        }))
+        .unwrap();
+        let classify = |a: &Analysis, limit| Reading::scored(("model", "family"), a, limit).verdict;
+        assert_eq!(classify(&analysis, 75), "match");
+        assert_eq!(classify(&analysis, 76), "low_confidence");
+        analysis.prediction = "other".into();
+        assert_eq!(classify(&analysis, 75), "same_family");
+        analysis.family_prediction = "elsewhere".into();
+        assert_eq!(classify(&analysis, 75), "mismatch");
+        for p in [None, Some(f64::NAN), Some(-0.1), Some(1.01)] {
+            analysis.probability = p;
+            assert_eq!(classify(&analysis, 75), "uncalibrated");
+        }
+        analysis.probability = Some(0.12);
+        analysis.probability_status = core::ProbabilityStatus::Unavailable;
+        assert_eq!(classify(&analysis, 75), "uncalibrated");
+        analysis.probability_status = core::ProbabilityStatus::ReferenceCalibrated;
+        analysis.used_outputs = 2;
+        assert_eq!(classify(&analysis, 75), "unscorable");
+        analysis.used_outputs = 3;
+        for decision in [Decision::Partial, Decision::Unscorable, Decision::NotModel] {
+            analysis.decision = decision;
+            assert!(Reading::scored(("model", "family"), &analysis, 75)
+                .probability
+                .is_none());
+        }
+    }
+
+    #[test]
     fn no_benchmark_defaults_or_images_in_snapshots() {
         let old: StartRequest = serde_json::from_value(json!({"accountIds":["test"]})).unwrap();
         assert_eq!(old.mode, TestMode::Benchmark);
@@ -970,6 +1185,27 @@ mod tests {
         assert_eq!(anth_none["thinking"], json!({"type": "disabled"}));
         assert!(anth_none.get("output_config").is_none());
     }
+    #[test]
+    fn fingerprint_sample_reasoning_distinguishes_missing_zero_and_reported_counts() {
+        let mut sample: FingerprintSampleSummary = serde_json::from_value(json!({
+            "index": 0, "lang": "zh", "expectedCount": 300, "acceptedCount": 268,
+            "imageMode": false, "status": "completed"
+        })).unwrap();
+        assert_eq!(sample.reasoning_tokens, None);
+        assert!(json!(&sample).get("reasoningTokens").is_none());
+        for (usage, count) in [
+            (json!({"output_tokens_details":{"reasoning_tokens":0}}), Some(0)),
+            (json!({"completion_tokens_details":{"reasoning_tokens":42}}), Some(42)),
+            (json!({"reasoning_tokens":31}), Some(31)),
+            (json!({"reasoningTokens":18}), Some(18)),
+            (json!({"output_tokens":400}), None),
+            (json!({"reasoning_tokens":-1}), None),
+        ] {
+            sample.reasoning_tokens = sample_reasoning_tokens(&usage);
+            assert_eq!(json!(&sample)["reasoningTokens"].as_u64(), count);
+        }
+    }
+
     #[test]
     fn missing_usage_stays_missing() {
         let mut usage = Usage::default();

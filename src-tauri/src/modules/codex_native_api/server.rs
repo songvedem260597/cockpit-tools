@@ -94,14 +94,45 @@ pub(super) struct AppState {
     pub identity: Arc<IdentityStore>,
     pub options: Options,
     pub(super) large_uploads: Arc<super::large_upload::Queue>,
+    pub(super) request_keys: Arc<super::delivery::Registry>,
     pub stop: StopSignal,
     pub anthropic_search: Arc<super::anthropic_search_cache::Cache>,
+    pub compaction_tools: Arc<super::compaction_tools_cache::Cache>,
     pub workbuddy_delegate: Arc<super::workbuddy_delegate_runtime::Registry>,
     activity: Arc<Activity>,
     capacity: Arc<Semaphore>,
 }
 
 impl AppState {
+    #[cfg(test)]
+    pub(super) async fn test_state(
+        host: Arc<dyn Host>,
+        identity_path: PathBuf,
+    ) -> (Arc<Self>, watch::Sender<bool>) {
+        let options = Options::default();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let identity = Arc::new(IdentityStore::open(identity_path.clone()).unwrap());
+        let delegate = super::workbuddy_delegate_runtime::Registry::new(
+            identity_path.with_extension("ag-sessions"),
+            identity_path.with_extension("wb-sessions"),
+        );
+        let state = Arc::new(Self {
+            large_uploads: super::large_upload::for_listener().await,
+            request_keys: Default::default(),
+            reasoning_proofs: Default::default(),
+            anthropic_search: Default::default(),
+            compaction_tools: Default::default(),
+            workbuddy_delegate: Arc::new(delegate),
+            host,
+            identity,
+            capacity: Arc::new(Semaphore::new(options.max_in_flight)),
+            options,
+            stop: StopSignal(stop_rx),
+            activity: Arc::new(Activity::default()),
+        });
+        (state, stop_tx)
+    }
+
     pub(super) fn begin_with_peer(
         &self,
         peer: Option<SocketAddr>,
@@ -196,6 +227,19 @@ pub struct Handle {
 }
 
 impl Handle {
+    pub(crate) fn set_acp_limits(&self, collection: &crate::models::codex_local_access::CodexLocalAccessCollection) {
+        self.delegate.configure_capacity(collection);
+    }
+
+    pub(crate) fn acp_status(&self, release_idle: bool) -> crate::models::codex_local_access::CodexAcpStatus {
+        self.delegate.capacity_status(release_idle)
+    }
+
+    #[cfg(test)]
+    pub(super) fn acp_registry(&self) -> Arc<super::workbuddy_delegate_runtime::Registry> {
+        self.delegate.clone()
+    }
+
     #[cfg(test)]
     pub(super) fn upload_queue(&self) -> Arc<super::large_upload::Queue> {
         self.state.0.borrow().large_uploads.clone()
@@ -344,12 +388,24 @@ pub async fn start(
     identity_path: PathBuf,
     options: Options,
 ) -> Result<Handle, String> {
+    start_with_acp(addr, host, identity_path, options, None).await
+}
+
+pub(crate) async fn start_with_acp(
+    addr: SocketAddr,
+    host: Arc<dyn Host>,
+    identity_path: PathBuf,
+    options: Options,
+    collection: Option<&crate::models::codex_local_access::CodexLocalAccessCollection>,
+) -> Result<Handle, String> {
     if options.max_body_bytes == 0 || options.max_upload_bytes == 0 || options.max_event_bytes == 0
     {
         return Err("Native API limits must be greater than zero".to_string());
     }
     let antigravity_sessions = identity_path.with_extension("antigravity-sessions");
-    let workbuddy_sessions = identity_path.with_extension("workbuddy-sessions");
+    let workbuddy_sessions = identity_path.with_extension(if super::workbuddy_cli::separate_sessions() {
+        "workbuddy-cli-sessions"
+    } else { "workbuddy-sessions" });
     let handoff = super::identity::begin_handoff(&identity_path)?;
     let (stop, receiver) = watch::channel(false);
     let identity = super::blocking::run(
@@ -384,12 +440,17 @@ pub async fn start(
     identity.set_shared_continuation_references(options.shared_continuation_references);
     let identity = Arc::new(identity);
     let delegate = super::workbuddy_delegate_runtime::Registry::new(antigravity_sessions, workbuddy_sessions);
+    if let Some(collection) = collection {
+        delegate.configure_capacity(collection);
+    }
     #[cfg(test)]
     let delegate = delegate.with_antigravity_fixture(host.antigravity_fixture());
     let state = Arc::new(AppState {
         large_uploads: super::large_upload::for_listener().await,
+        request_keys: Default::default(),
         reasoning_proofs: Default::default(),
         anthropic_search: Default::default(),
+        compaction_tools: Default::default(),
         workbuddy_delegate: Arc::new(delegate),
         host: host.clone(),
         identity: identity.clone(),
@@ -767,6 +828,9 @@ impl IntoResponse for ServiceError {
     fn into_response(self) -> Response {
         let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::BAD_GATEWAY);
         let mut response = (status, Json(super::output_error::json_error(&self))).into_response();
+        if super::delivery::no_automatic_retry(self.code) {
+            response.headers_mut().insert("x-should-retry", HeaderValue::from_static("false"));
+        }
         if let Some(delay) = self.retry_after {
             let seconds = delay
                 .as_secs()

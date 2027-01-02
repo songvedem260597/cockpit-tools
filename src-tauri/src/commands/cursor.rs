@@ -40,8 +40,15 @@ pub fn import_cursor_from_local(app: AppHandle) -> Result<Vec<CursorAccount>, St
 }
 
 #[tauri::command]
-pub fn export_cursor_accounts(account_ids: Vec<String>) -> Result<String, String> {
-    cursor_account::export_accounts(&account_ids)
+pub async fn export_cursor_accounts(
+    account_ids: Vec<String>,
+    include_report: Option<bool>,
+) -> Result<crate::modules::account_export::Response, String> {
+    tokio::task::spawn_blocking(move || {
+        cursor_account::export_accounts(&account_ids)?.response(include_report.unwrap_or(false))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -86,7 +93,7 @@ pub async fn refresh_all_cursor_tokens(app: AppHandle) -> Result<i32, String> {
     let started_at = Instant::now();
     logger::log_info("[Cursor Command] 批量刷新开始");
 
-    let results = cursor_account::refresh_all_tokens().await?;
+    let results = cursor_account::refresh_tokens(false, None).await?;
     let success_count = results.iter().filter(|(_, r)| r.is_ok()).count();
     finish_cursor_batch_refresh(&app, success_count, started_at);
     Ok(success_count as i32)

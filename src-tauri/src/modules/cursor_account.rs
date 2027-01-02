@@ -12,6 +12,7 @@ use crate::modules::{account, logger};
 
 const ACCOUNTS_INDEX_FILE: &str = "cursor_accounts.json";
 const ACCOUNTS_DIR: &str = "cursor_accounts";
+const CURSOR_REAUTH_REQUIRED: &str = "Cursor refresh token 已失效，请重新导入账号";
 const CURSOR_QUOTA_ALERT_COOLDOWN_SECONDS: i64 = 10 * 60;
 const CURSOR_ACCESS_TOKEN_REFRESH_THRESHOLD_SECONDS: i64 = 5 * 60;
 
@@ -154,6 +155,7 @@ fn save_account_file(account: &CursorAccount) -> Result<(), String> {
 
 // Record credential-switch success separately from refresh activity.
 pub fn touch_last_used(account_id: &str) -> Result<(), String> {
+    let _lock = CURSOR_ACCOUNT_INDEX_LOCK.lock().map_err(|_| "获取账号写入锁失败")?;
     let mut account = load_account(account_id)
         .ok_or_else(|| format!("Cursor account not found: {}", account_id))?;
     account.last_switched_at = Some(now_ts());
@@ -192,16 +194,56 @@ fn upsert_account_record(account: CursorAccount) -> Result<CursorAccount, String
     Ok(account)
 }
 
-fn persist_quota_query_error(account_id: &str, message: &str) {
+#[test]
+fn cursor_keeper_requires_a_due_grant_and_stops_only_for_confirmed_expiry() {
+    let mut account: CursorAccount = serde_json::from_value(serde_json::json!({
+        "id":"cursor-timer", "email":"fixture@example.invalid", "created_at":1, "last_used":1,
+        "access_token":"expired", "refresh_token":"renew"
+    })).unwrap();
+    assert!(keeper_refresh_due(&account));
+    account.quota_query_last_error = Some("GetPlanInfo 401".into());
+    assert!(keeper_refresh_due(&account));
+    account.quota_query_last_error = Some(CURSOR_REAUTH_REQUIRED.into());
+    assert!(!keeper_refresh_due(&account));
+    let mut relogin = account.clone();
+    relogin.refresh_token = Some("new".into());
+    assert!(!session_matches(&account, &relogin));
+    relogin.quota_query_last_error = None;
+    assert!(keeper_refresh_due(&relogin));
+    relogin.refresh_token = None;
+    assert!(!keeper_refresh_due(&relogin));
+}
+
+fn session_matches(a: &CursorAccount, b: &CursorAccount) -> bool {
+    a.id == b.id && a.created_at == b.created_at && a.access_token == b.access_token
+        && a.refresh_token == b.refresh_token
+}
+
+pub(crate) fn refresh_revoked(account: &CursorAccount) -> bool {
+    account.quota_query_last_error.as_deref() == Some(CURSOR_REAUTH_REQUIRED)
+}
+
+pub(crate) fn keeper_refresh_due(account: &CursorAccount) -> bool {
+    !refresh_revoked(account)
+        && account.refresh_token.as_deref().is_some_and(|token| !token.trim().is_empty())
+        && access_token_needs_refresh(&account.access_token)
+}
+
+fn persist_quota_query_error(previous: &CursorAccount, message: &str) {
     let Ok(_lock) = CURSOR_ACCOUNT_INDEX_LOCK.lock() else {
         return;
     };
-    let Some(mut account) = load_account(account_id) else {
+    let Some(mut account) = load_account(&previous.id) else {
         return;
     };
+    if !session_matches(previous, &account) || (refresh_revoked(&account) && message != CURSOR_REAUTH_REQUIRED) {
+        return;
+    }
     account.quota_query_last_error = Some(message.to_string());
     account.quota_query_last_error_at = Some(chrono::Utc::now().timestamp_millis());
-    let _ = save_account_file(&account);
+    if let Err(error) = save_account_file(&account) {
+        logger::log_warn(&format!("[Cursor Refresh] could not store failure: {error}"));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -603,10 +645,12 @@ fn upsert_account_with_source(
         last_used: now,
     });
 
+    let restored_login = refresh_revoked(&account)
+        && (account.access_token != payload.access_token || account.refresh_token != payload.refresh_token);
     apply_payload(&mut account, payload, resolved_auth_id);
     account.id = account_id;
     account.created_at = created_at;
-    if !from_local {
+    if !from_local || restored_login {
         account.quota_query_last_error = None;
         account.quota_query_last_error_at = None;
     }
@@ -624,33 +668,45 @@ fn upsert_account_with_source(
 }
 
 pub fn remove_account(account_id: &str) -> Result<(), String> {
-    let _lock = CURSOR_ACCOUNT_INDEX_LOCK
-        .lock()
-        .map_err(|_| "获取 Cursor 账号锁失败".to_string())?;
-    let path = resolve_account_file_path(account_id)?;
-    let _file_lock = crate::modules::account_file_crypto::lock_account_file_for_write(&path)?;
-    let mut index = load_account_index_checked()?;
-    index.accounts.retain(|item| item.id != account_id);
-    index_store()?.replace_with_removals(&index, &[account_id.to_string()])?;
-    crate::modules::atomic_write::remove_file_locked(&path)
-        .map_err(|error| format!("删除账号文件失败: {error}"))?;
-    Ok(())
+    remove_accounts(&[account_id.to_string()])
 }
 
 pub fn remove_accounts(account_ids: &[String]) -> Result<(), String> {
-    for id in account_ids {
-        remove_account(id)?;
-    }
-    Ok(())
+    let account_ids = account_ids
+        .iter()
+        .map(|id| normalize_account_id(id))
+        .collect::<Result<Vec<_>, _>>()?;
+    crate::modules::provider_account_deletion::remove(
+        &CURSOR_ACCOUNT_INDEX_LOCK,
+        index_store()?,
+        &account_ids,
+        |ids| {
+            let mut index = load_account_index_checked()?;
+            index
+                .accounts
+                .retain(|item| !ids.contains(item.id.as_str()));
+            Ok(index)
+        },
+    )
 }
 
 pub fn update_account_tags(account_id: &str, tags: Vec<String>) -> Result<CursorAccount, String> {
-    let mut account = load_account(account_id).ok_or_else(|| "账号不存在".to_string())?;
-    account.tags = Some(tags);
-    account.last_used = now_ts();
-    let updated = account.clone();
-    upsert_account_record(account)?;
-    Ok(updated)
+    let _lock = CURSOR_ACCOUNT_INDEX_LOCK
+        .lock()
+        .map_err(|_| "获取账号写入锁失败")?;
+    let mut index = load_account_index_checked()?;
+    if !index.accounts.iter().any(|row| row.id == account_id) {
+        return Err("账号不存在".into());
+    }
+    let account: CursorAccount = crate::modules::secure_account_storage::update_stored_tags(
+        &resolve_account_file_path(account_id)?,
+        "cursor",
+        account_id,
+        Some(tags),
+    )?;
+    refresh_summary(&mut index, &account);
+    save_account_index(&index)?;
+    Ok(account)
 }
 
 // ---------------------------------------------------------------------------
@@ -818,12 +874,12 @@ pub fn import_from_json(json_content: &str) -> Result<Vec<CursorAccount>, String
     Err("无法解析 JSON 内容".to_string())
 }
 
-pub fn export_accounts(account_ids: &[String]) -> Result<String, String> {
-    let accounts: Vec<CursorAccount> = account_ids
-        .iter()
-        .filter_map(|id| load_account(id))
-        .collect();
-    serde_json::to_string_pretty(&accounts).map_err(|e| format!("序列化失败: {}", e))
+pub fn export_accounts(
+    account_ids: &[String],
+) -> Result<crate::modules::account_export::Report, String> {
+    crate::modules::account_export::collect(account_ids, load_account, |account| {
+        (&account.id, true)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1304,7 +1360,7 @@ async fn exchange_refresh_token_with_client(
     })?;
 
     if status == 401 || status == 403 {
-        return Err("Cursor refresh token 已过期或无效，请重新导入账号".to_string());
+        return Err(CURSOR_REAUTH_REQUIRED.to_string());
     }
     if status != 200 {
         let detail = body.trim();
@@ -1333,7 +1389,7 @@ async fn refresh_account_access_token_with_client(
 
     let response = exchange_refresh_token_with_client(client, refresh_token.as_str()).await?;
     if response.should_logout {
-        return Err("Cursor refresh token 已失效，请重新导入账号".to_string());
+        return Err(CURSOR_REAUTH_REQUIRED.to_string());
     }
 
     let new_access_token = normalize_non_empty(response.access_token.as_deref())
@@ -1584,9 +1640,9 @@ async fn fetch_sand_usage_with_client(
 // Refresh (updates our own account storage + fetches usage from official APIs)
 // ---------------------------------------------------------------------------
 
-async fn refresh_account_async_once(account_id: &str) -> Result<CursorAccount, String> {
-    crate::modules::platform_account_proxy::with_route("cursor", account_id, async {
-        let existing = load_account(account_id).ok_or_else(|| "账号不存在".to_string())?;
+async fn refresh_account_async_once(existing: CursorAccount) -> Result<CursorAccount, String> {
+    let account_id = existing.id.clone();
+    crate::modules::platform_account_proxy::with_route("cursor", &account_id, async {
         logger::log_info(&format!(
             "[Cursor Refresh] 开始刷新账号: id={}, email={}",
             existing.id, existing.email
@@ -1604,6 +1660,7 @@ async fn refresh_account_async_once(account_id: &str) -> Result<CursorAccount, S
                     ));
                 }
                 Ok(false) => {}
+                Err(err) if err == CURSOR_REAUTH_REQUIRED => return Err(err),
                 Err(err) => {
                     logger::log_warn(&format!(
                         "[Cursor Refresh] access token 刷新失败，继续使用现有 token: id={}, error={}",
@@ -1935,10 +1992,7 @@ fn commit_cursor_refresh(
     let current = load_account(&previous.id).ok_or_else(|| "账号不存在".to_string())?;
     // A quota request can finish after deletion, another refresh, or re-login.
     // Keep the account currently in storage if the request used old credentials.
-    if current.created_at != previous.created_at
-        || current.access_token != previous.access_token
-        || current.refresh_token != previous.refresh_token
-    {
+    if !session_matches(&current, &previous) {
         return Ok(current);
     }
     refreshed.tags = current.tags;
@@ -1962,21 +2016,68 @@ fn commit_cursor_refresh(
     Ok(refreshed)
 }
 
-pub async fn refresh_account_async(account_id: &str) -> Result<CursorAccount, String> {
-    let result = refresh_account_async_once(account_id).await;
-    if let Err(err) = &result {
-        persist_quota_query_error(account_id, err);
+// The keeper and both timers may reach the same refresh grant concurrently.
+fn share_cursor_refresh(
+    account: CursorAccount,
+) -> impl std::future::Future<Output = Result<CursorAccount, String>> {
+    use futures_util::future::{BoxFuture, FutureExt, WeakShared};
+    use std::sync::LazyLock;
+    type Flight = WeakShared<BoxFuture<'static, Result<CursorAccount, String>>>;
+    static ACTIVE: LazyLock<Mutex<HashMap<String, Flight>>> = LazyLock::new(Default::default);
+    let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(flight) = active.get(&account.id).and_then(WeakShared::upgrade) {
+        return flight;
     }
-    result
+    active.retain(|_, flight| flight.upgrade().is_some());
+    let id = account.id.clone();
+    let flight = async move {
+        let result = refresh_account_async_once(account.clone()).await;
+        if let Err(error) = &result {
+            let message = error.clone();
+            tokio::task::spawn_blocking(move || persist_quota_query_error(&account, &message))
+                .await.map_err(|err| err.to_string())?;
+        }
+        result
+    }.boxed().shared();
+    if let Some(weak) = flight.downgrade() {
+        active.insert(id, weak);
+    }
+    flight
 }
 
-pub async fn refresh_all_tokens() -> Result<Vec<(String, Result<CursorAccount, String>)>, String> {
-    let ids = list_accounts()
-        .into_iter()
-        .filter(|account| !is_banned_account(account))
-        .map(|account| account.id)
-        .collect();
-    Ok(refresh_tokens_for_ids(ids).await)
+pub(crate) async fn refresh_cursor_session(id: &str, automatic: bool) -> Result<CursorAccount, String> {
+    let id = normalize_account_id(id)?;
+    let account = tokio::task::spawn_blocking(move || load_account(&id).filter(|a| a.id == id))
+        .await.map_err(|e| e.to_string())?.ok_or("账号不存在")?;
+    if automatic && refresh_revoked(&account) {
+        return Err(CURSOR_REAUTH_REQUIRED.to_string());
+    }
+    share_cursor_refresh(account).await
+}
+
+pub async fn refresh_account_async(account_id: &str) -> Result<CursorAccount, String> {
+    refresh_cursor_session(account_id, false).await
+}
+
+pub async fn refresh_tokens(
+    automatic: bool, account_id: Option<String>,
+) -> Result<Vec<(String, Result<CursorAccount, String>)>, String> {
+    let ids = tokio::task::spawn_blocking(move || {
+        let current_only = account_id.is_some();
+        let accounts = match account_id {
+            Some(id) => vec![load_account(&id).filter(|a| a.id == id).ok_or("账号不存在")?],
+            None => list_accounts_checked()?,
+        };
+        Ok::<_, String>(accounts.into_iter()
+            .filter(|a| (current_only || !is_banned_account(a)) && !(automatic && refresh_revoked(a)))
+            .map(|a| a.id).collect::<Vec<_>>())
+    }).await.map_err(|error| error.to_string())??;
+    let mut results = Vec::with_capacity(ids.len());
+    for id in ids {
+        let result = refresh_cursor_session(&id, automatic).await;
+        results.push((id, result));
+    }
+    Ok(results)
 }
 
 pub async fn refresh_tokens_for_ids(ids: Vec<String>) -> Vec<(String, Result<CursorAccount, String>)> {

@@ -39,41 +39,42 @@ pub(crate) fn referenced_workbuddy_sources<'a>(
 
 const WORKBUDDY_ACP_SOURCE_PREFIX: &str = "workbuddy-oauth:";
 
-async fn load_workbuddy_acp_source(source_id: &str) -> Result<crate::models::workbuddy::WorkbuddyAccount, String> {
-    if !antigravity_acp_model_id(source_id) || source_id.contains(['/', ':']) {
-        return Err("WORKBUDDY_DELEGATE_SOURCE_UNAVAILABLE".into());
-    }
-    let source_id = source_id.to_owned();
-    let mut source = tokio::task::spawn_blocking(move || {
-        crate::modules::workbuddy_account::renewal::current_for_acp(&source_id)
-            .filter(|source| source.id == source_id)
-    })
-    .await
-    .map_err(|_| "WORKBUDDY_DELEGATE_SOURCE_UNAVAILABLE")?
-    .ok_or("WORKBUDDY_DELEGATE_SOURCE_UNAVAILABLE")?;
-    if source.quota_query_last_error.as_deref() == Some(crate::modules::workbuddy_oauth::REAUTH_REQUIRED)
-        || source.status.as_deref() == Some("reauth_required")
-    {
-        return Err("WORKBUDDY_DELEGATE_SOURCE_UNAVAILABLE".into());
-    }
-    if source.expires_at.is_some_and(|expiry| crate::modules::workbuddy_account::renewal::millis(expiry) <= now_ms())
-        && source.refresh_token.as_deref().is_some_and(|token| !token.is_empty())
-    {
-        source = crate::modules::workbuddy_account::maintain_session(&source.id).await
-            .map_err(|_| "WORKBUDDY_DELEGATE_SOURCE_UNAVAILABLE")?;
-    }
-    workbuddy_delegate_validate_source(&source)?;
-    Ok(source)
+fn workbuddy_cli_login_required() -> native_contract::ServiceError {
+    native_error(401, "workbuddy_cli_login_required",
+        "Sign in to CodeBuddy CLI before using this account.")
+        .with_upstream_not_sent(true)
 }
 
-fn workbuddy_acp_source_error(reason: String) -> native_contract::ServiceError {
-    let message = if reason == "WORKBUDDY_DELEGATE_SOURCE_UNAVAILABLE" {
-        "The bound WorkBuddy account is unavailable. Check its login in Cockpit and reauthorize that account if needed."
-    } else {
-        &reason
-    };
-    let status = if reason == "WORKBUDDY_DELEGATE_SOURCE_UNAVAILABLE" { 401 } else { 403 };
-    native_error(status, "workbuddy_delegate_source_unavailable", message)
+fn workbuddy_cli_member_error() -> native_contract::ServiceError {
+    native_error(
+        403,
+        "workbuddy_cli_member_mismatch",
+        "This WorkBuddy member is not bound to the standalone CLI",
+    )
+}
+
+fn standalone_workbuddy_selection(
+    cli: Arc<native_api::workbuddy_cli::Binding>,
+    member: &str,
+    model: &str,
+    effort: String,
+    shared_catalog: bool,
+) -> Result<native_contract::WorkbuddyDelegateSelection, native_contract::ServiceError> {
+    if cli.member_id != member {
+        return Err(workbuddy_cli_member_error());
+    }
+    Ok(native_contract::WorkbuddyDelegateSelection {
+        image_generation: false,
+        acp_tools: Default::default(),
+        source_generation: cli.generation.clone(),
+        route: native_workbuddy::delegate_route(member, model)?,
+        domestic: true,
+        access_token: String::new(),
+        standalone_cli: Some(cli),
+        effort,
+        antigravity_source: None,
+        shared_model_catalog: shared_catalog,
+    })
 }
 
 async fn select_workbuddy_acp_source(
@@ -82,21 +83,9 @@ async fn select_workbuddy_acp_source(
     effort: String,
     shared_catalog: bool,
 ) -> Result<native_contract::WorkbuddyDelegateSelection, native_contract::ServiceError> {
-    let source_id = member.strip_prefix(WORKBUDDY_ACP_SOURCE_PREFIX).unwrap_or_default();
-    let source = load_workbuddy_acp_source(source_id).await.map_err(workbuddy_acp_source_error)?;
-    Ok(native_contract::WorkbuddyDelegateSelection {
-        image_generation: false,
-        acp_tools: Default::default(),
-        source_generation: workbuddy_delegate_source_generation(source_id, &source),
-        route: native_workbuddy::delegate_route(member, model)?,
-        domestic: workbuddy_delegate_domestic(&source).map_err(|error| {
-            native_error(400, "workbuddy_delegate_region_unsupported", &error)
-        })?,
-        access_token: source.access_token,
-        effort,
-        antigravity_source: None,
-        shared_model_catalog: shared_catalog,
-    })
+    let cli = native_api::workbuddy_cli::binding_for(member)?
+        .ok_or_else(workbuddy_cli_login_required)?;
+    standalone_workbuddy_selection(cli, member, model, effort, shared_catalog)
 }
 
 async fn probe_workbuddy_acp_models(source_id: &str) -> Result<Vec<AcpPoolModel>, String> {
@@ -246,6 +235,11 @@ fn workbuddy_delegate_validate_key_scope(
             "Select a model from this account's verified ACP catalog",
         ));
     }
+    if config.provider_account_id.starts_with(WORKBUDDY_ACP_SOURCE_PREFIX)
+        && !native_api::workbuddy_cli::eligible_member(&config.provider_account_id)
+    {
+        return Err(workbuddy_cli_login_required());
+    }
     if !config.provider_account_id.starts_with(WORKBUDDY_ACP_SOURCE_PREFIX)
         && !config.provider_account_id.starts_with(ANTIGRAVITY_ACP_SOURCE_PREFIX)
         && service_account_paused(collection, &config.provider_account_id) {
@@ -256,46 +250,6 @@ fn workbuddy_delegate_validate_key_scope(
         ));
     }
     Ok(())
-}
-
-fn workbuddy_delegate_validate_source(
-    source: &crate::models::workbuddy::WorkbuddyAccount,
-) -> Result<(), String> {
-    if source
-        .enterprise_id
-        .as_deref()
-        .is_some_and(|id| !id.trim().is_empty())
-    {
-        // The installed CLI bootstrap currently accepts only a personal token;
-        // without a proven tenant pin, silently selecting its default is unsafe.
-        return Err("WORKBUDDY_DELEGATE_ENTERPRISE_UNSUPPORTED".into());
-    }
-    if source.access_token.trim().is_empty()
-        || source.expires_at.is_some_and(|expiry| crate::modules::workbuddy_account::renewal::millis(expiry) <= now_ms())
-        || source
-            .status
-            .as_deref()
-            .is_some_and(|status| matches!(status, "expired" | "reauth_required" | "reauthorization_required"))
-    {
-        return Err("WORKBUDDY_DELEGATE_SOURCE_UNAVAILABLE".into());
-    }
-    Ok(())
-}
-
-fn workbuddy_delegate_source_generation(
-    reference: &str,
-    source: &crate::models::workbuddy::WorkbuddyAccount,
-) -> String {
-    let scope = codex_account::workbuddy_model_catalog_scope(source);
-    format!("wb2:{}", workbuddy_delegate_hash(&json!([reference, scope]).to_string()))
-}
-
-fn workbuddy_delegate_domestic(
-    _source: &crate::models::workbuddy::WorkbuddyAccount,
-) -> Result<bool, String> {
-    // WorkBuddy is the domestic platform; WorkBuddy AI has a separate account
-    // module. source.domain is an X-Domain tenant routing value, NOT a region.
-    Ok(true)
 }
 
 async fn native_workbuddy_delegate_selection(
@@ -333,7 +287,7 @@ async fn native_workbuddy_delegate_selection(
         let (AcpLaunchPlatform::Workbuddy,source) = codex_account::acp_source(&account)? else {return None;};
         (account.id == legacy_id && !account.requires_reauth).then(||source.to_owned())
     }).await.map_err(|_|native_error(503,"workbuddy_delegate_unavailable","Could not read the linked account"))?
-        .ok_or_else(||workbuddy_acp_source_error("WORKBUDDY_DELEGATE_SOURCE_UNAVAILABLE".into()))?;
+        .ok_or_else(workbuddy_cli_login_required)?;
     if collection.paused_account_ids.contains(&reference){
         return Err(native_error(403,"workbuddy_delegate_source_paused","The configured WorkBuddy source is paused"));
     }
@@ -468,20 +422,11 @@ async fn load_workbuddy_delegate_catalog(
     workbuddy_account_id: String,
     model_id: Option<String>,
 ) -> Result<Value, String> {
-    let source = load_workbuddy_acp_source(&workbuddy_account_id).await?;
-    tokio::task::spawn_blocking(crate::modules::workbuddy_account::prepare_local_auth_key)
-        .await
-        .map_err(|_| "WORKBUDDY_DELEGATE_SOURCE_UNAVAILABLE")?
-        .map_err(|error| format!("WORKBUDDY_DELEGATE_KEY_ERROR: {error}"))?;
-    match model_id.filter(|model| !model.trim().is_empty()) {
-        Some(model) => native_api::workbuddy_delegate_catalog_for_model(source, model).await,
-        None => native_api::workbuddy_delegate_catalog_for_source(source).await,
-    }
-    .map_err(|reason| if native_api::acp_runtime::issue(&reason).is_some() {
-        reason
-    } else {
-        "WORKBUDDY_DELEGATE_CATALOG_UNAVAILABLE".to_string()
-    })
+    let member = format!("{WORKBUDDY_ACP_SOURCE_PREFIX}{workbuddy_account_id}");
+    let cli = native_api::workbuddy_cli::catalog_binding(&member)
+        .map_err(|e| e.code.to_owned())?
+        .ok_or("workbuddy_cli_login_required")?;
+    native_api::standalone_workbuddy_catalog(cli, model_id).await
 }
 
 fn workbuddy_delegate_profile_root() -> Result<PathBuf, String> {
@@ -493,7 +438,7 @@ fn workbuddy_delegate_profile_id_valid(id: &str) -> bool {
         .is_some_and(|suffix| suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn workbuddy_delegate_hash(value: &str) -> String {
+pub(crate) fn workbuddy_delegate_hash(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))
 }
 

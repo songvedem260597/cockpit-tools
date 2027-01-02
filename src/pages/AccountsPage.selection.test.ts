@@ -4,6 +4,7 @@ import { Children, isValidElement, type ReactNode } from 'react';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { deferred, loadHookModule, settlePromises } from '../../tests/helpers/reactHookHarness';
 import * as accountService from '../services/accountService';
+import { localUsageSummary, type LocalWindows } from '../hooks/useAntigravityAccountWindows';
 import type { Account } from '../types/account';
 import type { useAccountsPageController } from './AccountsPage';
 
@@ -15,7 +16,7 @@ const accounts: Account[] = Array.from({ length: 22 }, (_, index) => ({
   token: { oauth_client_key: 'antigravity_unified', access_token: '', refresh_token: '', expires_in: 0, expiry_timestamp: 0, token_type: 'Bearer' },
 }));
 
-function renderOverview(refreshQuota?: (id: string, target: string) => Promise<void>) {
+function renderOverview(refreshQuota?: (id: string, target: string) => Promise<void>, usage?: Map<string, LocalWindows>) {
   const exportedIds: string[][] = [];
   const wakeups: string[] = [];
   const recycleMoves: string[][] = [];
@@ -34,6 +35,7 @@ function renderOverview(refreshQuota?: (id: string, target: string) => Promise<v
   const history = { records: [], refresh: noop };
   const filterAccountsByGroup = (items: Account[]) => items.filter((account) => account.id !== '21');
   const controllerModule = loadHookModule(new URL('./AccountsPage.tsx', import.meta.url), {
+    '../hooks/useAntigravityAccountWindows': { useAntigravityAccountWindows: () => usage, localUsageSummary },
     '../styles/CompactView.module.css': { default: {} },
     '../utils/antigravityQuotaIssue': loadHookModule(
       new URL('../utils/antigravityQuotaIssue.ts', import.meta.url), {}, { window },
@@ -42,6 +44,7 @@ function renderOverview(refreshQuota?: (id: string, target: string) => Promise<v
     './AccountsOverviewView': {},
     '../components/AccountLastUsed': {},
     '../components/antigravity/AntigravityCompactQuotas': {},
+    '../components/antigravity/CompactGroupColorPicker': {},
     '../components/AntigravityLaunchDialog': {},
     '../components/codex/CodexPlatformLaunch': {},
     '../components/antigravity/AntigravityAccountProxyButton': {},
@@ -56,14 +59,10 @@ function renderOverview(refreshQuota?: (id: string, target: string) => Promise<v
         }
       },
     },
-    '@tauri-apps/api/event': {
-      listen: async (name: string, callback: typeof onRefresh) => {
-        if (name === 'accounts:refresh') onRefresh = callback;
-        return noop;
-      },
-    },
+    '@tauri-apps/api/event': { listen: async () => noop },
     '../utils/tauriEventListener': {
-      subscribeTauriEvent: (name: string, callback: typeof receiveCallback) => {
+      subscribeTauriEvent: (name: string, callback: typeof onRefresh) => {
+        if (name === 'accounts:refresh') onRefresh = callback;
         if (name === 'oauth-callback-received') {
           callbackSubscriptions++;
           receiveCallback = callback;
@@ -110,6 +109,7 @@ function renderOverview(refreshQuota?: (id: string, target: string) => Promise<v
         controllerModule.hooks.useState(initial),
     },
     '../hooks/useDurableUiSetting': { useDurableUiSetting: () => null },
+    '../hooks/useAccountsOverviewLayout': { useAccountsOverviewLayout: () => ['grid', noop] },
     '../hooks/useAntigravityRuntimeTarget': { useAntigravityRuntimeTarget: () => 'ide' },
     '../hooks/useLocalHistory': { useLocalHistory: () => history },
     '../hooks/useAntigravityRecycleJob': {
@@ -370,6 +370,37 @@ test('pasted tokens request background quota and JSON keeps saved rows visible t
   assert.doesNotMatch(fixture.flush().addMessage, /importSuccess/);
   assert.match(fixture.flush().addMessage, /messages.antigravityUnifiedLoginUnavailable/);
   assert.equal(fixture.assigned.length, 2);
+});
+
+test('tokens, delimited rows, pasted JSON and files all leave grant detection to the backend', async (t) => {
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() });
+  t.after(() => { clearMocks(); Reflect.deleteProperty(globalThis, 'window'); });
+  const fixture = renderOverview();
+  t.after(fixture.unmount);
+  const requests: unknown[] = [];
+  mockIPC((command, args) => {
+    requests.push([command, (args as { mode: string }).mode]);
+    if (command === 'add_account') throw new Error('invalid_grant');
+    return { imported: [], failed: [{ email: '#1', error: 'invalid_grant' }] };
+  });
+  fixture.overview.openAddModal('token');
+  fixture.flush().setTokenInput('1//fixture');
+  assert.equal(fixture.flush().tokenInput, '1//fixture');
+  await fixture.flush().handleTokenImport();
+  for (const input of ['a@example.org----password----notes----1//fixture', '{"refresh_token":"1//fixture"}']) {
+    fixture.flush().setTokenInput(input);
+    await fixture.flush().handleTokenImport();
+    assert.equal(fixture.flush().addStatus, 'error');
+  }
+  fixture.flush().changeAddTab('import');
+  await fixture.flush().handleImportFromFiles();
+  fixture.flush().openAddModal('token');
+  fixture.flush().setTokenInput('1//other');
+  await fixture.flush().handleTokenImport();
+  assert.deepEqual(requests, [
+    ['add_account', undefined], ['import_from_json', undefined], ['import_from_json', undefined],
+    ['import_from_files', undefined], ['add_account', undefined],
+  ]);
 });
 
 test('file import keeps successful rows grouped but reports unreadable files and never calls total failure a success', async (t) => {
@@ -797,5 +828,41 @@ test('valid accounts retain temporary failures and CLI setup cases but exclude e
       assert.notEqual(node.props.title, 'accounts.actions.viewError');
       nodes.push(...Children.toArray(node.props.children));
     }
+  }
+});
+
+test('token details sit beside zero credits in all views and clicks do not select the account', t => {
+  const original = accounts[0];
+  accounts[0] = { ...original, quota: { last_updated: 100, models: [],
+    credits: [{ credit_type: 'AI', credit_amount: '0' }] } };
+  t.after(() => { accounts[0] = original; });
+  const rows = ['gemini:5h', 'gemini:weekly'].map((windowKey, i) =>
+    [windowKey, { accountId: original.id, windowKey, startAt: 0, totalTokens: 123 + i, turns: 2 }] as const);
+  const fixture = renderOverview(undefined, new Map([[original.id, new Map(rows)]]));
+  t.after(fixture.unmount);
+  const view = fixture.overview;
+  for (const render of [view.renderGridView, view.renderListView, view.renderCompactView]) {
+    const nodes: ReactNode[] = [render()];
+    let found = 0;
+    for (const node of nodes) {
+      if (!isValidElement<{ children?: ReactNode; className?: string; title?: string }>(node)) continue;
+      nodes.push(...Children.toArray(node.props.children));
+      if (!node.props.className?.startsWith('ag-quota-totals ')) continue;
+      const [credits, usage] = Children.toArray(node.props.children);
+      assert.ok(isValidElement<{title: string}>(credits));
+      assert.equal(credits.props.title, 'common.shared.credits.availableAiCredits: 0');
+      assert.ok(isValidElement<{ children: ReactNode; onClick: (e: {stopPropagation(): void}) => void }>(usage));
+      let stopped = false;
+      usage.props.onClick({ stopPropagation() { stopped = true; } });
+      assert.ok(stopped);
+      const button = usage.props.children;
+      assert.ok(isValidElement<{ label: string; heading: string; children: ReactNode }>(button));
+      assert.match(button.props.heading, /124$/);
+      assert.match(button.props.label, /Gemini · 5h · 123/);
+      assert.ok(isValidElement<{ children: ReactNode }>(button.props.children));
+      assert.equal(Children.count(button.props.children.props.children), 2);
+      found++;
+    }
+    assert.equal(found, 1);
   }
 });

@@ -1,9 +1,8 @@
 import type { Account } from '../types/account';
-import type { WorkbuddyAccount } from '../types/workbuddy';
 import type { CodexLocalAccessCollection } from '../types/codexLocalAccess';
 import { isCodexApiServiceAcpMember } from '../utils/codexApiServiceAccountView';
 import { summarizeCodexQuotaPool } from '../utils/codexQuotaPool';
-import { getWorkbuddyCredits } from '../utils/workbuddyCredits';
+import { currentWorkbuddyCliBalance, type WorkbuddyCliMembers } from '../utils/workbuddyCliQuota';
 import {
   formatAntigravityAvailableCredits,
   getAntigravityModelQuotaDisplayItems,
@@ -15,14 +14,14 @@ export interface AcpQuotaPool {
   count: number;
   credits: number | null;
   reported: number;
-  windows: { key: string; label: string; average: number; count: number }[];
+  windows: { key: string; label: string; percentage: number; aggregate: 'total' | 'average'; count: number }[];
 }
 
 export function serviceQuotaPools(
   collection: Pick<CodexLocalAccessCollection, 'accountIds' | 'pausedAccountIds'> | null,
   context: NonNullable<Parameters<typeof summarizeCodexQuotaPool>[1]>,
   antigravity: readonly Account[],
-  workbuddy: readonly WorkbuddyAccount[],
+  cli?: WorkbuddyCliMembers,
 ) {
   // ACP picker rows use the API-key shape, but their balances live on the platform accounts.
   const ids = new Set(collection?.accountIds);
@@ -30,14 +29,14 @@ export function serviceQuotaPools(
   return {
     ...summarizeCodexQuotaPool(codexMembers, context),
     codexMembers,
-    platforms: acpQuotaPools(collection, antigravity, workbuddy),
+    platforms: acpQuotaPools(collection, antigravity, cli),
   };
 }
 
 export function acpQuotaPools(
   collection: Pick<CodexLocalAccessCollection, 'accountIds' | 'pausedAccountIds'> | null,
   antigravity: readonly Account[],
-  workbuddy: readonly WorkbuddyAccount[],
+  cli?: WorkbuddyCliMembers,
 ): AcpQuotaPool[] {
   const ids = new Set(collection?.accountIds);
   for (const id of collection?.pausedAccountIds ?? []) ids.delete(id);
@@ -49,10 +48,12 @@ export function acpQuotaPools(
     const credits: number[] = [];
     const windows = new Map<string, { label: string; sum: number; count: number }>();
     if (platform === 'workbuddy') {
-      for (const account of workbuddy) {
-        if (!ids.has(prefix + account.id) || account.quota_query_last_error) continue;
-        const { left } = getWorkbuddyCredits(account);
-        if (left !== null) credits.push(left);
+      for (const id of ids) {
+        if (!id.startsWith(prefix)) continue;
+        const member = cli?.get(id);
+        if (!member?.inPool) continue;
+        const left = currentWorkbuddyCliBalance(member);
+        if (left != null) credits.push(left);
       }
     } else {
       for (const account of antigravity) {
@@ -72,9 +73,14 @@ export function acpQuotaPools(
     results.push({
       platform, count, reported: credits.length,
       credits: credits.length ? credits.reduce((sum, n) => sum + n, 0) : null,
-      windows: [...windows].map(([key, item]) => ({
-        key, label: item.label, average: Math.round(item.sum / item.count), count: item.count,
-      })),
+      windows: [...windows].map(([key, item]) => {
+        const fiveHour = key.endsWith(':5h');
+        return {
+          key, label: item.label, count: item.count,
+          aggregate: fiveHour ? 'total' : 'average',
+          percentage: Math.round(fiveHour ? item.sum : item.sum / item.count),
+        };
+      }),
     });
   }
   return results;
